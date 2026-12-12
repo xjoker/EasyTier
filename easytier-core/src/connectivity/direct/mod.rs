@@ -399,6 +399,7 @@ where
                     1
                 };
                 route.peer_id != my_peer_id
+                    && !data.peer_manager.is_auto_p2p_refused_by_peer(route.peer_id)
                     && (static_allowed || dynamic_allowed || zone_proxy_allowed)
                     && data.peer_manager.direct_conn_count(route.peer_id) < target_conns
                     && !data.peer_blacklist.contains(&route.peer_id)

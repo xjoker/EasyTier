@@ -445,7 +445,19 @@ impl PeerConn {
     }
 
     fn pqc_policy(&self) -> PqcPolicy {
-        PqcPolicy::parse(&self.context.flags().pqc_policy)
+        PqcPolicy::effective(&self.context.flags().pqc_policy)
+    }
+
+    /// The legacy `HandShake` exchange negotiates no session keys at all, so a
+    /// strict policy has to refuse it rather than only police the Noise path.
+    fn reject_legacy_handshake_if_strict(&self) -> Result<(), Error> {
+        if self.pqc_policy().is_strict() {
+            return Err(Error::WaitRespError(
+                "pqc_policy=strict rejected legacy handshake (requires [secure_mode] on both ends)"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn is_pqc_session(&self) -> bool {
@@ -1446,6 +1458,7 @@ impl PeerConn {
             self.info = Some(handshake_rsp);
             self.is_client = Some(false);
         } else if hdr.packet_type == PacketType::HandShake as u8 {
+            self.reject_legacy_handshake_if_strict()?;
             let rsp = Self::decode_handshake_packet(&first_pkt)?;
             handshake_recved(self, &rsp.network_name)?;
             tracing::info!("handshake request: {:?}", rsp);
@@ -1505,6 +1518,7 @@ impl PeerConn {
             self.info = Some(handshake_rsp);
             self.is_client = Some(true);
         } else {
+            self.reject_legacy_handshake_if_strict()?;
             let network = self.context.network_identity();
             self.send_handshake(true, &network.network_name, None)
                 .await?;
@@ -2227,6 +2241,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pqc_require_rejects_classical_on_both_sides_and_default_interops() {
+        // require_pqc escalates to "strict": initiator-strict vs classical responder and
+        // responder-strict vs classical initiator must both fail closed.
+        for (cp, sp) in [("strict", "off"), ("off", "strict")] {
+            let res = run_peer_conn_handshake(
+                cp,
+                sp,
+                Arc::new(PeerSessionStore::new()),
+                Arc::new(PeerSessionStore::new()),
+                None,
+            )
+            .await;
+            assert!(res.is_err(), "{cp}<->{sp} must reject classical handshake");
+        }
+        // require_pqc=false (default): hybrid_prefer <-> off still interops classically.
+        let (c, s) = run_peer_conn_handshake(
+            "hybrid_prefer",
+            "off",
+            Arc::new(PeerSessionStore::new()),
+            Arc::new(PeerSessionStore::new()),
+            None,
+        )
+        .await
+        .expect("default policy must fall back to classical");
+        assert!(!c.is_pqc_session() && !s.is_pqc_session());
+    }
+
+    #[tokio::test]
     async fn pqc_peer_conn_hybrid_fallback_strict_and_relay_handoff() {
         // 1. Fork <-> Fork hybrid PQC handshake over PeerConn (Noise_XX) with micro-chunking.
         let c_store = Arc::new(PeerSessionStore::new());
@@ -2339,7 +2381,10 @@ mod tests {
                 None,
             )
             .await;
-            assert!(res.is_err(), "strict policy ({cp} <-> {sp}) must reject classical");
+            assert!(
+                res.is_err(),
+                "strict policy ({cp} <-> {sp}) must reject classical"
+            );
         }
     }
 }
