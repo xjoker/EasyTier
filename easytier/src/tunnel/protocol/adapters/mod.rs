@@ -6,6 +6,7 @@ use crate::{common::global_ctx::ArcGlobalCtx, socket::tcp::RuntimeTcpSocket};
 
 #[cfg(feature = "quic")]
 mod quic;
+mod stealth;
 #[cfg(feature = "websocket")]
 mod websocket;
 #[cfg(feature = "wireguard")]
@@ -31,6 +32,7 @@ pub(super) fn client_adapters(global_ctx: &ArcGlobalCtx) -> Vec<ClientAdapter> {
 pub(super) fn server_adapters(global_ctx: &ArcGlobalCtx) -> Vec<ServerAdapter> {
     let _ = global_ctx;
     [
+        stealth::server_adapter(global_ctx),
         #[cfg(feature = "websocket")]
         websocket::server_adapter(global_ctx),
         #[cfg(feature = "wireguard")]

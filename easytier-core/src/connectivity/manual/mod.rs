@@ -49,9 +49,21 @@ fn is_manual_endpoint_scheme(scheme: &str) -> bool {
     matches!(scheme, "http" | "https" | "txt" | "srv")
 }
 
+/// Returns `true` when `url` targets an outbound proxy or stealth protocol
+/// (`ss2022://`, `vless://`, or any URL carrying `?proxy=<profile>`) that must
+/// be dispatched through `ManualConnectorHost::connect_external_tunnel` before
+/// local DNS resolution.
+pub fn is_external_proxy_url(url: &Url) -> bool {
+    matches!(url.scheme(), "ss2022" | "vless")
+        || url.query_pairs().any(|(k, v)| k == "proxy" && !v.is_empty())
+}
+
 /// Checks supported connector and discovery schemes without resolving the URL.
 pub fn validate_manual_url(url: &Url) -> anyhow::Result<()> {
-    if ManualTransport::from_url(url).is_ok() || is_manual_endpoint_scheme(url.scheme()) {
+    if ManualTransport::from_url(url).is_ok()
+        || is_manual_endpoint_scheme(url.scheme())
+        || matches!(url.scheme(), "ss2022" | "vless")
+    {
         Ok(())
     } else {
         anyhow::bail!("unsupported core manual connector URL: {url}")
@@ -837,7 +849,9 @@ where
         ),
     )
     .await?;
-    let uses_external_tunnel = data.host.supports_external_tunnel(endpoint.url.scheme());
+    let uses_external_tunnel = data.host.supports_external_tunnel(endpoint.url.scheme())
+        || (is_external_proxy_url(&endpoint.url)
+            && data.host.supports_external_tunnel("proxy"));
     if endpoint.url.scheme() != "ring"
         && !uses_external_tunnel
         && !data.protocol.supports_scheme(endpoint.url.scheme())
@@ -1345,6 +1359,27 @@ mod tests {
         }
         assert!(ManualTransport::from_url(&"http://127.0.0.1:1".parse().unwrap()).is_err());
         assert!(validate_manual_url(&"http://127.0.0.1:1".parse().unwrap()).is_ok());
+
+        for proxy_url in [
+            "tcp://peer.internal:11010?proxy=corp",
+            "ws://peer.internal:11011?proxy=corp",
+            "wss://peer.internal:443?proxy=corp",
+            "ss2022://2022-blake3-aes-256-gcm:key@edge.example:8388",
+            "vless://550e8400-e29b-41d4-a716-446655440000@edge.example:443?tls=1&sni=cdn.example",
+        ] {
+            let parsed: Url = proxy_url.parse().unwrap();
+            assert!(
+                validate_manual_url(&parsed).is_ok(),
+                "expected {proxy_url} to be valid"
+            );
+            assert!(
+                is_external_proxy_url(&parsed),
+                "expected {proxy_url} to dispatch as external proxy"
+            );
+        }
+        assert!(!is_external_proxy_url(
+            &"tcp://127.0.0.1:11010".parse().unwrap()
+        ));
     }
 
     #[tokio::test]

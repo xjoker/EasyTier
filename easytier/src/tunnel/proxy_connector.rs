@@ -1,0 +1,714 @@
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
+
+use anyhow::{Context, bail};
+use async_trait::async_trait;
+use easytier_core::{
+    config::toml::{
+        ConfigLoader as _, ProxyHopConfig as CoreProxyHopConfig,
+        ProxyHopProtocolConfig as CoreProxyHopProtocolConfig,
+        ProxyProfileConfig as CoreProxyProfileConfig,
+        ProxyTransportConfig as CoreProxyTransportConfig,
+    },
+    connectivity::protocol::protocol_default_port,
+    socket::{SocketContext, tcp::TcpBindOptions},
+    tunnel::{
+        Tunnel,
+        framed::{FramedReader, FramedWriter},
+        wrapper::TunnelWrapper,
+    },
+};
+use easytier_proxy::{
+    BaseDialer, BoxStream, ProxyChain, ProxyConnector, ProxyError, ProxyHopConfig,
+    ProxyHopProtocolConfig, ProxyProfileConfig, ProxyResult, ProxyTarget, TransportConfig,
+    protocol::{
+        ss2022::{Ss2022Cipher, Ss2022Connector},
+        vless::VlessConnector,
+    },
+};
+use percent_encoding::percent_decode_str;
+use url::Url;
+use uuid::Uuid;
+
+use crate::{
+    common::global_ctx::ArcGlobalCtx, proto::common::TunnelInfo, socket::tcp::create_tcp_socket,
+};
+
+const PROXY_STREAM_MAX_PACKET_SIZE: usize = 4096;
+const DEFAULT_PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// [`BaseDialer`] backed by EasyTier's native TCP socket creation path so that
+/// first-hop proxy connections inherit `SocketContext` (`socket_mark`, `netns`),
+/// optional `bind_device`, and `protect_native_socket` (preventing TUN routing loops).
+#[derive(Clone, Debug)]
+pub(crate) struct EasyTierBaseDialer {
+    socket_context: SocketContext,
+    bind_device: Option<String>,
+    need_protect: bool,
+    connect_timeout: Duration,
+}
+
+impl EasyTierBaseDialer {
+    pub(crate) fn new(socket_context: SocketContext, bind_device: Option<String>) -> Self {
+        Self {
+            socket_context,
+            bind_device,
+            need_protect: true,
+            connect_timeout: DEFAULT_PROXY_CONNECT_TIMEOUT,
+        }
+    }
+
+    async fn connect_addr(&self, addr: SocketAddr) -> ProxyResult<tokio::net::TcpStream> {
+        let mut bind_options = TcpBindOptions::default()
+            .with_context(self.socket_context.clone())
+            .with_need_protect(self.need_protect);
+        if let Some(dev) = &self.bind_device {
+            bind_options = bind_options.with_bind_device(Some(dev.clone()));
+        }
+
+        let socket = create_tcp_socket(addr, &bind_options)
+            .await
+            .map_err(|e| ProxyError::Protocol(format!("failed to create protected TCP socket: {e}")))?;
+
+        let stream = tokio::time::timeout(self.connect_timeout, socket.connect(addr))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "proxy TCP connect timed out")
+            })??;
+        let _ = stream.set_nodelay(true);
+        Ok(stream)
+    }
+}
+
+#[async_trait]
+impl BaseDialer for EasyTierBaseDialer {
+    async fn dial(&self, target: &ProxyTarget) -> ProxyResult<BoxStream> {
+        match target {
+            ProxyTarget::SocketAddr(addr) => {
+                let stream = self.connect_addr(*addr).await?;
+                Ok(Box::new(stream))
+            }
+            ProxyTarget::Domain(host, port) => {
+                let mut last_err = None;
+                let addrs = tokio::net::lookup_host((host.as_str(), *port)).await?;
+                for addr in addrs {
+                    match self.connect_addr(addr).await {
+                        Ok(stream) => return Ok(Box::new(stream)),
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                Err(last_err.unwrap_or_else(|| {
+                    ProxyError::InvalidTarget(format!("DNS resolved no addresses for {host}:{port}"))
+                }))
+            }
+        }
+    }
+}
+
+/// Wraps a decrypted / proxied [`BoxStream`] in EasyTier's standard 4-byte
+/// `TCPTunnelHeader` framing (`FramedReader` + `FramedWriter`) and returns `Box<dyn Tunnel>`.
+pub(crate) fn wrap_box_stream_as_tunnel(
+    stream: BoxStream,
+    tunnel_type: String,
+    local_url: Option<Url>,
+    remote_url: Url,
+) -> Box<dyn Tunnel> {
+    let sanitized_local = local_url.map(|u| sanitize_url_for_info(&u));
+    let sanitized_remote = sanitize_url_for_info(&remote_url);
+    let info = TunnelInfo {
+        tunnel_type,
+        local_addr: sanitized_local.map(Into::into),
+        remote_addr: Some(sanitized_remote.clone().into()),
+        resolved_remote_addr: Some(sanitized_remote.into()),
+    };
+    let (read_half, write_half) = tokio::io::split(stream);
+    let reader = FramedReader::new(read_half, PROXY_STREAM_MAX_PACKET_SIZE);
+    let writer = FramedWriter::new(write_half);
+    Box::new(TunnelWrapper::new(reader, writer, Some(info)))
+}
+
+/// Strips sensitive userinfo (passwords, PSKs, UUIDs) from a URL before storing
+/// it in `TunnelInfo` or emitting it in diagnostics.
+pub(crate) fn sanitize_url_for_info(url: &Url) -> Url {
+    let mut sanitized = url.clone();
+    if !sanitized.username().is_empty() {
+        let _ = sanitized.set_username("redacted");
+    }
+    if sanitized.password().is_some() {
+        let _ = sanitized.set_password(None);
+    }
+    sanitized
+}
+
+pub(crate) fn parse_ss2022_cipher(cipher: &str) -> anyhow::Result<Ss2022Cipher> {
+    match cipher {
+        "2022-blake3-aes-256-gcm" => Ok(Ss2022Cipher::Aes256Gcm),
+        "2022-blake3-chacha20-poly1305" => Ok(Ss2022Cipher::ChaCha20Poly1305),
+        other => bail!("unsupported Shadowsocks-2022 cipher: {other}"),
+    }
+}
+
+pub(crate) fn parse_ss2022_url_credentials(url: &Url) -> anyhow::Result<(Ss2022Cipher, String)> {
+    let method = percent_decode_str(url.username())
+        .decode_utf8()
+        .context("invalid UTF-8 in ss2022 cipher method")?;
+    let cipher = parse_ss2022_cipher(&method)?;
+    let raw_psk = url
+        .password()
+        .ok_or_else(|| anyhow::anyhow!("ss2022 URL missing base64 PSK in password field"))?;
+    let psk = percent_decode_str(raw_psk)
+        .decode_utf8()
+        .context("invalid UTF-8 in ss2022 PSK")?
+        .into_owned();
+    Ok((cipher, psk))
+}
+
+pub(crate) fn parse_vless_url_uuid(url: &Url) -> anyhow::Result<Uuid> {
+    let raw_uuid = percent_decode_str(url.username())
+        .decode_utf8()
+        .context("invalid UTF-8 in vless UUID")?;
+    Uuid::parse_str(raw_uuid.trim()).context("invalid UUID in vless URL")
+}
+
+fn query_param(url: &Url, key: &str) -> Option<String> {
+    url.query_pairs()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.into_owned())
+}
+
+fn query_bool(url: &Url, key: &str) -> bool {
+    query_param(url, key)
+        .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
+        .unwrap_or(false)
+}
+
+/// Converts a URL's host and port into a [`ProxyTarget`] WITHOUT performing local DNS resolution.
+/// IP literals become `ProxyTarget::SocketAddr`; domain names stay `ProxyTarget::Domain`.
+pub(crate) fn url_to_proxy_target(url: &Url, default_port: u16) -> anyhow::Result<ProxyTarget> {
+    let host_str = url
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("URL missing host: {}", sanitize_url_for_info(url)))?;
+    let port = url.port().unwrap_or(default_port);
+
+    // `url::Url::host_str()` returns bracketed IPv6 literals like `[::1]`.
+    let trimmed = host_str
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host_str);
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Ok(ProxyTarget::SocketAddr(SocketAddr::new(ip, port)));
+    }
+    ProxyTarget::domain(trimmed, port).map_err(anyhow::Error::from)
+}
+
+fn convert_transport_config(cfg: &CoreProxyTransportConfig) -> TransportConfig {
+    TransportConfig {
+        tls: cfg.tls,
+        sni: cfg.sni.clone(),
+        alpn: cfg.alpn.clone(),
+        insecure_skip_verify: cfg.insecure_skip_verify,
+        ws: cfg.ws,
+        ws_path: cfg.ws_path.clone(),
+        ws_host: cfg.ws_host.clone(),
+    }
+}
+
+fn convert_hop_config(hop: &CoreProxyHopConfig) -> anyhow::Result<ProxyHopConfig> {
+    let protocol = match &hop.protocol {
+        CoreProxyHopProtocolConfig::Socks5 { username, password } => {
+            ProxyHopProtocolConfig::Socks5 {
+                username: username.clone(),
+                password: password.clone(),
+            }
+        }
+        CoreProxyHopProtocolConfig::HttpConnect { username, password } => {
+            ProxyHopProtocolConfig::HttpConnect {
+                username: username.clone(),
+                password: password.clone(),
+            }
+        }
+        CoreProxyHopProtocolConfig::Ss2022 { cipher, psk } => ProxyHopProtocolConfig::Ss2022 {
+            cipher: parse_ss2022_cipher(cipher)?,
+            psk: psk.clone(),
+        },
+        CoreProxyHopProtocolConfig::Vless { uuid } => ProxyHopProtocolConfig::Vless {
+            uuid: Uuid::parse_str(uuid.trim()).context("invalid UUID in proxy_profile vless hop")?,
+        },
+    };
+    Ok(ProxyHopConfig {
+        server: hop.server.clone(),
+        protocol,
+        transport: convert_transport_config(&hop.transport),
+    })
+}
+
+pub(crate) fn convert_profile_config(
+    profile: &CoreProxyProfileConfig,
+) -> anyhow::Result<ProxyProfileConfig> {
+    let hops = profile
+        .hops
+        .iter()
+        .map(convert_hop_config)
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(ProxyProfileConfig {
+        name: profile.name.clone(),
+        hops,
+    })
+}
+
+/// Outbound connector handling `?proxy=<profile>`, `ss2022://`, and `vless://` URLs
+/// before EasyTier's local DNS resolution path.
+pub(crate) struct ProxyTunnelConnector {
+    global_ctx: ArcGlobalCtx,
+    socket_context: SocketContext,
+}
+
+impl ProxyTunnelConnector {
+    pub(crate) fn new(global_ctx: ArcGlobalCtx, socket_context: SocketContext) -> Self {
+        Self {
+            global_ctx,
+            socket_context,
+        }
+    }
+
+    pub(crate) fn supports_scheme(scheme: &str) -> bool {
+        matches!(scheme, "ss2022" | "vless" | "proxy")
+    }
+
+    pub(crate) fn supports_url(url: &Url) -> bool {
+        matches!(url.scheme(), "ss2022" | "vless")
+            || query_param(url, "proxy").is_some_and(|p| !p.is_empty())
+    }
+
+    fn base_dialer(&self) -> Arc<dyn BaseDialer> {
+        let bind_device = self
+            .global_ctx
+            .get_flags()
+            .bind_device
+            .then(|| None)
+            .flatten();
+        Arc::new(EasyTierBaseDialer::new(
+            self.socket_context.clone(),
+            bind_device,
+        ))
+    }
+
+    pub(crate) async fn connect(&self, url: &Url) -> anyhow::Result<Box<dyn Tunnel>> {
+        if let Some(profile_name) = query_param(url, "proxy").filter(|p| !p.is_empty()) {
+            return self.connect_via_profile(url, &profile_name).await;
+        }
+        match url.scheme() {
+            "ss2022" => self.connect_direct_ss2022(url).await,
+            "vless" => self.connect_direct_vless(url).await,
+            other => bail!("URL scheme {other} is not a proxy/stealth tunnel URL"),
+        }
+    }
+
+    async fn connect_via_profile(
+        &self,
+        url: &Url,
+        profile_name: &str,
+    ) -> anyhow::Result<Box<dyn Tunnel>> {
+        let profiles = self.global_ctx.config.get_proxy_profiles();
+        let core_profile = profiles
+            .iter()
+            .find(|p| p.name == profile_name)
+            .ok_or_else(|| anyhow::anyhow!("unknown proxy profile: {profile_name}"))?;
+        let proxy_profile = convert_profile_config(core_profile)?;
+        let chain = ProxyChain::from_config(&proxy_profile, self.base_dialer())?;
+
+        let default_port = protocol_default_port(url.scheme()).unwrap_or(11010);
+        // Preserve raw domain name so DNS resolves remotely at the proxy exit.
+        let final_target = url_to_proxy_target(url, default_port)?;
+        let mut stream = chain.connect(&final_target).await?;
+
+        // If the target URL itself uses ws:// or wss://, layer TLS/WebSocket on the proxied stream.
+        if matches!(url.scheme(), "ws" | "wss") {
+            let transport_cfg = TransportConfig {
+                tls: url.scheme() == "wss",
+                sni: query_param(url, "sni"),
+                alpn: Vec::new(),
+                insecure_skip_verify: query_bool(url, "insecure"),
+                ws: true,
+                ws_path: Some(if url.path().is_empty() {
+                    "/".to_owned()
+                } else {
+                    url.path().to_owned()
+                }),
+                ws_host: query_param(url, "ws_host"),
+            };
+            if let Some(transport) = transport_cfg.build(&final_target.host())? {
+                stream = transport.wrap(stream).await?;
+            }
+        }
+
+        let tunnel_type = format!("{}+proxy", url.scheme());
+        Ok(wrap_box_stream_as_tunnel(
+            stream,
+            tunnel_type,
+            None,
+            url.clone(),
+        ))
+    }
+
+    async fn connect_direct_ss2022(&self, url: &Url) -> anyhow::Result<Box<dyn Tunnel>> {
+        let (cipher, psk) = parse_ss2022_url_credentials(url)?;
+        let connector = Ss2022Connector::from_base64(cipher, &psk)?;
+        let server_target = url_to_proxy_target(url, 8388)?;
+        let inner_target = match query_param(url, "target") {
+            Some(raw) if !raw.is_empty() => ProxyTarget::parse_host_port(&raw)?,
+            _ => ProxyTarget::SocketAddr(SocketAddr::from(([127, 0, 0, 1], 11010))),
+        };
+
+        let raw_stream = self.base_dialer().dial(&server_target).await?;
+        let stream = connector.connect(raw_stream, &inner_target).await?;
+        Ok(wrap_box_stream_as_tunnel(
+            stream,
+            "ss2022".to_owned(),
+            None,
+            url.clone(),
+        ))
+    }
+
+    async fn connect_direct_vless(&self, url: &Url) -> anyhow::Result<Box<dyn Tunnel>> {
+        let uuid = parse_vless_url_uuid(url)?;
+        let server_target = url_to_proxy_target(url, 443)?;
+        let inner_target = match query_param(url, "target") {
+            Some(raw) if !raw.is_empty() => ProxyTarget::parse_host_port(&raw)?,
+            _ => ProxyTarget::SocketAddr(SocketAddr::from(([127, 0, 0, 1], 11010))),
+        };
+
+        let ws_path = query_param(url, "ws_path");
+        let transport_cfg = TransportConfig {
+            tls: query_bool(url, "tls"),
+            sni: query_param(url, "sni"),
+            alpn: Vec::new(),
+            insecure_skip_verify: query_bool(url, "insecure"),
+            ws: query_bool(url, "ws") || ws_path.is_some(),
+            ws_path,
+            ws_host: query_param(url, "ws_host"),
+        };
+
+        let mut connector = VlessConnector::new(uuid);
+        if let Some(transport) = transport_cfg.build(&server_target.host())? {
+            connector = connector.with_transport(transport);
+        }
+
+        let raw_stream = self.base_dialer().dial(&server_target).await?;
+        let stream = connector.connect(raw_stream, &inner_target).await?;
+        Ok(wrap_box_stream_as_tunnel(
+            stream,
+            "vless".to_owned(),
+            None,
+            url.clone(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+    use easytier_core::{
+        connectivity::{
+            manual::ManualConnectorHost as _,
+            protocol::ServerProtocolUpgrade,
+        },
+        listener::{
+            ExternalListenerFactory as _, ExternalListenerRequest, transport::AcceptedTransport,
+        },
+        packet::ZCPacket,
+        socket::SocketContext,
+    };
+    use futures::{SinkExt as _, StreamExt as _};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    use crate::{
+        common::{config::TomlConfig, global_ctx::GlobalCtx},
+        instance::{host::native_instance_host, listeners::RuntimeExternalListenerFactory},
+        tunnel::protocol::runtime_server_protocol_upgrader,
+    };
+
+    use super::*;
+
+    /// Minimal loopback SOCKS5h server that asserts the client sent a DOMAIN target
+    /// (ATYP=0x03) rather than resolving locally, then relays to `upstream_addr`.
+    async fn run_mock_socks5h_server(
+        listener: tokio::net::TcpListener,
+        expected_domain: String,
+        expected_port: u16,
+        upstream_addr: SocketAddr,
+    ) {
+        let (mut client, _) = listener.accept().await.unwrap();
+        // Greeting: [VER=5, NMETHODS, METHODS...]
+        let mut hdr = [0u8; 2];
+        client.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(hdr[0], 0x05);
+        let mut methods = vec![0u8; hdr[1] as usize];
+        client.read_exact(&mut methods).await.unwrap();
+        // Reply: no auth required
+        client.write_all(&[0x05, 0x00]).await.unwrap();
+
+        // Request: [VER=5, CMD=1, RSV=0, ATYP]
+        let mut req = [0u8; 4];
+        client.read_exact(&mut req).await.unwrap();
+        assert_eq!(req[0], 0x05);
+        assert_eq!(req[1], 0x01);
+        // Must be DOMAIN (0x03) — proves NO local DNS resolution occurred!
+        assert_eq!(req[3], 0x03, "SOCKS5 client must pass unresolved domain (ATYP=0x03)");
+        let mut len_buf = [0u8; 1];
+        client.read_exact(&mut len_buf).await.unwrap();
+        let mut domain_buf = vec![0u8; len_buf[0] as usize];
+        client.read_exact(&mut domain_buf).await.unwrap();
+        let mut port_buf = [0u8; 2];
+        client.read_exact(&mut port_buf).await.unwrap();
+        assert_eq!(std::str::from_utf8(&domain_buf).unwrap(), expected_domain);
+        assert_eq!(u16::from_be_bytes(port_buf), expected_port);
+
+        let mut upstream = tokio::net::TcpStream::connect(upstream_addr).await.unwrap();
+        // Reply: succeeded, bound 0.0.0.0:0
+        client
+            .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    }
+
+    #[tokio::test]
+    async fn e2e_connect_external_tunnel_via_socks5h_profile_preserves_remote_dns_and_exchanges_packets()
+    {
+        // 1. Start an EasyTier framed TCP echo server (the remote EasyTier peer).
+        let peer_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let peer_addr = peer_listener.local_addr().unwrap();
+        let peer_task = tokio::spawn(async move {
+            let (sock, _) = peer_listener.accept().await.unwrap();
+            let tunnel = wrap_box_stream_as_tunnel(
+                Box::new(sock),
+                "tcp".to_owned(),
+                None,
+                format!("tcp://{peer_addr}").parse().unwrap(),
+            );
+            crate::tunnel::common::tests::_tunnel_echo_server(tunnel, true).await;
+        });
+
+        // 2. Start a loopback SOCKS5h proxy that checks ATYP=DOMAIN and forwards to `peer_addr`.
+        let socks_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let socks_addr = socks_listener.local_addr().unwrap();
+        let socks_task = tokio::spawn(run_mock_socks5h_server(
+            socks_listener,
+            "remote-peer.example.invalid".to_owned(),
+            11010,
+            peer_addr,
+        ));
+
+        // 3. Configure [[proxy_profile]] via TOML and verify redacted Debug.
+        let toml_str = format!(
+            r#"
+[[proxy_profile]]
+name = "socks-edge"
+
+[[proxy_profile.hops]]
+server = "{socks_addr}"
+protocol = "socks5"
+"#
+        );
+        let cfg = TomlConfig::new_from_str(&toml_str).unwrap();
+        let profiles = cfg.get_proxy_profiles();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].name, "socks-edge");
+
+        let global_ctx = Arc::new(GlobalCtx::new(cfg));
+        let host = native_instance_host(global_ctx);
+
+        // 4. Dial an unresolvable domain through ?proxy=socks-edge via connect_external_tunnel.
+        let url: Url = "tcp://remote-peer.example.invalid:11010?proxy=socks-edge"
+            .parse()
+            .unwrap();
+        let tunnel = host
+            .connect_external_tunnel(&url)
+            .await
+            .unwrap()
+            .expect("host must handle ?proxy= URL via connect_external_tunnel");
+
+        let (mut recv, mut send) = tunnel.split();
+        send.send(ZCPacket::new_with_payload(b"hello over socks5h proxy"))
+            .await
+            .unwrap();
+        let reply = recv.next().await.unwrap().unwrap();
+        assert_eq!(reply.payload(), b"hello over socks5h proxy".as_slice());
+
+        send.close().await.unwrap();
+        peer_task.await.unwrap();
+        socks_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn e2e_connect_external_tunnel_to_ss2022_stealth_listener() {
+        let psk = BASE64_STANDARD.encode([0x42u8; 32]);
+        let listen_url: Url = format!("ss2022://2022-blake3-aes-256-gcm:{psk}@127.0.0.1:0")
+            .parse()
+            .unwrap();
+
+        let factory = RuntimeExternalListenerFactory;
+        let mut listener = factory.create(ExternalListenerRequest {
+            url: listen_url,
+            socket_context: SocketContext::default(),
+        });
+        listener.listen().await.unwrap();
+        let bound_url = listener.local_url();
+
+        let global_ctx = Arc::new(GlobalCtx::new(TomlConfig::default()));
+        let server_upgrader = runtime_server_protocol_upgrader(global_ctx.clone());
+        let host = native_instance_host(global_ctx);
+
+        let server_task = tokio::spawn(async move {
+            let AcceptedTransport::Tcp {
+                socket, local_url, ..
+            } = listener.accept().await.unwrap()
+            else {
+                panic!("ss2022 listener must yield TCP transport");
+            };
+            let ServerProtocolUpgrade::Tunnel(tunnel) = server_upgrader
+                .upgrade_tcp(socket, local_url)
+                .await
+                .unwrap()
+            else {
+                panic!("ss2022 server must upgrade directly to a tunnel");
+            };
+            crate::tunnel::common::tests::_tunnel_echo_server(tunnel, true).await;
+        });
+
+        let tunnel = host
+            .connect_external_tunnel(&bound_url)
+            .await
+            .unwrap()
+            .expect("host must handle ss2022:// URL");
+        // Ensure credentials are redacted in TunnelInfo.
+        let info_str = format!("{:?}", tunnel.info());
+        assert!(!info_str.contains(&psk));
+
+        let (mut recv, mut send) = tunnel.split();
+        send.send(ZCPacket::new_with_payload(b"hello over ss2022"))
+            .await
+            .unwrap();
+        let reply = recv.next().await.unwrap().unwrap();
+        assert_eq!(reply.payload(), b"hello over ss2022".as_slice());
+
+        send.close().await.unwrap();
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn e2e_connect_external_tunnel_to_vless_listener_and_http_fallback() {
+        // 1. Start a mock HTTP backend for VLESS fallback probes.
+        let web_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let web_addr = web_listener.local_addr().unwrap();
+        let web_task = tokio::spawn(async move {
+            let (mut sock, _) = web_listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 128];
+            let n = sock.read(&mut req_buf).await.unwrap();
+            assert!(std::str::from_utf8(&req_buf[..n]).unwrap().starts_with("GET / "));
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+                .await
+                .unwrap();
+            let _ = sock.shutdown().await;
+        });
+
+        // 2. Start VLESS listener with ?fallback=<web_addr>.
+        let uuid = Uuid::new_v4();
+        let listen_url: Url = format!("vless://{uuid}@127.0.0.1:0?fallback={web_addr}")
+            .parse()
+            .unwrap();
+        let factory = RuntimeExternalListenerFactory;
+        let mut listener = factory.create(ExternalListenerRequest {
+            url: listen_url,
+            socket_context: SocketContext::default(),
+        });
+        listener.listen().await.unwrap();
+        let bound_url = listener.local_url();
+        let bound_port = bound_url.port().unwrap();
+
+        let global_ctx = Arc::new(GlobalCtx::new(TomlConfig::default()));
+        let server_upgrader = runtime_server_protocol_upgrader(global_ctx.clone());
+        let host = native_instance_host(global_ctx);
+
+        let server_task = tokio::spawn(async move {
+            // Connection 1: valid VLESS client -> echo tunnel
+            let AcceptedTransport::Tcp {
+                socket, local_url, ..
+            } = listener.accept().await.unwrap()
+            else {
+                panic!("vless listener must yield TCP transport");
+            };
+            let ServerProtocolUpgrade::Tunnel(tunnel) = server_upgrader
+                .upgrade_tcp(socket, local_url)
+                .await
+                .unwrap()
+            else {
+                panic!("vless server must upgrade directly to a tunnel");
+            };
+            crate::tunnel::common::tests::_tunnel_echo_server(tunnel, true).await;
+
+            // Connection 2: unauthorized HTTP probe -> transparent fallback
+            let AcceptedTransport::Tcp {
+                socket, local_url, ..
+            } = listener.accept().await.unwrap()
+            else {
+                panic!("vless listener must yield TCP transport");
+            };
+            assert!(
+                server_upgrader
+                    .upgrade_tcp(socket, local_url)
+                    .await
+                    .is_err(),
+                "fallback probe must not admit an EasyTier tunnel"
+            );
+        });
+
+        // 3. Valid VLESS client connects via connect_external_tunnel and exchanges ZCPackets.
+        let client_url: Url = format!("vless://{uuid}@127.0.0.1:{bound_port}")
+            .parse()
+            .unwrap();
+        let tunnel = host
+            .connect_external_tunnel(&client_url)
+            .await
+            .unwrap()
+            .expect("host must handle vless:// URL");
+        let info_str = format!("{:?}", tunnel.info());
+        assert!(!info_str.contains(&uuid.to_string()));
+
+        let (mut recv, mut send) = tunnel.split();
+        send.send(ZCPacket::new_with_payload(b"hello over vless"))
+            .await
+            .unwrap();
+        let reply = recv.next().await.unwrap().unwrap();
+        assert_eq!(reply.payload(), b"hello over vless".as_slice());
+        send.close().await.unwrap();
+
+        // 4. Raw HTTP probe hits the same VLESS port and receives the mock web backend's response.
+        let mut probe = tokio::net::TcpStream::connect(("127.0.0.1", bound_port))
+            .await
+            .unwrap();
+        probe
+            .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        probe.read_to_end(&mut resp).await.unwrap();
+        assert_eq!(resp, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+        drop(probe);
+
+        web_task.await.unwrap();
+        server_task.await.unwrap();
+    }
+}

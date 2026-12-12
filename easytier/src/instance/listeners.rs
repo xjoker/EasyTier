@@ -1,14 +1,17 @@
-use std::fmt::Debug;
+use std::{fmt::Debug, net::SocketAddr};
 
 use async_trait::async_trait;
 use easytier_core::listener::{
     ExternalListenerFactory, ExternalListenerRequest, transport::AcceptedTransport,
 };
-use easytier_core::socket::SocketListener;
+use easytier_core::socket::{
+    SocketContext, SocketListener,
+    tcp::{TcpListenOptions, VirtualTcpListener as _},
+};
 
 #[cfg(feature = "faketcp")]
 use crate::common::netns::NetNS;
-use crate::socket::tcp::RuntimeTcpSocket;
+use crate::socket::tcp::{RuntimeTcpListener, RuntimeTcpSocket, bind_tcp_listener};
 
 pub(crate) struct RuntimeExternalListenerFactory;
 
@@ -20,6 +23,7 @@ impl ExternalListenerFactory<AcceptedTransport<RuntimeTcpSocket>>
         match scheme {
             "faketcp" => cfg!(feature = "faketcp"),
             "unix" => cfg!(unix),
+            "ss2022" | "vless" => true,
             _ => false,
         }
     }
@@ -36,6 +40,10 @@ impl ExternalListenerFactory<AcceptedTransport<RuntimeTcpSocket>>
             )),
             #[cfg(unix)]
             "unix" => Box::new(RuntimeUnixStreamListener::new(request.url)),
+            "ss2022" | "vless" => Box::new(RuntimeStealthTcpListener::new(
+                request.url,
+                request.socket_context,
+            )),
             scheme => unreachable!("core requested unsupported external listener: {scheme}"),
         }
     }
@@ -164,6 +172,88 @@ impl SocketListener for RuntimeFakeTcpSocketListener {
     }
 }
 
+struct RuntimeStealthTcpListener {
+    url: url::Url,
+    socket_context: SocketContext,
+    inner: Option<RuntimeTcpListener>,
+}
+
+impl RuntimeStealthTcpListener {
+    fn new(url: url::Url, socket_context: SocketContext) -> Self {
+        Self {
+            url,
+            socket_context,
+            inner: None,
+        }
+    }
+
+    fn bind_addr(&self) -> anyhow::Result<SocketAddr> {
+        let host = self
+            .url
+            .host_str()
+            .ok_or_else(|| anyhow::anyhow!("stealth listener URL missing bind host"))?;
+        let trimmed = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host);
+        let default_port = match self.url.scheme() {
+            "vless" => 443,
+            _ => 8388,
+        };
+        let port = self.url.port().unwrap_or(default_port);
+        let ip: std::net::IpAddr = trimmed
+            .parse()
+            .map_err(|e| anyhow::anyhow!("invalid stealth listener IP {trimmed}: {e}"))?;
+        Ok(SocketAddr::new(ip, port))
+    }
+}
+
+impl Debug for RuntimeStealthTcpListener {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RuntimeStealthTcpListener")
+            .field("scheme", &self.url.scheme())
+            .field("listening", &self.inner.is_some())
+            .finish()
+    }
+}
+
+#[async_trait]
+impl SocketListener for RuntimeStealthTcpListener {
+    type Accepted = AcceptedTransport<RuntimeTcpSocket>;
+
+    async fn listen(&mut self) -> anyhow::Result<()> {
+        if self.inner.is_none() {
+            let bind_addr = self.bind_addr()?;
+            let mut options = TcpListenOptions::direct_connect(bind_addr);
+            options.bind = options.bind.with_context(self.socket_context.clone());
+            let listener = bind_tcp_listener(options).await?;
+            if let Ok(local_addr) = listener.local_addr() {
+                let _ = self.url.set_port(Some(local_addr.port()));
+            }
+            self.inner = Some(listener);
+        }
+        Ok(())
+    }
+
+    async fn accept(&mut self) -> anyhow::Result<Self::Accepted> {
+        let listener = self
+            .inner
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("stealth TCP listener is not started"))?;
+        let (socket, _) = listener.accept().await?;
+        Ok(AcceptedTransport::Tcp {
+            socket,
+            local_url: self.url.clone(),
+            upgrade_permit: None,
+        })
+    }
+
+    fn local_url(&self) -> url::Url {
+        self.url.clone()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,6 +267,8 @@ mod tests {
             cfg!(feature = "faketcp")
         );
         assert_eq!(factory.supports_scheme("unix"), cfg!(unix));
+        assert!(factory.supports_scheme("ss2022"));
+        assert!(factory.supports_scheme("vless"));
         assert!(!factory.supports_scheme("tcp"));
     }
 

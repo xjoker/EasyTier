@@ -218,6 +218,8 @@ mod tests {
         assert!(server.supports_scheme("tcp"));
         assert!(server.supports_scheme("udp"));
         assert!(server.supports_scheme("ring"));
+        assert!(server.supports_scheme("ss2022"));
+        assert!(server.supports_scheme("vless"));
         assert_eq!(server.supports_scheme("unix"), cfg!(unix));
         assert_eq!(server.supports_scheme("ws"), cfg!(feature = "websocket"));
         assert_eq!(server.supports_scheme("wg"), cfg!(feature = "wireguard"));
