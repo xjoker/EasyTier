@@ -171,13 +171,26 @@ impl EffectiveCost {
         state: PathState,
         transport: TransportKind,
     ) -> Self {
-        let observed_capacity_bps = snap.estimated_capacity_bps.or_else(|| {
-            let gp = snap.fast_5s.delivered_goodput_bps;
-            let under_active_load = gp >= ACTIVE_LOAD_GOODPUT_THRESHOLD_BPS
-                || (gp > 0.0
-                    && (snap.rtt_inflation_ratio() > 1.5 || snap.effective_loss_rate() > 0.003));
-            under_active_load.then_some(gp)
-        });
+        let gp = snap.fast_5s.delivered_goodput_bps;
+        let has_congestion_signal = snap.qos_throttled
+            || snap.rtt_inflation_ratio() > 1.5
+            || snap.effective_loss_rate() > 0.003;
+        let active_congested_goodput_bps = (gp > 0.0 && has_congestion_signal).then_some(gp);
+        let active_fallback_goodput_bps =
+            (gp >= ACTIVE_LOAD_GOODPUT_THRESHOLD_BPS).then_some(gp);
+        let observed_capacity_bps = match (
+            snap.estimated_capacity_bps,
+            active_congested_goodput_bps,
+            active_fallback_goodput_bps,
+        ) {
+            // An idle micro-train can fit inside a CAR token bucket (e.g. 5KB < 16KB burst)
+            // and report wire-speed capacity; under active congested load, take the tighter bound.
+            (Some(est), Some(cgp), _) => Some(est.min(cgp)),
+            (Some(est), None, _) => Some(est),
+            (None, Some(cgp), _) => Some(cgp),
+            (None, None, Some(fgp)) => Some(fgp),
+            (None, None, None) => None,
+        };
         Self::compute(EffectiveCostInput {
             rtt_p50_ms: snap.effective_rtt_p50_ms(),
             rtt_p95_ms: snap.effective_rtt_p95_ms(),
@@ -328,6 +341,109 @@ mod tests {
             "50Mbps 25ms path ({}) must outrank 2Mbps 15ms policed path ({})",
             fast_path.total,
             throttled_path.total
+        );
+    }
+
+    #[test]
+    fn car_5mbit_15ms_udp_loses_decisively_to_clean_30ms_bgp_relay() {
+        use std::time::{Duration, Instant};
+
+        use crate::peers::path::quality::{
+            PathQualityTracker, PingTelemetryTail, TELEMETRY_FLAG_REMOTE_COUNTERS,
+            UdpQosMicroTrain, UdpQosMicroTrainConfig,
+        };
+
+        let clean_relay = EffectiveCost::compute(EffectiveCostInput {
+            rtt_p50_ms: 30.0,
+            rtt_p95_ms: 32.0,
+            baseline_rtt_ms: 30.0,
+            loss_rate: 0.0,
+            qos_throttled: false,
+            observed_capacity_bps: Some(500_000_000.0),
+            transport: TransportKind::Tcp,
+            transport_bias_override: None,
+            state: Some(PathState::Healthy),
+        });
+        assert!((clean_relay.total - 34.0).abs() < 1e-6);
+
+        // Case 1: 44B ping RTT=15ms / 0% loss, idle micro-train fit in 16KB TBF burst
+        // (reported 600Mbps), then active traffic hits 5Mbps CAR with 1% tail drops.
+        let t0 = Instant::now();
+        let mut tracker = PathQualityTracker::new();
+        tracker.record_pong(
+            t0,
+            15_000,
+            100,
+            128_000,
+            0,
+            Some(PingTelemetryTail::new(
+                TELEMETRY_FLAG_REMOTE_COUNTERS,
+                0,
+                0,
+                100,
+                128_000,
+            )),
+        );
+        // Idle 4x1280B burst fits inside 16KB token bucket -> falsely high 600Mbps estimate.
+        let idle_train = UdpQosMicroTrain::evaluate_with_dispersion(
+            UdpQosMicroTrainConfig::default(),
+            15.0,
+            &[Some(15.0), Some(15.0), Some(15.0), Some(15.1)],
+            Some(Duration::from_micros(50)),
+        );
+        tracker.record_qos_train(t0 + Duration::from_secs(2), idle_train);
+
+        // Active 1s interval: sent 500 pkts (640KB), remote received 495 pkts (625KB = 5Mbps, 1% loss)
+        // while 44B ping RTT stays 15ms.
+        tracker.record_pong(
+            t0 + Duration::from_secs(3),
+            15_000,
+            600,
+            768_000,
+            0,
+            Some(PingTelemetryTail::new(
+                TELEMETRY_FLAG_REMOTE_COUNTERS,
+                0,
+                0,
+                595,
+                753_000,
+            )),
+        );
+        let snap_goodput = tracker.snapshot(t0 + Duration::from_secs(3));
+        let cost_goodput = EffectiveCost::from_snapshot(
+            &snap_goodput,
+            PathState::Healthy,
+            TransportKind::Udp,
+        );
+        assert!(
+            cost_goodput.bandwidth_penalty >= 70.0,
+            "5Mbps CAR goodput must incur bandwidth penalty despite stale idle estimate, got {:?}",
+            cost_goodput
+        );
+        assert!(
+            cost_goodput.total > clean_relay.total * 2.5,
+            "15ms 5Mbps CAR link ({:.1}) must lose decisively to 30ms clean relay ({:.1})",
+            cost_goodput.total,
+            clean_relay.total
+        );
+
+        // Case 2: 4x1280B micro-train drops 2/4 packets under CAR policing while 44B RTT=15ms.
+        let car_train = UdpQosMicroTrain::evaluate_with_dispersion(
+            UdpQosMicroTrainConfig::default(),
+            15.0,
+            &[Some(15.0), Some(16.0), None, None],
+            Some(Duration::from_millis(2)),
+        );
+        assert!(car_train.qos_throttled);
+        tracker.record_qos_train(t0 + Duration::from_secs(4), car_train);
+        let snap_burst = tracker.snapshot(t0 + Duration::from_secs(4));
+        let cost_burst =
+            EffectiveCost::from_snapshot(&snap_burst, PathState::Degraded, TransportKind::Udp);
+        assert!(
+            cost_burst.total > clean_relay.total * 10.0,
+            "15ms CAR link dropping 2/4 burst probes ({:.1}) must be decisively worse than 30ms relay ({:.1})",
+            cost_burst.total,
+            clean_relay.total
         );
     }
 }

@@ -277,8 +277,9 @@ impl PeerCenterInstance {
                 };
 
                 if resp == GetGlobalPeerMapResponse::default() {
-                    // digest match, no need to update
-                    return Ok(15000);
+                    // digest match, no need to update; poll faster during initial convergence
+                    let map_len = ctx.job_ctx.global_peer_map.read().unwrap().map.len();
+                    return Ok(if map_len < 2 { 2000 } else { 5000 });
                 }
 
                 tracing::info!(
@@ -287,6 +288,7 @@ impl PeerCenterInstance {
                     resp.digest
                 );
 
+                let map_len = resp.global_peer_map.len();
                 *ctx.job_ctx.global_peer_map.write().unwrap() = GlobalPeerMap {
                     map: resp.global_peer_map,
                 };
@@ -297,7 +299,7 @@ impl PeerCenterInstance {
                     .global_peer_map_update_time
                     .store(Instant::now());
 
-                Ok(15000)
+                Ok(if map_len < 2 { 2000 } else { 5000 })
             })
             .await;
     }
@@ -338,7 +340,7 @@ impl PeerCenterInstance {
                 let prev_costs = job_ctx.last_report_costs.lock().await.clone();
                 let membership_changed = prev_costs.len() != peer_costs.len()
                     || !prev_costs.keys().eq(peer_costs.keys());
-                let cost_changed_materially = elapsed_secs >= 5
+                let cost_changed_materially = elapsed_secs >= 2
                     && peer_costs.iter().any(|(pid, &cost)| {
                         prev_costs.get(pid).is_some_and(|&prev| {
                             let diff = (cost - prev).abs();
@@ -351,7 +353,7 @@ impl PeerCenterInstance {
                     && !membership_changed
                     && !cost_changed_materially
                 {
-                    return Ok(5000);
+                    return Ok(2000);
                 }
 
                 let ret = client
@@ -372,7 +374,7 @@ impl PeerCenterInstance {
                     tracing::error!("report peers to center server got error result: {:?}", ret);
                 }
 
-                Ok(5000)
+                Ok(2000)
             })
             .await;
     }
