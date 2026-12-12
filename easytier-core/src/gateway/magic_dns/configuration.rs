@@ -1,5 +1,9 @@
 use crate::config::dns::compile_dns;
-pub use crate::config::dns::{DnsZone as Zone, parse_origin};
+pub use crate::config::dns::{
+    DEFAULT_MAGIC_DNS_FAKE_IP, DnsZone as Zone, MAGIC_DNS_FAKE_IP_ENV, MAGIC_DNS_FORWARDS_ENV,
+    MagicDnsFusionConfig, parse_magic_dns_fake_ip, parse_origin, parse_zone_forwards,
+    resolve_magic_dns_fake_ip, resolve_zone_forwards, zone_forwards_from_env,
+};
 use crate::config::toml::{ConfigLoader, DEFAULT_ET_DNS_ZONE, DnsConfig};
 use anyhow::Context;
 use hickory_proto::rr::LowerName;

@@ -1,6 +1,9 @@
 //! Shared compilation of file and management DNS input into validated RRsets.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::{Ipv4Addr, SocketAddr},
+};
 
 use anyhow::{Context, bail, ensure};
 use easytier_proto::core_config::{DnsConfigRaw, DnsRecordRaw, DnsRecordType, DnsZoneConfigRaw};
@@ -14,6 +17,156 @@ use hickory_proto::{
         txt::RDataParser,
     },
 };
+
+/// Default MagicDNS resolver IPv4 address (`100.100.100.101`).
+///
+/// Note that `100.100.100.101` sits inside Tailscale's `100.64.0.0/10` CGNAT
+/// range, so deployments fusing EasyTier with Tailscale can override it via
+/// [`MagicDnsFusionConfig`] or the [`MAGIC_DNS_FAKE_IP_ENV`] environment variable.
+pub const DEFAULT_MAGIC_DNS_FAKE_IP: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 101);
+
+/// Environment variable overriding the MagicDNS fake IPv4 address.
+pub const MAGIC_DNS_FAKE_IP_ENV: &str = "ET_MAGIC_DNS_IP";
+
+/// Environment variable configuring split-horizon DNS zone forwarding.
+///
+/// Format: comma- or semicolon-separated `zone=host:port` entries, e.g.
+/// `ET_MAGIC_DNS_FORWARDS="ts.net=100.100.100.100:53"`.
+pub const MAGIC_DNS_FORWARDS_ENV: &str = "ET_MAGIC_DNS_FORWARDS";
+
+/// Runtime overrides for MagicDNS fake-IP parameterization and split-horizon
+/// zone forwarding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MagicDnsFusionConfig {
+    pub fake_ip: Option<Ipv4Addr>,
+    pub zone_forwards: Vec<(String, SocketAddr)>,
+}
+
+impl Default for MagicDnsFusionConfig {
+    fn default() -> Self {
+        Self {
+            fake_ip: None,
+            zone_forwards: Vec::new(),
+        }
+    }
+}
+
+impl MagicDnsFusionConfig {
+    /// Resolves the effective MagicDNS fake IP:
+    /// explicit config -> `ET_MAGIC_DNS_IP` env var -> [`DEFAULT_MAGIC_DNS_FAKE_IP`].
+    pub fn effective_fake_ip(&self) -> anyhow::Result<Ipv4Addr> {
+        let env_val = std::env::var(MAGIC_DNS_FAKE_IP_ENV).ok();
+        parse_magic_dns_fake_ip(self.fake_ip, env_val.as_deref())
+    }
+
+    /// Resolves the effective split-horizon zone forwards by merging explicit
+    /// config entries with `ET_MAGIC_DNS_FORWARDS` (explicit config takes
+    /// precedence on duplicate normalized zone origins).
+    pub fn effective_zone_forwards(&self) -> anyhow::Result<Vec<(LowerName, SocketAddr)>> {
+        let env_val = std::env::var(MAGIC_DNS_FORWARDS_ENV).ok();
+        resolve_zone_forwards(&self.zone_forwards, env_val.as_deref())
+    }
+}
+
+/// Parses the effective MagicDNS fake IPv4 address from an explicit override,
+/// an optional environment variable value, or [`DEFAULT_MAGIC_DNS_FAKE_IP`].
+pub fn parse_magic_dns_fake_ip(
+    configured: Option<Ipv4Addr>,
+    env_override: Option<&str>,
+) -> anyhow::Result<Ipv4Addr> {
+    if let Some(ip) = configured {
+        ensure!(
+            !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast(),
+            "magic DNS fake IP {ip} must be a valid unicast IPv4 address"
+        );
+        return Ok(ip);
+    }
+    if let Some(raw) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        let ip: Ipv4Addr = raw
+            .parse()
+            .with_context(|| format!("invalid {MAGIC_DNS_FAKE_IP_ENV} IPv4 address: {raw:?}"))?;
+        ensure!(
+            !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast(),
+            "{MAGIC_DNS_FAKE_IP_ENV} IP {ip} must be a valid unicast IPv4 address"
+        );
+        return Ok(ip);
+    }
+    Ok(DEFAULT_MAGIC_DNS_FAKE_IP)
+}
+
+/// Resolves the effective MagicDNS fake IP using an explicit override or
+/// `ET_MAGIC_DNS_IP`, falling back to [`DEFAULT_MAGIC_DNS_FAKE_IP`] on unset
+/// or invalid environment values.
+pub fn resolve_magic_dns_fake_ip(configured: Option<Ipv4Addr>) -> Ipv4Addr {
+    let env_val = std::env::var(MAGIC_DNS_FAKE_IP_ENV).ok();
+    match parse_magic_dns_fake_ip(configured, env_val.as_deref()) {
+        Ok(ip) => ip,
+        Err(err) => {
+            tracing::warn!(?err, "falling back to default MagicDNS fake IP");
+            DEFAULT_MAGIC_DNS_FAKE_IP
+        }
+    }
+}
+
+/// Parses a `zone=addr:port` specification string (comma- or semicolon-separated)
+/// into `(zone, SocketAddr)` pairs.
+pub fn parse_zone_forwards(spec: &str) -> anyhow::Result<Vec<(String, SocketAddr)>> {
+    let mut forwards = Vec::new();
+    for entry in spec.split([',', ';']) {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let (raw_zone, raw_addr) = entry.split_once('=').with_context(|| {
+            format!("invalid zone forward entry {entry:?}: expected zone=ip:port")
+        })?;
+        let origin = parse_origin(raw_zone.trim())
+            .with_context(|| format!("invalid zone forward origin in {entry:?}"))?;
+        let addr: SocketAddr = raw_addr
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid zone forward upstream address in {entry:?}"))?;
+        forwards.push((origin.to_string(), addr));
+    }
+    Ok(forwards)
+}
+
+/// Reads split-horizon zone forwards from [`MAGIC_DNS_FORWARDS_ENV`].
+pub fn zone_forwards_from_env() -> anyhow::Result<Vec<(String, SocketAddr)>> {
+    match std::env::var(MAGIC_DNS_FORWARDS_ENV) {
+        Ok(spec) => parse_zone_forwards(&spec),
+        Err(std::env::VarError::NotPresent) => Ok(Vec::new()),
+        Err(err) => Err(err).context(format!("failed to read {MAGIC_DNS_FORWARDS_ENV}")),
+    }
+}
+
+/// Normalizes and merges configured and environment split-horizon zone forwards.
+/// Explicit `configured` entries override `env_spec` entries for the same zone.
+/// Returned entries are sorted from most-specific (most labels) to least-specific.
+pub fn resolve_zone_forwards(
+    configured: &[(String, SocketAddr)],
+    env_spec: Option<&str>,
+) -> anyhow::Result<Vec<(LowerName, SocketAddr)>> {
+    let mut by_origin = BTreeMap::<LowerName, SocketAddr>::new();
+    if let Some(spec) = env_spec.map(str::trim).filter(|s| !s.is_empty()) {
+        for (zone, addr) in parse_zone_forwards(spec)? {
+            let origin = parse_origin(&zone)?;
+            by_origin.insert(origin, addr);
+        }
+    }
+    for (zone, addr) in configured {
+        let origin = parse_origin(zone).with_context(|| format!("invalid forward zone {zone:?}"))?;
+        by_origin.insert(origin, *addr);
+    }
+    let mut resolved: Vec<(LowerName, SocketAddr)> = by_origin.into_iter().collect();
+    resolved.sort_by(|(left, _), (right, _)| {
+        right
+            .num_labels()
+            .cmp(&left.num_labels())
+            .then_with(|| left.cmp(right))
+    });
+    Ok(resolved)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DnsZone {
