@@ -2875,6 +2875,7 @@ dependencies = [
  "http",
  "lru",
  "parking_lot 0.12.5",
+ "prost",
  "rand 0.8.8",
  "rcgen",
  "ring",

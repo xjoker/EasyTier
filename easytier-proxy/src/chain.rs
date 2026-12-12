@@ -11,9 +11,7 @@ use crate::protocol::socks5::Socks5Connector;
 use crate::protocol::ss2022::{Ss2022Cipher, Ss2022Connector};
 use crate::protocol::vless::VlessConnector;
 use crate::target::ProxyTarget;
-use crate::transport::{
-    LayeredTransport, StreamTransport, TlsClientTransport, WsClientTransport,
-};
+use crate::transport::{LayeredTransport, StreamTransport, TlsClientTransport, WsClientTransport};
 
 /// Optional stream transport configuration (TLS, WebSocket, or WSS).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,7 +22,7 @@ pub struct TransportConfig {
     /// Optional SNI override for TLS (defaults to the hop's host).
     #[serde(default)]
     pub sni: Option<String>,
-    /// Optional ALPN protocols (e.g. `["http/1.1"]`).
+    /// ALPN override. Defaults to HTTP/1.1 for WSS and to none for raw TLS.
     #[serde(default)]
     pub alpn: Vec<String>,
     /// Skip server TLS certificate verification (intended for self-signed tests).
@@ -33,10 +31,10 @@ pub struct TransportConfig {
     /// Enable WebSocket framing (combine with `tls = true` for WSS).
     #[serde(default)]
     pub ws: bool,
-    /// WebSocket request path (defaults to `/`).
+    /// WebSocket request path (defaults to `/`). `?ed=N` sets the early-data limit in bytes.
     #[serde(default)]
     pub ws_path: Option<String>,
-    /// Optional WebSocket `Host` header override (defaults to SNI or hop host).
+    /// WebSocket `Host` override. Defaults to TLS SNI for WSS or the hop host.
     #[serde(default)]
     pub ws_host: Option<String>,
 }
@@ -47,9 +45,16 @@ impl TransportConfig {
             return Ok(None);
         }
         let mut layered = LayeredTransport::new();
+        let configured_sni = self.sni.as_deref().filter(|name| !name.is_empty());
+        let sni = configured_sni.unwrap_or(default_host);
         if self.tls {
-            let sni = self.sni.as_deref().unwrap_or(default_host);
-            let alpn = self.alpn.iter().map(|s| s.as_bytes().to_vec()).collect();
+            // Raw TLS offers no ALPN by default: it may carry an HTTP/1.1 CONNECT hop,
+            // which breaks if the peer selects h2.
+            let alpn = if self.alpn.is_empty() && self.ws {
+                vec![b"http/1.1".to_vec()]
+            } else {
+                self.alpn.iter().map(|s| s.as_bytes().to_vec()).collect()
+            };
             let tls = TlsClientTransport::new(sni, alpn, Vec::new(), self.insecure_skip_verify)?;
             layered = layered.push(Arc::new(tls));
         }
@@ -57,8 +62,8 @@ impl TransportConfig {
             let host = self
                 .ws_host
                 .as_deref()
-                .or(self.sni.as_deref())
-                .unwrap_or(default_host);
+                .filter(|host| !host.is_empty())
+                .unwrap_or(if self.tls { sni } else { default_host });
             let path = self.ws_path.as_deref().unwrap_or("/");
             layered = layered.push(Arc::new(WsClientTransport::new(host, path)));
         }
@@ -85,7 +90,7 @@ pub enum ProxyHopProtocolConfig {
     },
     Ss2022 {
         cipher: Ss2022Cipher,
-        /// Base64-encoded 32-byte PSK.
+        /// Base64-encoded PSK with the selected cipher's key length.
         psk: String,
     },
     Vless {
@@ -209,7 +214,9 @@ impl ProxyChain {
                 ProxyHopProtocolConfig::HttpConnect { username, password } => {
                     let conn = match (username, password) {
                         (Some(u), Some(p)) => HttpConnectConnector::with_auth(u.clone(), p.clone()),
-                        (Some(u), None) => HttpConnectConnector::with_auth(u.clone(), String::new()),
+                        (Some(u), None) => {
+                            HttpConnectConnector::with_auth(u.clone(), String::new())
+                        }
                         _ => HttpConnectConnector::new(),
                     };
                     Arc::new(conn)

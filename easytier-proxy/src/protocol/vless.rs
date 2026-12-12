@@ -8,6 +8,7 @@ use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use bytes::{BufMut, Bytes, BytesMut};
+use prost::Message;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use uuid::Uuid;
@@ -22,6 +23,14 @@ const VLESS_CMD_TCP: u8 = 0x01;
 const VLESS_ATYP_IPV4: u8 = 0x01;
 const VLESS_ATYP_DOMAIN: u8 = 0x02;
 const VLESS_ATYP_IPV6: u8 = 0x03;
+
+#[derive(Clone, PartialEq, Message)]
+struct Addons {
+    #[prost(string, tag = "1")]
+    flow: String,
+    #[prost(bytes, tag = "2")]
+    seed: Vec<u8>,
+}
 
 /// Outbound VLESS v0 client connector with optional stream transport wrapper (TLS / WS / WSS).
 #[derive(Clone)]
@@ -108,9 +117,14 @@ struct VlessClientStream {
 
 enum ClientRespState {
     /// Reading `[version(1B), addons_len(1B)]`.
-    ReadingHead { buf: [u8; 2], filled: usize },
-    /// Skipping `remaining` addon bytes.
-    SkippingAddons { remaining: usize },
+    ReadingHead {
+        buf: [u8; 2],
+        filled: usize,
+    },
+    ReadingAddons {
+        buf: Vec<u8>,
+        filled: usize,
+    },
     /// Response header consumed; pass-through.
     Ready,
 }
@@ -133,6 +147,9 @@ impl AsyncRead for VlessClientStream {
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if out.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         let this = &mut *self;
         loop {
             match &mut this.resp_state {
@@ -167,16 +184,15 @@ impl AsyncRead for VlessClientStream {
                     if addons_len == 0 {
                         this.resp_state = ClientRespState::Ready;
                     } else {
-                        this.resp_state = ClientRespState::SkippingAddons {
-                            remaining: addons_len,
+                        this.resp_state = ClientRespState::ReadingAddons {
+                            buf: vec![0; addons_len],
+                            filled: 0,
                         };
                     }
                 }
-                ClientRespState::SkippingAddons { remaining } => {
-                    let mut discard = [0u8; 256];
-                    while *remaining > 0 {
-                        let to_read = (*remaining).min(discard.len());
-                        let mut rb = ReadBuf::new(&mut discard[..to_read]);
+                ClientRespState::ReadingAddons { buf, filled } => {
+                    while *filled < buf.len() {
+                        let mut rb = ReadBuf::new(&mut buf[*filled..]);
                         match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
                             Poll::Pending => return Poll::Pending,
                             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -188,10 +204,12 @@ impl AsyncRead for VlessClientStream {
                                         "EOF while reading VLESS response addons",
                                     )));
                                 }
-                                *remaining -= n;
+                                *filled += n;
                             }
                         }
                     }
+                    Addons::decode(buf.as_slice())
+                        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
                     this.resp_state = ClientRespState::Ready;
                 }
             }
@@ -337,6 +355,8 @@ impl VlessServer {
         // Need addons + cmd(1) + port(2) + addr_type(1)
         let base_offset = 18 + addons_len;
         Self::read_at_least(stream, peeked, base_offset + 4).await?;
+        Addons::decode(&peeked[18..base_offset])
+            .map_err(|err| ProxyError::Protocol(format!("invalid VLESS request addons: {err}")))?;
 
         let cmd = peeked[base_offset];
         if cmd != VLESS_CMD_TCP {
@@ -374,10 +394,7 @@ impl VlessServer {
                     std::str::from_utf8(&peeked[addr_start + 1..addr_start + 1 + domain_len])
                         .map_err(|_| ProxyError::Protocol("non-UTF8 VLESS domain".into()))?
                         .to_string();
-                (
-                    ProxyTarget::Domain(host, port),
-                    addr_start + 1 + domain_len,
-                )
+                (ProxyTarget::Domain(host, port), addr_start + 1 + domain_len)
             }
             VLESS_ATYP_IPV6 => {
                 Self::read_at_least(stream, peeked, addr_start + 16).await?;
@@ -406,5 +423,30 @@ impl fmt::Debug for VlessServer {
             .field("allowed_uuid_count", &self.allowed_uuids.len())
             .field("fallback_addr", &self.fallback_addr)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::duplex;
+
+    #[tokio::test]
+    async fn vless_response_validates_protobuf_addons_before_payload() {
+        let target = ProxyTarget::domain("localhost", 80).unwrap();
+        let connector = VlessConnector::new(Uuid::nil());
+
+        let (client, mut server) = duplex(128);
+        let mut stream = connector.connect(Box::new(client), &target).await.unwrap();
+        server.write_all(b"\x00\x03\x12\x01xecho").await.unwrap();
+        let mut payload = [0; 4];
+        stream.read_exact(&mut payload).await.unwrap();
+        assert_eq!(&payload, b"echo");
+
+        let (client, mut server) = duplex(128);
+        let mut stream = connector.connect(Box::new(client), &target).await.unwrap();
+        server.write_all(b"\x00\x01\x00echo").await.unwrap();
+        let err = stream.read_exact(&mut payload).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

@@ -151,6 +151,7 @@ pub(crate) fn sanitize_url_for_info(url: &Url) -> Url {
 
 pub(crate) fn parse_ss2022_cipher(cipher: &str) -> anyhow::Result<Ss2022Cipher> {
     match cipher {
+        "2022-blake3-aes-128-gcm" => Ok(Ss2022Cipher::Aes128Gcm),
         "2022-blake3-aes-256-gcm" => Ok(Ss2022Cipher::Aes256Gcm),
         "2022-blake3-chacha20-poly1305" => Ok(Ss2022Cipher::ChaCha20Poly1305),
         other => bail!("unsupported Shadowsocks-2022 cipher: {other}"),
