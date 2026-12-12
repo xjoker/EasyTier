@@ -293,7 +293,8 @@ impl EffectiveCost {
             || snap.effective_loss_rate() > 0.003;
         // Under congested load the current goodput is the tightest capacity bound: the
         // max filter may still hold a peak from before a policer engaged.
-        let congested_goodput_bps = (gp > 0.0 && has_congestion_signal).then_some(gp);
+        let congested_goodput_bps =
+            (gp >= ACTIVE_LOAD_GOODPUT_THRESHOLD_BPS && has_congestion_signal).then_some(gp);
         let estimate_bps = snap.capacity.map(|c| c.conservative_bps());
         let capacity_bps = match (estimate_bps, congested_goodput_bps) {
             (Some(est), Some(cgp)) => Some(est.min(cgp)),

@@ -7,7 +7,8 @@
 //! - `min_interval` (extended by up to `jitter_ratio`) passed since the last advertisement.
 //!
 //! The advertised value is the representative of the raw cost's log bucket, so noise
-//! inside one bucket never produces a different integer. The same interval applies to failed links.
+//! inside one bucket never produces a different integer. Confirmed degradation can
+//! use a separate process-wide budget to advertise before the interval expires.
 
 use std::time::{Duration, Instant};
 
@@ -59,6 +60,7 @@ pub enum AdvertReason {
     Initial,
     BecameUnusable,
     Sustained,
+    Expedited,
 }
 
 impl AdvertReason {
@@ -67,6 +69,7 @@ impl AdvertReason {
             Self::Initial => "initial",
             Self::BecameUnusable => "became_unusable",
             Self::Sustained => "sustained_change",
+            Self::Expedited => "expedited_degradation",
         }
     }
 }
@@ -88,6 +91,7 @@ pub struct AdvertDamper {
     /// Direction (+1 up / -1 down) and length of the current out-of-deadband streak.
     streak: Option<(i8, u32)>,
     next_allowed_at: Option<Instant>,
+    next_expedited_at: Option<Instant>,
     detached: bool,
 }
 
@@ -114,6 +118,20 @@ impl AdvertDamper {
         unusable: bool,
         jitter: f64,
     ) -> Option<AdvertChange> {
+        self.observe_with_expedite(cfg, now, raw_cost, unusable, jitter, || false)
+    }
+
+    /// Reserve an expedited advertisement only when a worsening cost would
+    /// otherwise have to wait. Each link can use this path once per hold interval.
+    pub(in crate::peers::path) fn observe_with_expedite(
+        &mut self,
+        cfg: &DamperConfig,
+        now: Instant,
+        raw_cost: f64,
+        unusable: bool,
+        jitter: f64,
+        reserve_expedited: impl FnOnce() -> bool,
+    ) -> Option<AdvertChange> {
         if !raw_cost.is_finite() {
             return None;
         }
@@ -138,13 +156,19 @@ impl AdvertDamper {
                 };
                 self.streak = Some((dir, count));
                 let interval_ok = self.next_allowed_at.is_none_or(|t| now >= t);
-                if count < cfg.persist_samples || !interval_ok {
-                    return None;
-                }
-                if unusable && !self.unusable {
-                    AdvertReason::BecameUnusable
+                if interval_ok && count >= cfg.persist_samples {
+                    if unusable && !self.unusable {
+                        AdvertReason::BecameUnusable
+                    } else {
+                        AdvertReason::Sustained
+                    }
+                } else if dir > 0
+                    && self.next_expedited_at.is_none_or(|t| now >= t)
+                    && reserve_expedited()
+                {
+                    AdvertReason::Expedited
                 } else {
-                    AdvertReason::Sustained
+                    return None;
                 }
             }
         };
@@ -162,6 +186,9 @@ impl AdvertDamper {
             .min_interval
             .mul_f64(1.0 + cfg.jitter_ratio * jitter.clamp(0.0, 1.0));
         self.next_allowed_at = Some(now + hold);
+        if reason == AdvertReason::Expedited {
+            self.next_expedited_at = self.next_allowed_at;
+        }
         Some(change)
     }
 }

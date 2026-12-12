@@ -282,6 +282,32 @@ fn storm_250_neighbors_one_hour_no_bulk_flow_sends_zero_probes() {
 }
 
 #[test]
+fn storm_250_neighbors_with_simultaneous_degradation_limits_expedited_adverts() {
+    let now = Instant::now();
+    let monitor = LinkMonitor::new(LinkMonitorConfig::default(), now);
+    let cfg = monitor.damper_config();
+    let mut neighbors = vec![AdvertDamper::default(); NEIGHBORS as usize];
+    for damper in &mut neighbors {
+        damper.observe(&cfg, now, 20.0, false, 0.0).unwrap();
+    }
+
+    let mut expedited = 0;
+    for second in 1..=10 {
+        let now = now + Duration::from_secs(second);
+        for damper in &mut neighbors {
+            let change = damper.observe_with_expedite(&cfg, now, 300.0, false, 0.0, || {
+                monitor.reserve_expedited_advert(now)
+            });
+            if let Some(change) = change {
+                assert_eq!(change.reason, AdvertReason::Expedited);
+                expedited += 1;
+            }
+        }
+        assert_eq!(expedited, 4 + second - 1);
+    }
+}
+
+#[test]
 fn storm_250_neighbors_one_hour_with_bulk_flows_stays_in_budget() {
     let cfg = LinkMonitorConfig::default();
     let r = simulate(true, 0xb01c);

@@ -191,6 +191,7 @@ pub fn derive_stable_instance_id(identity_private_key: &[u8; 32]) -> [u8; 16] {
 pub struct AttachedPeerRuntime {
     network_peer_manager: Arc<PeerManagerCore>,
     peer_manager: Arc<PeerManagerCore>,
+    #[cfg(test)]
     stable_peer_id: PeerId,
     packet_receiver: Mutex<HostPacketReceiver>,
     cleanup_resources: StdMutex<Option<AttachedCleanupResources>>,
@@ -210,6 +211,7 @@ impl AttachedPeerRuntime {
     ) -> anyhow::Result<Arc<Self>> {
         let runtime_handle = Handle::current();
         let network = network_runtime_config.snapshot();
+        #[cfg(test)]
         let stable_peer_id = derive_stable_peer_id(&config.identity_private_key);
         let (peer_snapshot, credential_public_key) = build_peer_snapshot(&network, &config)?;
         let credential_registration = match credential_public_key {
@@ -294,6 +296,7 @@ impl AttachedPeerRuntime {
         Ok(Arc::new(Self {
             network_peer_manager,
             peer_manager,
+            #[cfg(test)]
             stable_peer_id,
             packet_receiver: Mutex::new(packet_receiver),
             cleanup_resources: StdMutex::new(Some(AttachedCleanupResources {
@@ -313,12 +316,14 @@ impl AttachedPeerRuntime {
     }
 
     /// Deterministic peer ID derived from `identity_private_key`.
-    pub fn stable_peer_id(&self) -> PeerId {
+    #[cfg(test)]
+    fn stable_peer_id(&self) -> PeerId {
         self.stable_peer_id
     }
 
     /// Deterministic instance UUID derived from `identity_private_key`.
-    pub fn instance_id(&self) -> uuid::Uuid {
+    #[cfg(test)]
+    fn instance_id(&self) -> uuid::Uuid {
         self.peer_manager.instance_id()
     }
     #[cfg(test)]
