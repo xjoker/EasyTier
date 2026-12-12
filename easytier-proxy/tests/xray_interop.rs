@@ -9,8 +9,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use easytier_proxy::{
-    ProxyChain, ProxyHopConfig, ProxyHopProtocolConfig, ProxyProfileConfig, ProxyTarget,
-    TcpBaseDialer, TransportConfig,
+    BoxStream, ProxyChain, ProxyHopConfig, ProxyHopProtocolConfig, ProxyProfileConfig, ProxyTarget,
+    StreamTransport, TcpBaseDialer, TlsClientTransport, TlsServerTransport, TransportConfig,
 };
 use rand::{RngCore, SeedableRng, rngs::StdRng};
 use serde_json::{Value, json};
@@ -23,6 +23,34 @@ use uuid::Uuid;
 const TEST_TIMEOUT: Duration = Duration::from_secs(15);
 const WS_PATH: &str = "/xray-interop";
 const WS_HOST: &str = "ws.example.test";
+
+#[derive(Clone, Copy)]
+enum VisionTarget {
+    Plain,
+    Tls,
+}
+
+struct EchoOptions {
+    domain_target: bool,
+    tls: bool,
+}
+
+struct EchoTls {
+    client: TlsClientTransport,
+    server: TlsServerTransport,
+}
+
+impl EchoTls {
+    fn new() -> Result<Self> {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
+        let roots = vec![cert.cert.der().clone()];
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+        Ok(Self {
+            client: TlsClientTransport::new("localhost", vec![], roots.clone(), false)?,
+            server: TlsServerTransport::new(roots, key.into(), vec![])?,
+        })
+    }
+}
 
 struct Xray {
     child: Child,
@@ -131,12 +159,12 @@ async fn echo_round_trip(
     addr: SocketAddr,
     protocol: ProxyHopProtocolConfig,
     transport: TransportConfig,
-    domain_target: bool,
+    options: EchoOptions,
     relay: TcpListener,
     echo: TcpListener,
 ) -> Result<()> {
     let echo_addr = echo.local_addr()?;
-    let target = if domain_target {
+    let target = if options.domain_target {
         ProxyTarget::domain("localhost", echo_addr.port())?
     } else {
         ProxyTarget::from(echo_addr)
@@ -152,13 +180,18 @@ async fn echo_round_trip(
         },
         Arc::new(TcpBaseDialer::default()),
     )?;
+    let echo_tls = options.tls.then(EchoTls::new).transpose()?;
 
     let serve = async {
         let (stream, _) = echo
             .accept()
             .await
             .context("accepting the echo connection")?;
-        let (mut reader, mut writer) = stream.into_split();
+        let stream: BoxStream = match &echo_tls {
+            Some(tls) => tls.server.accept(Box::new(stream)).await?,
+            None => Box::new(stream),
+        };
+        let (mut reader, mut writer) = io::split(stream);
         io::copy(&mut reader, &mut writer)
             .await
             .context("echoing payload")?;
@@ -169,6 +202,14 @@ async fn echo_round_trip(
             .connect(&target)
             .await
             .context("connecting through Xray")?;
+        let stream = match &echo_tls {
+            Some(tls) => tls
+                .client
+                .wrap(stream)
+                .await
+                .context("connecting to the TLS echo server")?,
+            None => stream,
+        };
         let (mut reader, mut writer) = io::split(stream);
         let mut rng = StdRng::seed_from_u64(2022);
         for size in [37, 64 * 1024, 1024 * 1024] {
@@ -210,14 +251,14 @@ async fn run_case(
     inbound: Value,
     protocol: Value,
     transport: TransportConfig,
-    domain_target: bool,
+    echo: EchoOptions,
 ) -> Result<()> {
     // Xray requires a port in its JSON config. Hold the reservation until the other listeners
     // are bound, so the OS cannot hand the same port to one of them.
     let reservation = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let addr = reservation.local_addr()?;
     let relay = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    let echo = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let echo_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     drop(reservation);
     let mut xray = Xray::start(&bin, dir, addr, inbound, relay.local_addr()?)?;
     let result = async {
@@ -225,7 +266,7 @@ async fn run_case(
         let protocol = serde_json::from_value(protocol).context("loading the client protocol")?;
         timeout(
             TEST_TIMEOUT,
-            echo_round_trip(case, addr, protocol, transport, domain_target, relay, echo),
+            echo_round_trip(case, addr, protocol, transport, echo, relay, echo_listener),
         )
         .await
         .context("waiting for the echo round trip")?
@@ -251,7 +292,10 @@ async fn ss2022(method: &str, key_len: usize) -> Result<()> {
             inbound,
             protocol,
             TransportConfig::default(),
-            domain_target,
+            EchoOptions {
+                domain_target,
+                tls: false,
+            },
         )
         .await?;
     }
@@ -259,7 +303,13 @@ async fn ss2022(method: &str, key_len: usize) -> Result<()> {
 }
 
 /// `early_data` is the `?ed=N` limit appended to the client's WebSocket path.
-async fn vless(case: &str, tls: bool, ws: bool, early_data: Option<usize>) -> Result<()> {
+async fn vless(
+    case: &str,
+    tls: bool,
+    ws: bool,
+    early_data: Option<usize>,
+    vision: Option<VisionTarget>,
+) -> Result<()> {
     let Some(bin) = xray_bin() else { return Ok(()) };
     for domain_target in [true, false] {
         let dir = tempdir()?;
@@ -277,6 +327,10 @@ async fn vless(case: &str, tls: bool, ws: bool, early_data: Option<usize>) -> Re
                 "rejectUnknownSni": true,
                 "certificates": [{ "certificateFile": cert_path, "keyFile": key_path }]
             });
+            if vision.is_some() {
+                stream["tlsSettings"]["minVersion"] = json!("1.3");
+                stream["tlsSettings"]["maxVersion"] = json!("1.3");
+            }
             transport.tls = true;
             transport.insecure_skip_verify = true;
             transport.sni = Some("localhost".into());
@@ -290,12 +344,17 @@ async fn vless(case: &str, tls: bool, ws: bool, early_data: Option<usize>) -> Re
             });
             transport.ws_host = Some(WS_HOST.into());
         }
+        let mut client = json!({ "id": uuid });
+        let mut protocol = json!({ "protocol": "vless", "uuid": uuid });
+        if vision.is_some() {
+            client["flow"] = json!("xtls-rprx-vision");
+            protocol["flow"] = client["flow"].clone();
+        }
         let inbound = json!({
             "protocol": "vless",
-            "settings": { "clients": [{ "id": uuid }], "decryption": "none" },
+            "settings": { "clients": [client], "decryption": "none" },
             "streamSettings": stream
         });
-        let protocol = json!({ "protocol": "vless", "uuid": uuid });
         run_case(
             case,
             bin.clone(),
@@ -303,7 +362,10 @@ async fn vless(case: &str, tls: bool, ws: bool, early_data: Option<usize>) -> Re
             inbound,
             protocol,
             transport,
-            domain_target,
+            EchoOptions {
+                domain_target,
+                tls: matches!(vision, Some(VisionTarget::Tls)),
+            },
         )
         .await?;
     }
@@ -327,36 +389,60 @@ async fn ss2022_chacha20_poly1305() -> Result<()> {
 
 #[tokio::test]
 async fn vless_tcp() -> Result<()> {
-    vless("vless-tcp", false, false, None).await
+    vless("vless-tcp", false, false, None, None).await
 }
 
 #[tokio::test]
 async fn vless_tls() -> Result<()> {
-    vless("vless-tls", true, false, None).await
+    vless("vless-tls", true, false, None, None).await
+}
+
+#[tokio::test]
+async fn vless_vision_tls13() -> Result<()> {
+    vless(
+        "vless-vision-tls13",
+        true,
+        false,
+        None,
+        Some(VisionTarget::Plain),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn vless_vision_tls13_to_tls_target() -> Result<()> {
+    vless(
+        "vless-vision-tls13-to-tls",
+        true,
+        false,
+        None,
+        Some(VisionTarget::Tls),
+    )
+    .await
 }
 
 #[tokio::test]
 async fn vless_ws() -> Result<()> {
-    vless("vless-ws", false, true, None).await
+    vless("vless-ws", false, true, None, None).await
 }
 
 #[tokio::test]
 async fn vless_ws_early_data() -> Result<()> {
-    vless("vless-ws-ed256", false, true, Some(256)).await
+    vless("vless-ws-ed256", false, true, Some(256), None).await
 }
 
 #[tokio::test]
 async fn vless_wss() -> Result<()> {
-    vless("vless-wss", true, true, None).await
+    vless("vless-wss", true, true, None, None).await
 }
 
 #[tokio::test]
 async fn vless_wss_early_data() -> Result<()> {
-    vless("vless-wss-ed256", true, true, Some(256)).await
+    vless("vless-wss-ed256", true, true, Some(256), None).await
 }
 
 /// A limit smaller than the request header makes the client upgrade without early data.
 #[tokio::test]
 async fn vless_wss_early_data_over_limit() -> Result<()> {
-    vless("vless-wss-ed1", true, true, Some(1)).await
+    vless("vless-wss-ed1", true, true, Some(1), None).await
 }

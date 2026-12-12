@@ -4,7 +4,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use async_trait::async_trait;
 use bytes::{BufMut, Bytes, BytesMut};
@@ -16,8 +16,11 @@ use uuid::Uuid;
 use crate::dialer::{BoxStream, PrefixedStream, ProxyConnector};
 use crate::error::{ProxyError, ProxyResult};
 use crate::target::ProxyTarget;
-use crate::transport::StreamTransport;
+use crate::transport::{StreamTransport, TlsClientTransport};
 
+mod vision;
+
+pub(crate) const VISION_FLOW: &str = "xtls-rprx-vision";
 const VLESS_VERSION: u8 = 0x00;
 const VLESS_CMD_TCP: u8 = 0x01;
 const VLESS_ATYP_IPV4: u8 = 0x01;
@@ -36,20 +39,32 @@ struct Addons {
 #[derive(Clone)]
 pub struct VlessConnector {
     uuid: Uuid,
-    transport: Option<Arc<dyn StreamTransport>>,
+    transport: VlessTransport,
+}
+
+#[derive(Clone)]
+enum VlessTransport {
+    Regular(Option<Arc<dyn StreamTransport>>),
+    Vision(TlsClientTransport),
 }
 
 impl VlessConnector {
     pub fn new(uuid: Uuid) -> Self {
         Self {
             uuid,
-            transport: None,
+            transport: VlessTransport::Regular(None),
         }
     }
 
     /// Attach an optional stream transport wrapper (e.g., TLS or WSS).
     pub fn with_transport(mut self, transport: Arc<dyn StreamTransport>) -> Self {
-        self.transport = Some(transport);
+        self.transport = VlessTransport::Regular(Some(transport));
+        self
+    }
+
+    /// Enable XTLS Vision over a raw TLS 1.3 transport.
+    pub fn with_vision(mut self, transport: TlsClientTransport) -> Self {
+        self.transport = VlessTransport::Vision(transport);
         self
     }
 }
@@ -58,7 +73,14 @@ impl fmt::Debug for VlessConnector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VlessConnector")
             .field("uuid", &"[REDACTED]")
-            .field("has_transport", &self.transport.is_some())
+            .field(
+                "has_transport",
+                &!matches!(self.transport, VlessTransport::Regular(None)),
+            )
+            .field(
+                "vision",
+                &matches!(self.transport, VlessTransport::Vision(_)),
+            )
             .finish()
     }
 }
@@ -66,16 +88,21 @@ impl fmt::Debug for VlessConnector {
 #[async_trait]
 impl ProxyConnector for VlessConnector {
     async fn connect(&self, mut stream: BoxStream, target: &ProxyTarget) -> ProxyResult<BoxStream> {
-        if let Some(transport) = &self.transport {
-            stream = transport.wrap(stream).await?;
-        }
-
         // VLESS v0 request header:
-        // [version=0x00 | uuid(16B) | addons_len=0x00 | cmd=0x01 | port(u16 BE) | addr_type | addr]
+        // [version | uuid | addons_len | addons | cmd | port | addr_type | addr]
         let mut hdr = BytesMut::with_capacity(64);
         hdr.put_u8(VLESS_VERSION);
         hdr.put_slice(self.uuid.as_bytes());
-        hdr.put_u8(0x00); // addons_len = 0
+        if matches!(self.transport, VlessTransport::Vision(_)) {
+            let addons = Addons {
+                flow: VISION_FLOW.into(),
+                seed: Vec::new(),
+            };
+            hdr.put_u8(addons.encoded_len() as u8);
+            addons.encode(&mut hdr).expect("BytesMut can grow");
+        } else {
+            hdr.put_u8(0);
+        }
         hdr.put_u8(VLESS_CMD_TCP);
         hdr.put_u16(target.port());
         match target {
@@ -101,9 +128,18 @@ impl ProxyConnector for VlessConnector {
             }
         }
 
+        if let VlessTransport::Vision(transport) = &self.transport {
+            let tls = transport.connect_vision(stream).await?;
+            return Ok(Box::new(
+                vision::VisionStream::start(tls, self.uuid, hdr).await?,
+            ));
+        }
+
+        if let VlessTransport::Regular(Some(transport)) = &self.transport {
+            stream = transport.wrap(stream).await?;
+        }
         stream.write_all(&hdr).await?;
         stream.flush().await?;
-
         Ok(Box::new(VlessClientStream::new(stream)))
     }
 }
@@ -129,14 +165,81 @@ enum ClientRespState {
     Ready,
 }
 
+impl ClientRespState {
+    fn new() -> Self {
+        Self::ReadingHead {
+            buf: [0; 2],
+            filled: 0,
+        }
+    }
+
+    fn poll_ready(
+        &mut self,
+        stream: &mut (impl AsyncRead + Unpin),
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        loop {
+            match self {
+                Self::Ready => return Poll::Ready(Ok(())),
+                Self::ReadingHead { buf, filled } => {
+                    if !ready!(poll_fill(stream, cx, buf, filled))? {
+                        return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+                    }
+                    if buf[0] != VLESS_VERSION {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid VLESS response version: 0x{:02x}", buf[0]),
+                        )));
+                    }
+                    *self = if buf[1] == 0 {
+                        Self::Ready
+                    } else {
+                        Self::ReadingAddons {
+                            buf: vec![0; buf[1] as usize],
+                            filled: 0,
+                        }
+                    };
+                }
+                Self::ReadingAddons { buf, filled } => {
+                    if !ready!(poll_fill(stream, cx, buf, filled))? {
+                        return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+                    }
+                    Addons::decode(buf.as_slice())
+                        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                    *self = Self::Ready;
+                }
+            }
+        }
+    }
+}
+
+// A clean EOF before the first byte is distinct from a truncated field.
+fn poll_fill(
+    stream: &mut (impl AsyncRead + Unpin),
+    cx: &mut Context<'_>,
+    buf: &mut [u8],
+    filled: &mut usize,
+) -> Poll<io::Result<bool>> {
+    while *filled < buf.len() {
+        let mut out = ReadBuf::new(&mut buf[*filled..]);
+        ready!(Pin::new(&mut *stream).poll_read(cx, &mut out))?;
+        if out.filled().is_empty() {
+            return if *filled == 0 {
+                Poll::Ready(Ok(false))
+            } else {
+                Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()))
+            };
+        }
+        *filled += out.filled().len();
+    }
+    Poll::Ready(Ok(true))
+}
+
 impl VlessClientStream {
     fn new(inner: BoxStream) -> Self {
         Self {
             inner,
-            resp_state: ClientRespState::ReadingHead {
-                buf: [0u8; 2],
-                filled: 0,
-            },
+            resp_state: ClientRespState::new(),
         }
     }
 }
@@ -151,69 +254,8 @@ impl AsyncRead for VlessClientStream {
             return Poll::Ready(Ok(()));
         }
         let this = &mut *self;
-        loop {
-            match &mut this.resp_state {
-                ClientRespState::Ready => {
-                    return Pin::new(&mut this.inner).poll_read(cx, out);
-                }
-                ClientRespState::ReadingHead { buf, filled } => {
-                    while *filled < 2 {
-                        let mut rb = ReadBuf::new(&mut buf[*filled..]);
-                        match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
-                            Poll::Pending => return Poll::Pending,
-                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                            Poll::Ready(Ok(())) => {
-                                let n = rb.filled().len();
-                                if n == 0 {
-                                    return Poll::Ready(Err(io::Error::new(
-                                        io::ErrorKind::UnexpectedEof,
-                                        "EOF before VLESS response header",
-                                    )));
-                                }
-                                *filled += n;
-                            }
-                        }
-                    }
-                    if buf[0] != VLESS_VERSION {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("invalid VLESS response version: 0x{:02x}", buf[0]),
-                        )));
-                    }
-                    let addons_len = buf[1] as usize;
-                    if addons_len == 0 {
-                        this.resp_state = ClientRespState::Ready;
-                    } else {
-                        this.resp_state = ClientRespState::ReadingAddons {
-                            buf: vec![0; addons_len],
-                            filled: 0,
-                        };
-                    }
-                }
-                ClientRespState::ReadingAddons { buf, filled } => {
-                    while *filled < buf.len() {
-                        let mut rb = ReadBuf::new(&mut buf[*filled..]);
-                        match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
-                            Poll::Pending => return Poll::Pending,
-                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                            Poll::Ready(Ok(())) => {
-                                let n = rb.filled().len();
-                                if n == 0 {
-                                    return Poll::Ready(Err(io::Error::new(
-                                        io::ErrorKind::UnexpectedEof,
-                                        "EOF while reading VLESS response addons",
-                                    )));
-                                }
-                                *filled += n;
-                            }
-                        }
-                    }
-                    Addons::decode(buf.as_slice())
-                        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-                    this.resp_state = ClientRespState::Ready;
-                }
-            }
-        }
+        ready!(this.resp_state.poll_ready(&mut this.inner, cx))?;
+        Pin::new(&mut this.inner).poll_read(cx, out)
     }
 }
 

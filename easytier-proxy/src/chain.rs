@@ -10,12 +10,14 @@ use crate::protocol::http_connect::HttpConnectConnector;
 use crate::protocol::socks5::Socks5Connector;
 use crate::protocol::ss_aead::{SsAeadCipher, SsAeadConnector};
 use crate::protocol::ss2022::{Ss2022Cipher, Ss2022Connector};
-use crate::protocol::vless::VlessConnector;
+use crate::protocol::vless::{VISION_FLOW, VlessConnector};
 use crate::target::ProxyTarget;
-use crate::transport::{LayeredTransport, StreamTransport, TlsClientTransport, WsClientTransport};
+use crate::transport::{
+    LayeredTransport, StreamTransport, TlsClientTransport, WsClientTransport, validate_reality,
+};
 
 /// Optional stream transport configuration (TLS, WebSocket, or WSS).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransportConfig {
     /// Enable TLS wrapping.
     #[serde(default)]
@@ -38,26 +40,84 @@ pub struct TransportConfig {
     /// WebSocket `Host` override. Defaults to TLS SNI for WSS or the hop host.
     #[serde(default)]
     pub ws_host: Option<String>,
+    /// X25519 public key as unpadded base64url. REALITY requires a ClientHello hook.
+    #[serde(default, alias = "pbk", skip_serializing_if = "Option::is_none")]
+    pub reality_public_key: Option<String>,
+    /// Up to eight bytes encoded as hex, with an empty value allowed.
+    #[serde(default, alias = "sid", skip_serializing_if = "Option::is_none")]
+    pub reality_short_id: Option<String>,
+    #[serde(default, alias = "fp", skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+}
+
+impl fmt::Debug for TransportConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TransportConfig")
+            .field("tls", &self.tls)
+            .field("sni", &self.sni)
+            .field("alpn", &self.alpn)
+            .field("insecure_skip_verify", &self.insecure_skip_verify)
+            .field("ws", &self.ws)
+            .field("ws_path", &self.ws_path)
+            .field("ws_host", &self.ws_host)
+            .field(
+                "reality_public_key",
+                &self.reality_public_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "reality_short_id",
+                &self.reality_short_id.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("fingerprint", &self.fingerprint)
+            .finish()
+    }
 }
 
 impl TransportConfig {
+    fn sni<'a>(&'a self, default_host: &'a str) -> &'a str {
+        self.sni
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(default_host)
+    }
+
+    fn check_reality(&self) -> ProxyResult<()> {
+        validate_reality(
+            self.reality_public_key.as_deref(),
+            self.reality_short_id.as_deref(),
+            self.fingerprint.as_deref(),
+        )
+    }
+
+    fn build_tls(&self, sni: &str) -> ProxyResult<TlsClientTransport> {
+        // WebSocket upgrades use HTTP/1.1. Raw TLS offers no ALPN by default.
+        let alpn = if self.alpn.is_empty() && self.ws {
+            vec![b"http/1.1".to_vec()]
+        } else {
+            self.alpn.iter().map(|s| s.as_bytes().to_vec()).collect()
+        };
+        TlsClientTransport::new(sni, alpn, Vec::new(), self.insecure_skip_verify)
+    }
+
+    fn build_vision(&self, default_host: &str) -> ProxyResult<TlsClientTransport> {
+        self.check_reality()?;
+        if !self.tls || self.ws {
+            return Err(ProxyError::Config(
+                "XTLS Vision requires raw TCP with TLS".into(),
+            ));
+        }
+        self.build_tls(self.sni(default_host))
+    }
+
     pub fn build(&self, default_host: &str) -> ProxyResult<Option<Arc<dyn StreamTransport>>> {
+        self.check_reality()?;
         if !self.tls && !self.ws {
             return Ok(None);
         }
         let mut layered = LayeredTransport::new();
-        let configured_sni = self.sni.as_deref().filter(|name| !name.is_empty());
-        let sni = configured_sni.unwrap_or(default_host);
+        let sni = self.sni(default_host);
         if self.tls {
-            // Raw TLS offers no ALPN by default: it may carry an HTTP/1.1 CONNECT hop,
-            // which breaks if the peer selects h2.
-            let alpn = if self.alpn.is_empty() && self.ws {
-                vec![b"http/1.1".to_vec()]
-            } else {
-                self.alpn.iter().map(|s| s.as_bytes().to_vec()).collect()
-            };
-            let tls = TlsClientTransport::new(sni, alpn, Vec::new(), self.insecure_skip_verify)?;
-            layered = layered.push(Arc::new(tls));
+            layered = layered.push(Arc::new(self.build_tls(sni)?));
         }
         if self.ws {
             let host = self
@@ -102,6 +162,8 @@ pub enum ProxyHopProtocolConfig {
     },
     Vless {
         uuid: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        flow: Option<String>,
     },
 }
 
@@ -128,9 +190,10 @@ impl fmt::Debug for ProxyHopProtocolConfig {
                 .field("cipher", cipher)
                 .field("password", &"[REDACTED]")
                 .finish(),
-            Self::Vless { .. } => f
+            Self::Vless { flow, .. } => f
                 .debug_struct("Vless")
                 .field("uuid", &"[REDACTED]")
+                .field("flow", flow)
                 .finish(),
         }
     }
@@ -213,6 +276,22 @@ impl ProxyChain {
         let mut hops = Vec::with_capacity(config.hops.len());
         for hop_cfg in &config.hops {
             let addr = ProxyTarget::parse_host_port(&hop_cfg.server)?;
+            if let ProxyHopProtocolConfig::Vless {
+                uuid,
+                flow: Some(flow),
+            } = &hop_cfg.protocol
+                && !flow.is_empty()
+            {
+                if flow != VISION_FLOW {
+                    return Err(ProxyError::Config("unsupported VLESS flow".into()));
+                }
+                let tls = hop_cfg.transport.build_vision(&addr.host())?;
+                hops.push(ProxyHop::new(
+                    addr,
+                    Arc::new(VlessConnector::new(*uuid).with_vision(tls)),
+                ));
+                continue;
+            }
             let transport = hop_cfg.transport.build(&addr.host())?;
             let connector: Arc<dyn ProxyConnector> = match &hop_cfg.protocol {
                 ProxyHopProtocolConfig::Socks5 { username, password } => {
@@ -239,7 +318,7 @@ impl ProxyChain {
                 ProxyHopProtocolConfig::Ss { cipher, password } => {
                     Arc::new(SsAeadConnector::new(*cipher, password))
                 }
-                ProxyHopProtocolConfig::Vless { uuid } => Arc::new(VlessConnector::new(*uuid)),
+                ProxyHopProtocolConfig::Vless { uuid, .. } => Arc::new(VlessConnector::new(*uuid)),
             };
             hops.push(ProxyHop {
                 addr,

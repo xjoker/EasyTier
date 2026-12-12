@@ -13,7 +13,10 @@ use http::{HeaderValue, Uri, header::SEC_WEBSOCKET_PROTOCOL, uri::Authority};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig, SignatureScheme};
+use rustls::{
+    ClientConfig, DigitallySignedStruct, ProtocolVersion, RootCertStore, ServerConfig,
+    SignatureScheme,
+};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tokio_websockets::{ClientBuilder, Limits, Message, ServerBuilder, WebSocketStream};
@@ -21,6 +24,37 @@ use url::form_urlencoded;
 
 use crate::dialer::BoxStream;
 use crate::error::{ProxyError, ProxyResult};
+
+pub(crate) fn validate_reality(
+    public_key: Option<&str>,
+    short_id: Option<&str>,
+    fingerprint: Option<&str>,
+) -> ProxyResult<()> {
+    let Some(public_key) = public_key else {
+        if short_id.is_some() || fingerprint.is_some() {
+            return Err(ProxyError::Config(
+                "REALITY parameters require reality_public_key (pbk)".into(),
+            ));
+        }
+        return Ok(());
+    };
+    let mut decoded = [0; 32];
+    if URL_SAFE_NO_PAD.decode_slice(public_key, &mut decoded) != Ok(32) {
+        return Err(ProxyError::Config(
+            "REALITY public key must be 32 bytes in unpadded base64url".into(),
+        ));
+    }
+    if short_id.is_some_and(|id| {
+        id.len() > 16 || id.len() % 2 != 0 || !id.bytes().all(|b| b.is_ascii_hexdigit())
+    }) {
+        return Err(ProxyError::Config(
+            "REALITY short ID must be 0 to 8 bytes in hex".into(),
+        ));
+    }
+    Err(ProxyError::Config(
+        "REALITY is unsupported because the locked TLS stack has no pre-transcript ClientHello session ID hook".into(),
+    ))
+}
 
 /// Transport layer that wraps a raw [`BoxStream`] before a proxy protocol runs over it
 /// (e.g., TLS, WebSocket, or TLS + WebSocket).
@@ -81,19 +115,102 @@ impl TlsClientTransport {
             server_name: server_name.into(),
         }
     }
+
+    async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: S,
+    ) -> ProxyResult<tokio_rustls::client::TlsStream<S>> {
+        let server_name = ServerName::try_from(self.server_name.clone())
+            .map_err(|_| ProxyError::Tls(format!("invalid SNI: {}", self.server_name)))?;
+        self.connector
+            .connect(server_name, stream)
+            .await
+            .map_err(|e| ProxyError::Tls(e.to_string()))
+    }
+
+    pub(crate) async fn connect_vision(&self, stream: BoxStream) -> ProxyResult<VisionTlsStream> {
+        let tls = self.connect(TlsRecordStream::new(stream)).await?;
+        if tls.get_ref().1.protocol_version() != Some(ProtocolVersion::TLSv1_3) {
+            return Err(ProxyError::Tls("XTLS Vision requires TLS 1.3".into()));
+        }
+        Ok(tls)
+    }
 }
 
 #[async_trait]
 impl StreamTransport for TlsClientTransport {
     async fn wrap(&self, stream: BoxStream) -> ProxyResult<BoxStream> {
-        let server_name = ServerName::try_from(self.server_name.clone())
-            .map_err(|_| ProxyError::Tls(format!("invalid SNI: {}", self.server_name)))?;
-        let tls_stream = self
-            .connector
-            .connect(server_name, stream)
-            .await
-            .map_err(|e| ProxyError::Tls(e.to_string()))?;
-        Ok(Box::new(tls_stream))
+        Ok(Box::new(self.connect(stream).await?))
+    }
+}
+
+pub(crate) type VisionTlsStream = tokio_rustls::client::TlsStream<TlsRecordStream>;
+
+/// Bounds each rustls read to one outer record so Vision can resume at the raw wire boundary.
+pub(crate) struct TlsRecordStream {
+    pub(crate) raw: BoxStream,
+    header: [u8; 5],
+    header_len: usize,
+    body_remaining: usize,
+}
+
+impl TlsRecordStream {
+    fn new(raw: BoxStream) -> Self {
+        Self {
+            raw,
+            header: [0; 5],
+            header_len: 0,
+            body_remaining: 0,
+        }
+    }
+}
+
+impl AsyncRead for TlsRecordStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let in_header = self.body_remaining == 0;
+        let remaining = if in_header {
+            self.header.len() - self.header_len
+        } else {
+            self.body_remaining
+        };
+        let mut buf = ReadBuf::new(out.initialize_unfilled_to(remaining.min(out.remaining())));
+        ready!(Pin::new(&mut self.raw).poll_read(cx, &mut buf))?;
+        let n = buf.filled().len();
+        if in_header {
+            let start = self.header_len;
+            self.header[start..start + n].copy_from_slice(buf.filled());
+            self.header_len += n;
+            if self.header_len == self.header.len() {
+                self.header_len = 0;
+                self.body_remaining = u16::from_be_bytes([self.header[3], self.header[4]]) as usize;
+            }
+        } else {
+            self.body_remaining -= n;
+        }
+        out.advance(n);
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for TlsRecordStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.raw).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.raw).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.raw).poll_shutdown(cx)
     }
 }
 
