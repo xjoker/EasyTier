@@ -3,6 +3,8 @@ pub mod constants;
 #[cfg(feature = "management")]
 pub mod credential_manager;
 pub mod dns;
+#[cfg(feature = "dns-discovery")]
+pub mod dns_discovery;
 #[cfg(feature = "management")]
 pub mod env_parser;
 pub mod error;

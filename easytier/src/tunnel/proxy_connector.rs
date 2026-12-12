@@ -544,12 +544,22 @@ fn profile_chain(
     dialer: Arc<dyn BaseDialer>,
 ) -> anyhow::Result<ProxyChain> {
     let profiles = global_ctx.config.get_proxy_profiles();
-    let profile = profiles
-        .iter()
-        .find(|p| p.name == profile_name)
+    let core_profile = profiles.into_iter().find(|p| p.name == profile_name);
+    #[cfg(feature = "dns-discovery")]
+    let core_profile = core_profile.or_else(|| {
+        let snapshot = global_ctx.discovered_proxies.load_full()?;
+        snapshot.current(crate::common::dns_discovery::now_unix())?;
+        snapshot
+            .entries
+            .profiles
+            .iter()
+            .find(|p| p.name == profile_name)
+            .cloned()
+    });
+    let profile = core_profile
         .with_context(|| format!("unknown proxy profile: {profile_name}"))?;
     Ok(ProxyChain::from_config(
-        &convert_profile_config(profile)?,
+        &convert_profile_config(&profile)?,
         dialer,
     )?)
 }
@@ -757,13 +767,31 @@ impl ProxyTunnelConnector {
         *task = Some(ZoneProbeTask { schedule, handle });
     }
 
+    fn zone_proxies(&self) -> Vec<CoreZoneProxyConfig> {
+        let zones = self.global_ctx.config.get_zone_proxies();
+        #[cfg(feature = "dns-discovery")]
+        if let Some(snapshot) = self.discovered_proxies() {
+            let mut zones = zones;
+            zones.extend_from_slice(&snapshot.entries.zones);
+            return zones;
+        }
+        zones
+    }
+
+    #[cfg(feature = "dns-discovery")]
+    fn discovered_proxies(&self) -> Option<Arc<crate::common::dns_discovery::ActiveProxies>> {
+        let snapshot = self.global_ctx.discovered_proxies.load_full()?;
+        snapshot.current(crate::common::dns_discovery::now_unix())?;
+        Some(snapshot)
+    }
+
     pub(crate) fn has_zone_proxy_for(&self, target_zone: &str) -> bool {
-        let zone_proxies = self.global_ctx.config.get_zone_proxies();
+        let zone_proxies = self.zone_proxies();
         !resolve_zone_proxy_profiles(&zone_proxies, target_zone).is_empty()
     }
 
     pub(crate) fn zone_proxy_target_parallel(&self, target_zone: &str) -> usize {
-        let zone_proxies = self.global_ctx.config.get_zone_proxies();
+        let zone_proxies = self.zone_proxies();
         resolve_zone_proxy_target_parallel(&zone_proxies, target_zone)
     }
 
@@ -799,7 +827,7 @@ impl ProxyTunnelConnector {
         url: &Url,
         target_zone: &str,
     ) -> anyhow::Result<Box<dyn Tunnel>> {
-        let zone_proxies = self.global_ctx.config.get_zone_proxies();
+        let zone_proxies = self.zone_proxies();
         self.ensure_probe_task(&zone_proxies);
         let candidates = self.zone_pool.ordered_profiles(&zone_proxies, target_zone);
         if candidates.is_empty() {

@@ -13,6 +13,8 @@ use crate::common::global_ctx::ArcGlobalCtx;
 use crate::instance::shared_virtual_nic::ArcSharedVirtualNicRegistry;
 
 mod dhcp;
+#[cfg(feature = "dns-discovery")]
+mod discovery;
 mod event_journal;
 mod implementation;
 #[cfg(feature = "tun")]
@@ -42,6 +44,8 @@ pub(crate) struct NativeInstanceRuntimeHost {
     event_journal: EventJournal,
     tun: NativeTunRuntime,
     executor: Option<Arc<NativeInstanceExecutor>>,
+    #[cfg(feature = "dns-discovery")]
+    discovery: std::sync::OnceLock<discovery::DiscoveryRuntime>,
 }
 
 impl NativeInstanceRuntimeHost {
@@ -78,6 +82,8 @@ impl NativeInstanceRuntimeHost {
             cancel,
             tun,
             executor,
+            #[cfg(feature = "dns-discovery")]
+            discovery: Default::default(),
         })
     }
 
@@ -87,6 +93,12 @@ impl NativeInstanceRuntimeHost {
     ) -> anyhow::Result<Option<Arc<dyn DhcpHost>>> {
         self.event_journal.start(self.cancel.clone()).await;
         self.tun.prepare(packet_plane.clone()).await?;
+        #[cfg(feature = "dns-discovery")]
+        if let Some(discovery) = self.discovery.get() {
+            discovery
+                .start(self.global_ctx.clone(), self.cancel.clone())
+                .await;
+        }
         Ok(Some(
             self.tun.dhcp_host(self.operation.clone(), packet_plane),
         ))
@@ -95,6 +107,10 @@ impl NativeInstanceRuntimeHost {
     async fn shutdown_runtime(&self) {
         self.cancel.cancel();
         let _operation = self.operation.lock().await;
+        #[cfg(feature = "dns-discovery")]
+        if let Some(discovery) = self.discovery.get() {
+            discovery.stop().await;
+        }
         self.event_journal.stop().await;
         self.tun.shutdown().await;
     }

@@ -381,8 +381,71 @@ struct ManualConnectorState {
     connectors: DashSet<Url>,
     reconnecting: DashSet<Url>,
     removed: DashSet<Url>,
-    // The same lock guards the retry schedule and transitions between the sets.
-    state_lock: Mutex<BTreeMap<Url, RetryBackoff>>,
+    // The same lock guards connector ownership, retries, and reconnect transitions.
+    state_lock: Mutex<ConnectorControl>,
+}
+
+#[derive(Default)]
+struct ConnectorControl {
+    configured: BTreeSet<Url>,
+    discovered: BTreeSet<Url>,
+    retries: BTreeMap<Url, RetryBackoff>,
+}
+
+impl ManualConnectorState {
+    fn activate(&self, url: Url) {
+        self.removed.remove(&url);
+        if !self.reconnecting.contains(&url) {
+            self.connectors.insert(url);
+        }
+    }
+
+    fn deactivate(&self, url: &Url, control: &mut ConnectorControl) {
+        control.retries.remove(url);
+        self.connectors.remove(url);
+        if self.reconnecting.contains(url) {
+            self.removed.insert(url.clone());
+        }
+    }
+
+    fn add_configured(&self, url: Url) {
+        let mut control = self.state_lock.lock().unwrap();
+        control.configured.insert(url.clone());
+        self.activate(url);
+    }
+
+    /// Swaps the discovered set. URLs that are also configured stay active; live peer
+    /// connections are left to the peer manager either way.
+    fn replace_discovered(&self, urls: BTreeSet<Url>) {
+        let mut control = self.state_lock.lock().unwrap();
+        let previous = std::mem::replace(&mut control.discovered, urls);
+        let dropped: Vec<_> = previous
+            .difference(&control.discovered)
+            .filter(|url| !control.configured.contains(*url))
+            .cloned()
+            .collect();
+        for url in dropped {
+            self.deactivate(&url, &mut control);
+        }
+        for url in control.discovered.difference(&previous) {
+            self.activate(url.clone());
+        }
+    }
+
+    /// Returns false if the URL was not configured. A URL that discovery still
+    /// publishes stays active.
+    fn remove_configured(&self, url: &Url) -> bool {
+        let mut control = self.state_lock.lock().unwrap();
+        if !control.configured.remove(url) {
+            return false;
+        }
+        if !control.discovered.contains(url) {
+            self.deactivate(url, &mut control);
+            let safe_url = crate::config::redact_url_for_log(url);
+            tracing::warn!(url = %safe_url, "manual connector removed");
+        }
+        true
+    }
 }
 
 struct ManualConnectorData<H>
@@ -424,7 +487,8 @@ impl ReconnectReservation {
     }
 
     fn record_result(&self, result: anyhow::Result<()>, interval: Duration) {
-        let mut retries = self.state.state_lock.lock().unwrap();
+        let mut control = self.state.state_lock.lock().unwrap();
+        let retries = &mut control.retries;
         if self.state.removed.contains(&self.url) {
             return;
         }
@@ -521,32 +585,27 @@ where
 
     pub fn add_connector(&self, url: Url) -> anyhow::Result<()> {
         validate_manual_url(&url)?;
-        let _state_guard = self.data.state.state_lock.lock().unwrap();
-        self.data.state.removed.remove(&url);
-        if !self.data.state.reconnecting.contains(&url) {
-            self.data.state.connectors.insert(url);
+        self.data.state.add_configured(url);
+        Ok(())
+    }
+
+    pub fn replace_discovered_connectors(&self, urls: Vec<Url>) -> anyhow::Result<()> {
+        for url in &urls {
+            validate_manual_url(url)?;
         }
+        self.data.state.replace_discovered(urls.into_iter().collect());
         Ok(())
     }
 
     pub fn remove_connector(&self, url: &Url) -> bool {
-        let mut retries = self.data.state.state_lock.lock().unwrap();
-        retries.remove(url);
-        if self.data.state.connectors.remove(url).is_some() {
-            let safe_url = crate::config::redact_url_for_log(url);
-            tracing::warn!(url = %safe_url, "manual connector removed");
-            return true;
-        }
-        if self.data.state.reconnecting.contains(url) {
-            self.data.state.removed.insert(url.clone());
-            return true;
-        }
-        false
+        self.data.state.remove_configured(url)
     }
 
     pub fn clear_connectors(&self) {
-        let mut retries = self.data.state.state_lock.lock().unwrap();
-        retries.clear();
+        let mut control = self.data.state.state_lock.lock().unwrap();
+        control.retries.clear();
+        control.configured.clear();
+        control.discovered.clear();
         self.data.state.connectors.clear();
         for url in self.data.state.reconnecting.iter() {
             self.data.state.removed.insert(url.key().clone());
@@ -648,7 +707,8 @@ fn take_dead_connectors_for_reconnect(
     state: &ManualConnectorState,
     is_alive: impl Fn(&Url) -> bool,
 ) -> BTreeSet<Url> {
-    let mut retries = state.state_lock.lock().unwrap();
+    let mut control = state.state_lock.lock().unwrap();
+    let retries = &mut control.retries;
     let now = time::Instant::now();
     let dead_connectors = state
         .connectors
@@ -1600,6 +1660,46 @@ mod tests {
         .unwrap_err();
 
         assert!(error.to_string().contains("connect timeout after"));
+    }
+
+    #[test]
+    fn discovered_connectors_merge_without_removing_configured_ones() {
+        let state = ManualConnectorState::default();
+        let configured: Url = "tcp://10.0.0.1:11010".parse().unwrap();
+        let shared: Url = "tcp://10.0.0.2:11010".parse().unwrap();
+        let discovered: Url = "tcp://10.0.0.3:11010".parse().unwrap();
+        let active = || {
+            state
+                .connectors
+                .iter()
+                .map(|url| url.key().clone())
+                .collect::<BTreeSet<_>>()
+        };
+        state.add_configured(configured.clone());
+        state.add_configured(shared.clone());
+        state.replace_discovered(BTreeSet::from([shared.clone(), discovered.clone()]));
+        assert_eq!(
+            active(),
+            BTreeSet::from([configured.clone(), shared.clone(), discovered.clone()])
+        );
+
+        // A configured URL survives being dropped by discovery, and vice versa.
+        state.replace_discovered(BTreeSet::from([discovered.clone()]));
+        assert_eq!(
+            active(),
+            BTreeSet::from([configured.clone(), shared.clone(), discovered.clone()])
+        );
+        state.replace_discovered(BTreeSet::from([shared.clone()]));
+        assert!(state.remove_configured(&shared));
+        assert!(!state.remove_configured(&discovered));
+        assert_eq!(active(), BTreeSet::from([configured.clone(), shared.clone()]));
+
+        // A discovered URL mid-reconnect is marked removed instead of yanked.
+        state.connectors.remove(&shared);
+        state.reconnecting.insert(shared.clone());
+        state.replace_discovered(BTreeSet::new());
+        assert!(state.removed.contains(&shared));
+        assert_eq!(active(), BTreeSet::from([configured]));
     }
 
     #[test]

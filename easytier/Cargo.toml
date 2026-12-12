@@ -185,6 +185,14 @@ boringtun = { version = "0.7.1", optional = true }
 # Share the workspace HMAC/SHA2 digest generation for WireGuard key derivation.
 hkdf = { version = "0.12.4", optional = true }
 sha2 = { workspace = true, optional = true }
+hmac = { workspace = true, optional = true }
+
+# for dns txt discovery (signed + encrypted records)
+ed25519-dalek = { version = "2.2.0", optional = true }
+chacha20poly1305 = { version = "0.10.1", optional = true }
+tempfile = { workspace = true, optional = true }
+humantime = { version = "2.4.0", optional = true }
+webpki-roots = { version = "1.0", optional = true }
 
 # for cli
 tabled = { version = "0.22", optional = true }
@@ -301,6 +309,7 @@ thunk-rs = { workspace = true, features = [
 
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 criterion = "0.8.2"
 easytier-core = { workspace = true, features = [
     "test-utils",
@@ -346,6 +355,7 @@ default = [
     "extended-services",
     "linux-netlink",
     "tcp-hole-punch",
+    "dns-discovery",
 ]
 full = [
     "cli",
@@ -368,6 +378,7 @@ full = [
     "endpoint-discovery",
     "extended-services",
     "tcp-hole-punch",
+    "dns-discovery",
 ]
 cli = ["management", "dep:tabled", "dep:humansize", "dep:terminal_size", "dep:unicode-width", "dep:sha2"]
 wireguard = ["vpn-portal", "dep:boringtun", "dep:hkdf", "dep:sha2", "ring-crypto", "easytier-proto/wireguard"]
@@ -405,6 +416,23 @@ tracing = ["tokio/tracing", "dep:console-subscriber", "dep:tracing-subscriber"]
 tracing-log = ["tracing/log", "easytier-core/tracing-log"]
 logging = []
 dns-resolver = ["dep:hickory-proto", "dep:hickory-resolver"]
+dns-discovery = [
+    "dns-resolver",
+    "dep:humantime",
+    "dep:chacha20poly1305",
+    "dep:ed25519-dalek",
+    "dep:hkdf",
+    "dep:hmac",
+    "dep:sha2",
+    "dep:tempfile",
+    "dep:rustls",
+    "dep:tokio-rustls",
+    "dep:webpki-roots",
+    "dep:http",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-util",
+]
 magic-dns = [
     "dep:derive_builder",
     "dep:humantime-serde",
