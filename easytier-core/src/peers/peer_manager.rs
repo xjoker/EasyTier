@@ -781,6 +781,8 @@ pub struct PeerManagerCore {
     traffic_metrics: Arc<TrafficMetricRecorder>,
     network_name: String,
     counters: PeerManagerTrafficCounters,
+    zone_policy: Arc<parking_lot::RwLock<crate::peers::path::zone::ZonePolicy>>,
+    peer_zones: Arc<dashmap::DashMap<PeerId, String>>,
 }
 
 fn check_resolved_remote_addr_not_from_virtual_network(
@@ -1154,7 +1156,40 @@ impl PeerManagerCore {
             traffic_metrics,
             network_name,
             counters: self_tx_counters,
+            zone_policy: Arc::new(parking_lot::RwLock::new(
+                crate::peers::path::zone::ZonePolicy::from_env(),
+            )),
+            peer_zones: Arc::new(dashmap::DashMap::new()),
         }
+    }
+
+    pub fn zone_policy(&self) -> crate::peers::path::zone::ZonePolicy {
+        self.zone_policy.read().clone()
+    }
+
+    pub fn set_zone_policy(&self, policy: crate::peers::path::zone::ZonePolicy) {
+        *self.zone_policy.write() = policy;
+    }
+
+    pub fn set_peer_zone(&self, peer_id: PeerId, zone: impl Into<String>) {
+        if let Some(norm) = crate::peers::path::zone::normalize_zone(&zone.into()) {
+            self.peer_zones.insert(peer_id, norm);
+        } else {
+            self.peer_zones.remove(&peer_id);
+        }
+    }
+
+    pub fn peer_zone(&self, peer_id: PeerId, hostname_hint: Option<&str>) -> Option<String> {
+        if let Some(z) = self.peer_zones.get(&peer_id) {
+            return Some(z.value().clone());
+        }
+        hostname_hint.and_then(crate::peers::path::zone::extract_zone_from_hostname)
+    }
+
+    pub fn can_auto_p2p_with_peer(&self, peer_id: PeerId, hostname_hint: Option<&str>) -> bool {
+        let policy = self.zone_policy.read();
+        let remote_zone = self.peer_zone(peer_id, hostname_hint);
+        policy.can_auto_p2p(Some(peer_id), remote_zone.as_deref())
     }
 
     pub fn my_peer_id(&self) -> PeerId {
@@ -2457,6 +2492,93 @@ struct PeerOutboundPacketRouterCounters {
     compress_tx_bytes_after: CounterHandle,
 }
 
+struct ExitFlowBinding {
+    peer_id: PeerId,
+    last_active: std::time::Instant,
+}
+
+#[derive(Default)]
+pub(crate) struct ExitFlowBindings {
+    hash: std::collections::hash_map::RandomState,
+    buckets: std::collections::HashMap<usize, ExitFlowBinding>,
+}
+
+impl ExitFlowBindings {
+    pub const BUCKETS: usize = 4096;
+    pub const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+    fn bucket(&self, key: crate::packet::FlowKey) -> usize {
+        use std::hash::BuildHasher;
+        self.hash.hash_one(key) as usize % Self::BUCKETS
+    }
+
+    pub fn get_active(
+        &mut self,
+        key: crate::packet::FlowKey,
+        now: std::time::Instant,
+    ) -> Option<PeerId> {
+        let bucket = self.bucket(key);
+        let binding = self.buckets.get_mut(&bucket)?;
+        if now.saturating_duration_since(binding.last_active) < Self::IDLE_TIMEOUT {
+            Some(binding.peer_id)
+        } else {
+            None
+        }
+    }
+
+    pub fn touch(&mut self, key: crate::packet::FlowKey, peer_id: PeerId, now: std::time::Instant) {
+        let bucket = self.bucket(key);
+        self.buckets.insert(
+            bucket,
+            ExitFlowBinding {
+                peer_id,
+                last_active: now,
+            },
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExitCandidate {
+    pub peer_id: PeerId,
+    pub cost: i32,
+    pub path_len: i32,
+    pub unusable: bool,
+}
+
+pub(crate) fn select_sticky_exit_peer(
+    candidates: &[ExitCandidate],
+    flow_key: Option<crate::packet::FlowKey>,
+    bindings: &mut ExitFlowBindings,
+    now: std::time::Instant,
+) -> Option<PeerId> {
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let has_healthy = candidates.iter().any(|c| !c.unusable);
+    let eligible = |c: &&ExitCandidate| !has_healthy || !c.unusable;
+
+    if let Some(key) = flow_key
+        && let Some(bound_peer) = bindings.get_active(key, now)
+        && candidates.iter().filter(eligible).any(|c| c.peer_id == bound_peer)
+    {
+        bindings.touch(key, bound_peer, now);
+        return Some(bound_peer);
+    }
+
+    let chosen = candidates
+        .iter()
+        .filter(eligible)
+        .min_by_key(|c| (c.cost, c.path_len, c.peer_id))
+        .map(|c| c.peer_id)?;
+
+    if let Some(key) = flow_key {
+        bindings.touch(key, chosen, now);
+    }
+    Some(chosen)
+}
+
 pub(crate) struct PeerOutboundPacketRouter {
     my_peer_id: PeerId,
     context: ArcPeerContext,
@@ -2469,6 +2591,7 @@ pub(crate) struct PeerOutboundPacketRouter {
     encryptor: Arc<dyn Encryptor>,
     data_compress_algo: CompressorAlgo,
     exit_nodes: Arc<RwLock<Vec<IpAddr>>>,
+    exit_flow_bindings: parking_lot::Mutex<ExitFlowBindings>,
     recent_traffic: RecentTrafficTracker,
     traffic_metrics: Arc<TrafficMetricRecorder>,
     acl_filter: Arc<AclFilter>,
@@ -2511,6 +2634,7 @@ impl PeerOutboundPacketRouter {
             encryptor,
             data_compress_algo,
             exit_nodes,
+            exit_flow_bindings: parking_lot::Mutex::new(ExitFlowBindings::default()),
             recent_traffic,
             traffic_metrics,
             acl_filter,
@@ -2724,7 +2848,67 @@ impl PeerOutboundPacketRouter {
             .collect()
     }
 
+    async fn select_best_exit_peer(
+        &self,
+        candidate_peers: Vec<PeerId>,
+        flow_key: Option<crate::packet::FlowKey>,
+    ) -> Option<PeerId> {
+        if candidate_peers.is_empty() {
+            return None;
+        }
+        let routes = self.peers.list_route_infos().await;
+        let latency_first = self.context.packet_policy().latency_first;
+        let registry = crate::peers::path::PathQualityRegistry::global();
+
+        let mut candidates = Vec::with_capacity(candidate_peers.len());
+        for peer_id in candidate_peers {
+            let route = routes.iter().find(|r| r.peer_id == peer_id);
+            let path_len = route.map(|r| r.cost).unwrap_or(i32::MAX);
+            let route_cost = route
+                .map(|r| {
+                    if latency_first {
+                        r.path_latency_latency_first.unwrap_or(r.path_latency)
+                    } else {
+                        r.path_latency
+                    }
+                })
+                .unwrap_or(i32::MAX);
+
+            let (cost, unusable) = if let Some(eval) = registry.evaluate_link(self.my_peer_id, peer_id)
+            {
+                let has_signal = eval.snapshot.effective_rtt_p50_ms() > 0.0
+                    || eval.snapshot.effective_loss_rate() > 0.0
+                    || eval.state.is_unusable();
+                if has_signal {
+                    (eval.cost.as_ospf_cost_i32(), eval.state.is_unusable())
+                } else {
+                    (route_cost, false)
+                }
+            } else {
+                (route_cost, false)
+            };
+
+            candidates.push(ExitCandidate {
+                peer_id,
+                cost,
+                path_len,
+                unusable,
+            });
+        }
+
+        let mut bindings = self.exit_flow_bindings.lock();
+        select_sticky_exit_peer(&candidates, flow_key, &mut bindings, std::time::Instant::now())
+    }
+
     pub async fn get_msg_dst_peer_ipv4(&self, ipv4_addr: &Ipv4Addr) -> (Vec<PeerId>, bool) {
+        self.get_msg_dst_peer_ipv4_for_flow(ipv4_addr, None).await
+    }
+
+    pub async fn get_msg_dst_peer_ipv4_for_flow(
+        &self,
+        ipv4_addr: &Ipv4Addr,
+        flow_key: Option<crate::packet::FlowKey>,
+    ) -> (Vec<PeerId>, bool) {
         let mut is_exit_node = false;
         let mut dst_peers = vec![];
         if self.is_all_peers_broadcast_ipv4(ipv4_addr) {
@@ -2738,15 +2922,20 @@ impl PeerOutboundPacketRouter {
             .context
             .is_ip_in_same_network(&std::net::IpAddr::V4(*ipv4_addr))
         {
+            let mut candidate_peers = Vec::new();
             for exit_node in self.exit_nodes.read().await.iter() {
                 let IpAddr::V4(exit_node) = exit_node else {
                     continue;
                 };
-                if let Some(peer_id) = self.peers.get_peer_id_by_ipv4(exit_node).await {
-                    dst_peers.push(peer_id);
-                    is_exit_node = true;
-                    break;
+                if let Some(peer_id) = self.peers.get_peer_id_by_ipv4(exit_node).await
+                    && !candidate_peers.contains(&peer_id)
+                {
+                    candidate_peers.push(peer_id);
                 }
+            }
+            if let Some(best_peer) = self.select_best_exit_peer(candidate_peers, flow_key).await {
+                dst_peers.push(best_peer);
+                is_exit_node = true;
             }
         }
         if self.host_routing.local_exit_node_fallback
@@ -2766,6 +2955,14 @@ impl PeerOutboundPacketRouter {
     }
 
     pub async fn get_msg_dst_peer_ipv6(&self, ipv6_addr: &Ipv6Addr) -> (Vec<PeerId>, bool) {
+        self.get_msg_dst_peer_ipv6_for_flow(ipv6_addr, None).await
+    }
+
+    pub async fn get_msg_dst_peer_ipv6_for_flow(
+        &self,
+        ipv6_addr: &Ipv6Addr,
+        flow_key: Option<crate::packet::FlowKey>,
+    ) -> (Vec<PeerId>, bool) {
         let mut is_exit_node = false;
         let mut dst_peers = vec![];
         if self.is_all_peers_broadcast_ipv6(ipv6_addr) {
@@ -2778,15 +2975,20 @@ impl PeerOutboundPacketRouter {
             dst_peers.push(peer_id);
         } else if !ipv6_addr.is_unicast_link_local() {
             // NOTE: never route link local address to exit node.
+            let mut candidate_peers = Vec::new();
             for exit_node in self.exit_nodes.read().await.iter() {
                 let IpAddr::V6(exit_node) = exit_node else {
                     continue;
                 };
-                if let Some(peer_id) = self.peers.get_peer_id_by_ipv6(exit_node).await {
-                    dst_peers.push(peer_id);
-                    is_exit_node = true;
-                    break;
+                if let Some(peer_id) = self.peers.get_peer_id_by_ipv6(exit_node).await
+                    && !candidate_peers.contains(&peer_id)
+                {
+                    candidate_peers.push(peer_id);
                 }
+            }
+            if let Some(best_peer) = self.select_best_exit_peer(candidate_peers, flow_key).await {
+                dst_peers.push(best_peer);
+                is_exit_node = true;
             }
         }
 
@@ -2842,8 +3044,14 @@ impl PeerOutboundPacketRouter {
         }
 
         let (dst_peers, is_exit_node) = match ip_addr {
-            IpAddr::V4(ipv4_addr) => self.get_msg_dst_peer_ipv4(&ipv4_addr).await,
-            IpAddr::V6(ipv6_addr) => self.get_msg_dst_peer_ipv6(&ipv6_addr).await,
+            IpAddr::V4(ipv4_addr) => {
+                self.get_msg_dst_peer_ipv4_for_flow(&ipv4_addr, msg.flow_key)
+                    .await
+            }
+            IpAddr::V6(ipv6_addr) => {
+                self.get_msg_dst_peer_ipv6_for_flow(&ipv6_addr, msg.flow_key)
+                    .await
+            }
         };
 
         if dst_peers.is_empty() {
@@ -4968,5 +5176,136 @@ mod tests {
 
         assert!(tracker.has(peer_id, Instant::now(), |_| false));
         tracker.mark(peer_id, false, true, |_| false);
+    }
+
+    #[test]
+    fn multi_exit_selects_lowest_cost_healthy_and_keeps_active_flows_sticky() {
+        use crate::packet::FlowKey;
+
+        let t0 = std::time::Instant::now();
+        let mut bindings = ExitFlowBindings::default();
+        let flow_a = FlowKey {
+            src: "10.0.0.2:40000".parse().unwrap(),
+            dst: "1.1.1.1:443".parse().unwrap(),
+            protocol: 6,
+        };
+        let flow_b = FlowKey {
+            src: "10.0.0.2:40001".parse().unwrap(),
+            dst: "8.8.8.8:443".parse().unwrap(),
+            protocol: 6,
+        };
+
+        // Exit 10 is Locked/unusable (even with low latency), Exit 20 has cost 303, Exit 30 has cost 34.
+        let initial = [
+            ExitCandidate {
+                peer_id: 10,
+                cost: 10,
+                path_len: 1,
+                unusable: true,
+            },
+            ExitCandidate {
+                peer_id: 20,
+                cost: 303,
+                path_len: 1,
+                unusable: false,
+            },
+            ExitCandidate {
+                peer_id: 30,
+                cost: 34,
+                path_len: 2,
+                unusable: false,
+            },
+        ];
+        // Must skip locked exit 10 and choose lowest-cost healthy exit 30.
+        assert_eq!(
+            select_sticky_exit_peer(&initial, Some(flow_a), &mut bindings, t0),
+            Some(30)
+        );
+
+        // Now exit 20 improves to cost 25 (slightly cheaper than 30).
+        // Active flow_a MUST stay sticky on 30 (no NAT IP change / TCP RST),
+        // while brand-new flow_b picks the newly cheaper exit 20.
+        let improved = [
+            ExitCandidate {
+                peer_id: 20,
+                cost: 25,
+                path_len: 1,
+                unusable: false,
+            },
+            ExitCandidate {
+                peer_id: 30,
+                cost: 34,
+                path_len: 2,
+                unusable: false,
+            },
+        ];
+        assert_eq!(
+            select_sticky_exit_peer(
+                &improved,
+                Some(flow_a),
+                &mut bindings,
+                t0 + Duration::from_secs(10)
+            ),
+            Some(30)
+        );
+        assert_eq!(
+            select_sticky_exit_peer(
+                &improved,
+                Some(flow_b),
+                &mut bindings,
+                t0 + Duration::from_secs(10)
+            ),
+            Some(20)
+        );
+
+        // When exit 30 becomes Locked/unusable, active flow_a fails over to healthy exit 20.
+        let failed_over = [
+            ExitCandidate {
+                peer_id: 20,
+                cost: 25,
+                path_len: 1,
+                unusable: false,
+            },
+            ExitCandidate {
+                peer_id: 30,
+                cost: 100_034,
+                path_len: 2,
+                unusable: true,
+            },
+        ];
+        assert_eq!(
+            select_sticky_exit_peer(
+                &failed_over,
+                Some(flow_a),
+                &mut bindings,
+                t0 + Duration::from_secs(20)
+            ),
+            Some(20)
+        );
+
+        // After idle timeout (>= 120s), flow_a can rebind to the cheapest healthy exit again.
+        let rebound = [
+            ExitCandidate {
+                peer_id: 20,
+                cost: 60,
+                path_len: 1,
+                unusable: false,
+            },
+            ExitCandidate {
+                peer_id: 30,
+                cost: 20,
+                path_len: 1,
+                unusable: false,
+            },
+        ];
+        assert_eq!(
+            select_sticky_exit_peer(
+                &rebound,
+                Some(flow_a),
+                &mut bindings,
+                t0 + Duration::from_secs(20) + ExitFlowBindings::IDLE_TIMEOUT
+            ),
+            Some(30)
+        );
     }
 }

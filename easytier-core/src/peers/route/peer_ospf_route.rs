@@ -464,6 +464,36 @@ impl OspfRouteTable {
         self.next_hop_map_version.set_if_larger(version);
     }
 
+    /// Deterministic comparison between an existing gateway/peer and a candidate peer
+    /// for overlapping CIDRs or duplicate addresses.
+    ///
+    /// - Under `NextHopPolicy::LeastCost` (latency-first / composite cost): prefers lower
+    ///   `(path_latency, path_len, peer_id)`.
+    /// - Under `NextHopPolicy::LeastHop`: prefers lower `(path_len, path_latency, peer_id)`
+    ///   so equal-hop gateways deterministically break ties by effective cost instead of
+    ///   random `DashMap` iteration order.
+    pub(crate) fn is_new_peer_better_for_policy(
+        policy: &NextHopPolicy,
+        old_peer_id: PeerId,
+        old_next_hop: Option<&OspfNextHopInfo>,
+        new_peer_id: PeerId,
+        new_next_hop: &OspfNextHopInfo,
+    ) -> bool {
+        let Some(old_hop) = old_next_hop else {
+            return true;
+        };
+        match policy {
+            NextHopPolicy::LeastCost => {
+                (new_next_hop.path_latency, new_next_hop.path_len, new_peer_id)
+                    < (old_hop.path_latency, old_hop.path_len, old_peer_id)
+            }
+            NextHopPolicy::LeastHop => {
+                (new_next_hop.path_len, new_next_hop.path_latency, new_peer_id)
+                    < (old_hop.path_len, old_hop.path_latency, old_peer_id)
+            }
+        }
+    }
+
     pub fn build_from_snapshot<T: RouteCostCalculatorInterface>(
         &self,
         my_peer_id: PeerId,
@@ -545,7 +575,13 @@ impl OspfRouteTable {
                 }
                 let old_next_hop = self.get_next_hop(old_peer.peer_id);
                 let new_next_hop = item.value();
-                old_next_hop.is_none() || new_next_hop.path_len < old_next_hop.unwrap().path_len
+                Self::is_new_peer_better_for_policy(
+                    &policy,
+                    old_peer.peer_id,
+                    old_next_hop.as_ref(),
+                    *peer_id,
+                    new_next_hop,
+                )
             };
 
             if let Some(ipv4_addr) = info.ipv4_addr {
@@ -6554,5 +6590,67 @@ mod tests {
             table.get_peer_id_for_proxy(&"10.10.1.1".parse::<IpAddr>().unwrap()),
             Some(3)
         );
+    }
+
+    #[test]
+    fn overlapping_proxy_cidr_deterministically_selects_lower_cost_gateway() {
+        struct MapCostCalculator(std::collections::HashMap<(PeerId, PeerId), i32>);
+        impl RouteCostCalculatorInterface for MapCostCalculator {
+            fn calculate_cost(&self, src: PeerId, dst: PeerId) -> i32 {
+                self.0.get(&(src, dst)).copied().unwrap_or(100)
+            }
+        }
+
+        // Gateway 2 (cost 303, throttled) and Gateway 3 (cost 34, clean) both announce 10.20.0.0/16.
+        let mut gw_throttled = peer(2);
+        gw_throttled.info.proxy_cidrs.push("10.20.0.0/16".into());
+        let mut gw_clean = peer(3);
+        gw_clean.info.proxy_cidrs.push("10.20.0.0/16".into());
+
+        let snapshot = OspfRouteSnapshot {
+            peer_infos: vec![peer(1), gw_throttled, gw_clean],
+            conn_map: vec![connected(1, [2, 3]), connected(2, [1]), connected(3, [1])],
+            suppressed_peer_ids: BTreeSet::new(),
+            version: 1,
+        };
+
+        let mut costs = std::collections::HashMap::new();
+        costs.insert((1, 2), 303);
+        costs.insert((2, 1), 303);
+        costs.insert((1, 3), 34);
+        costs.insert((3, 1), 34);
+        let calc = MapCostCalculator(costs);
+
+        for policy in [NextHopPolicy::LeastCost, NextHopPolicy::LeastHop] {
+            let table = OspfRouteTable::new();
+            table.build_from_snapshot(1, &snapshot, policy, &calc);
+            assert_eq!(
+                table.get_peer_id_for_proxy(&"10.20.5.5".parse::<IpAddr>().unwrap()),
+                Some(3),
+                "must deterministically select lower-cost gateway 3 over higher-cost gateway 2"
+            );
+        }
+
+        // Direct unit check on `is_new_peer_better_for_policy` when hop counts differ under LeastCost:
+        // 2-hop clean relay (cost 34) beats 1-hop lossy P2P (cost 303).
+        let hop_lossy_1hop = OspfNextHopInfo {
+            next_hop_peer_id: 2,
+            path_latency: 303,
+            path_len: 1,
+            version: 1,
+        };
+        let hop_clean_2hop = OspfNextHopInfo {
+            next_hop_peer_id: 4,
+            path_latency: 34,
+            path_len: 2,
+            version: 1,
+        };
+        assert!(OspfRouteTable::is_new_peer_better_for_policy(
+            &NextHopPolicy::LeastCost,
+            2,
+            Some(&hop_lossy_1hop),
+            3,
+            &hop_clean_2hop,
+        ));
     }
 }

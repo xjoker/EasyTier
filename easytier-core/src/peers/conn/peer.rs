@@ -22,6 +22,7 @@ use super::{
 use crate::peers::{
     PacketRecvChan,
     context::{ArcPeerContext, PeerEvent},
+    path::{PathQualityRegistry, cost::TransportKind, fsm::PathState},
     util::shrink_dashmap,
 };
 use crate::{
@@ -37,15 +38,29 @@ type ArcPeerConn = Arc<PeerConn>;
 type ConnMap = Arc<DashMap<PeerConnId, ArcPeerConn>>;
 
 fn conn_selection_key(conn: &PeerConn) -> (u8, u64) {
+    if let Some(eval) = PathQualityRegistry::global().evaluate_conn(conn.get_conn_id()) {
+        let has_signal = eval.snapshot.effective_rtt_p50_ms() > 0.0
+            || eval.snapshot.effective_loss_rate() > 0.0
+            || eval.state.is_unusable();
+        if has_signal {
+            let tier = match eval.state {
+                PathState::Healthy => 0,
+                PathState::Degraded => 1,
+                PathState::Failed | PathState::Locked { .. } => 4,
+            };
+            return (tier, eval.cost.as_selection_cost_us());
+        }
+    }
+
     let latency = conn.get_stats().latency_us;
     (
         if latency > 0 {
             0
         } else if conn.is_hole_punched() {
             // Prefer regular connections until hole punching has a measured RTT.
-            2
+            3
         } else {
-            1
+            2
         },
         latency,
     )
@@ -128,6 +143,7 @@ impl Peer {
                             };
 
                             if let Some((_, conn)) = removed_conn {
+                                PathQualityRegistry::global().remove_conn(&ret);
                                 context_copy.issue_event(PeerEvent::PeerConnRemoved(
                                     conn.get_conn_info(),
                                 ));
@@ -164,8 +180,26 @@ impl Peer {
                 }
                 let active = data_active_copy.swap(false, Ordering::Relaxed);
                 let fast_ping = conns_copy.len() > 1 && active;
+                let now = Instant::now();
                 for conn in conns_copy.iter() {
                     conn.fast_ping.store(fast_ping, Ordering::Relaxed);
+                    let info = conn.get_conn_info();
+                    let latency_us = info.stats.as_ref().map(|s| s.latency_us).unwrap_or(0);
+                    let loss_rate = f64::from(info.loss_rate).clamp(0.0, 1.0);
+                    if latency_us > 0 || loss_rate > 0.0 {
+                        let transport = info
+                            .tunnel
+                            .as_ref()
+                            .map(|t| TransportKind::from_tunnel_type(&t.tunnel_type))
+                            .unwrap_or_default();
+                        PathQualityRegistry::global().record_conn_observation(
+                            conn.get_conn_id(),
+                            transport,
+                            latency_us as f64 / 1000.0,
+                            loss_rate,
+                            now,
+                        );
+                    }
                 }
             }
         }));
@@ -222,6 +256,13 @@ impl Peer {
                 *peer_pubkey = Some(conn_pubkey);
             }
         }
+
+        let transport = conn_info
+            .tunnel
+            .as_ref()
+            .map(|t| TransportKind::from_tunnel_type(&t.tunnel_type))
+            .unwrap_or_default();
+        PathQualityRegistry::global().register_conn(conn.get_conn_id(), transport);
 
         conn.start_recv_loop(self.packet_recv_chan.clone()).await;
         conn.start_pingpong();
@@ -701,5 +742,57 @@ mod tests {
                 old
             );
         }
+    }
+
+    #[tokio::test]
+    async fn conn_selection_key_prefers_clean_30ms_bgp_relay_over_15ms_4pct_loss_udp_p2p() {
+        let (t1, _r1) = create_ring_tunnel_pair();
+        let bgp_relay = PeerConn::new(
+            1,
+            Arc::new(NoopPeerContext::default()),
+            t1,
+            Arc::new(PeerSessionStore::new()),
+        );
+        let (t2, _r2) = create_ring_tunnel_pair();
+        let udp_p2p = PeerConn::new_with_peer_id_hint_and_origin(
+            1,
+            Arc::new(NoopPeerContext::default()),
+            t2,
+            None,
+            Arc::new(PeerSessionStore::new()),
+            PeerConnectionOrigin::UdpHolePunch,
+        );
+
+        let now = Instant::now();
+        let reg = PathQualityRegistry::global();
+        // Clean 30ms BGP relay (0% loss, p50=30ms, p95=32ms -> cost ~34)
+        reg.record_conn_observation(bgp_relay.get_conn_id(), TransportKind::Tcp, 30.0, 0.0, now);
+        reg.record_conn_observation(
+            bgp_relay.get_conn_id(),
+            TransportKind::Tcp,
+            32.0,
+            0.0,
+            now + Duration::from_millis(100),
+        );
+
+        // Throttled 15ms UDP P2P (4% loss -> cost ~303)
+        reg.record_conn_observation(udp_p2p.get_conn_id(), TransportKind::Udp, 15.0, 0.04, now);
+        reg.record_conn_observation(
+            udp_p2p.get_conn_id(),
+            TransportKind::Udp,
+            25.0,
+            0.04,
+            now + Duration::from_millis(100),
+        );
+
+        let bgp_key = conn_selection_key(&bgp_relay);
+        let p2p_key = conn_selection_key(&udp_p2p);
+        assert!(
+            bgp_key < p2p_key,
+            "30ms clean BGP relay ({bgp_key:?}) must decisively beat 15ms 4%-loss UDP P2P ({p2p_key:?})"
+        );
+
+        reg.remove_conn(&bgp_relay.get_conn_id());
+        reg.remove_conn(&udp_p2p.get_conn_id());
     }
 }

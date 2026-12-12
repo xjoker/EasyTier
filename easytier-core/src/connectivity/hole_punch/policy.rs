@@ -1,4 +1,8 @@
-use crate::proto::common::PeerFeatureFlag;
+use crate::{
+    config::PeerId,
+    peers::path::zone::ZonePolicy,
+    proto::common::PeerFeatureFlag,
+};
 
 #[derive(Debug)]
 pub struct BackOff {
@@ -61,6 +65,49 @@ pub fn should_background_p2p_with_peer(
         local_disable_p2p,
         local_need_p2p,
     ) && (!lazy_p2p || feature_flag.map(|flag| flag.need_p2p).unwrap_or(false))
+}
+
+/// Zone-gated variant of [`should_try_p2p_with_peer`]: enforces the `NodeZone`
+/// cross-zone hard gate in addition to peer feature flags.
+pub fn should_try_p2p_with_peer_in_zone(
+    feature_flag: Option<&PeerFeatureFlag>,
+    allow_public_server: bool,
+    local_disable_p2p: bool,
+    local_need_p2p: bool,
+    zone_policy: &ZonePolicy,
+    peer_id: Option<PeerId>,
+    remote_zone: Option<&str>,
+) -> bool {
+    zone_policy.can_auto_p2p(peer_id, remote_zone)
+        && should_try_p2p_with_peer(
+            feature_flag,
+            allow_public_server,
+            local_disable_p2p,
+            local_need_p2p,
+        )
+}
+
+/// Zone-gated variant of [`should_background_p2p_with_peer`]: enforces the `NodeZone`
+/// cross-zone hard gate in addition to lazy-P2P and peer feature flags.
+#[allow(clippy::too_many_arguments)]
+pub fn should_background_p2p_with_peer_in_zone(
+    feature_flag: Option<&PeerFeatureFlag>,
+    allow_public_server: bool,
+    lazy_p2p: bool,
+    local_disable_p2p: bool,
+    local_need_p2p: bool,
+    zone_policy: &ZonePolicy,
+    peer_id: Option<PeerId>,
+    remote_zone: Option<&str>,
+) -> bool {
+    zone_policy.can_auto_p2p(peer_id, remote_zone)
+        && should_background_p2p_with_peer(
+            feature_flag,
+            allow_public_server,
+            lazy_p2p,
+            local_disable_p2p,
+            local_need_p2p,
+        )
 }
 
 #[cfg(test)]
@@ -207,6 +254,74 @@ mod tests {
             false,
             true,
             false
+        ));
+    }
+
+    #[test]
+    fn zone_hard_gate_blocks_cn_jp_and_allows_same_allowed_and_border() {
+        let normal = PeerFeatureFlag::default();
+        let cn_policy = ZonePolicy::new(Some("cn"), Vec::<&str>::new(), true);
+        let jp_policy = ZonePolicy::new(Some("jp"), ["hk"], true);
+
+        // cn <-> cn allowed
+        assert!(should_try_p2p_with_peer_in_zone(
+            Some(&normal),
+            false,
+            false,
+            false,
+            &cn_policy,
+            Some(10),
+            Some("cn"),
+        ));
+        // cn <-> jp blocked
+        assert!(!should_try_p2p_with_peer_in_zone(
+            Some(&normal),
+            false,
+            false,
+            false,
+            &cn_policy,
+            Some(11),
+            Some("jp"),
+        ));
+        assert!(!should_background_p2p_with_peer_in_zone(
+            Some(&normal),
+            false,
+            false,
+            false,
+            false,
+            &cn_policy,
+            Some(11),
+            Some("jp"),
+        ));
+        // jp <-> hk allowed
+        assert!(should_try_p2p_with_peer_in_zone(
+            Some(&normal),
+            false,
+            false,
+            false,
+            &jp_policy,
+            Some(12),
+            Some("hk"),
+        ));
+        // explicit border gateways allowed from cn
+        assert!(should_try_p2p_with_peer_in_zone(
+            Some(&normal),
+            false,
+            false,
+            false,
+            &cn_policy,
+            Some(13),
+            Some("border-hk"),
+        ));
+        let cn_with_border = cn_policy.with_border_peer(99);
+        assert!(should_try_p2p_with_peer_in_zone(
+            Some(&normal),
+            false,
+            false,
+            false,
+            &cn_with_border,
+            Some(99),
+            Some("jp"),
         ));
     }
 }

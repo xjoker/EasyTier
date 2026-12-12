@@ -16,8 +16,19 @@ use tokio::{
 use crate::{
     config::PeerId,
     foundation::time::{Instant, Interval, interval, timeout},
-    packet::{PacketType, ZCPacket},
-    peers::{conn::peer_conn_liveness::PeerConnLiveness, context::ArcPeerContext, error::Error},
+    packet::ZCPacket,
+    peers::{
+        conn::peer_conn_liveness::PeerConnLiveness,
+        context::ArcPeerContext,
+        error::Error,
+        path::{
+            PathQualityRegistry,
+            quality::{
+                PingTelemetryTail, UdpQosMicroTrain, UdpQosMicroTrainConfig,
+                UdpQosMicroTrainResult, build_telemetry_ping_packet,
+            },
+        },
+    },
     tunnel::{
         mpsc::MpscTunnelSender,
         stats::{Throughput, WindowLatency},
@@ -26,9 +37,14 @@ use crate::{
 
 #[derive(Debug)]
 enum PingResponse {
-    Pong(u128),
+    Pong {
+        rtt_us: u128,
+        remote_tail: Option<PingTelemetryTail>,
+    },
     LivenessEcho,
 }
+
+const QOS_MICRO_TRAIN_COOLDOWN: Duration = Duration::from_secs(60);
 
 const QUEUE_RTT_WINDOW: Duration = Duration::from_secs(5 * 60);
 const QUEUE_RTT_MULTIPLIER: u32 = 2;
@@ -219,10 +235,66 @@ impl PeerConnPinger {
         }
     }
 
-    fn new_ping_packet(my_node_id: PeerId, peer_id: PeerId, seq: u32) -> ZCPacket {
-        let mut packet = ZCPacket::new_with_payload(&seq.to_le_bytes());
-        packet.fill_peer_manager_hdr(my_node_id, peer_id, PacketType::Ping as u8);
-        packet
+    fn new_ping_packet(
+        my_node_id: PeerId,
+        peer_id: PeerId,
+        seq: u32,
+        throughput: &Throughput,
+    ) -> ZCPacket {
+        let tail = PingTelemetryTail::new(
+            0,
+            throughput.tx_packets(),
+            throughput.tx_bytes(),
+            throughput.rx_packets(),
+            throughput.rx_bytes(),
+        );
+        build_telemetry_ping_packet(my_node_id, peer_id, seq, tail)
+    }
+
+    /// Runs a lightweight 1,280B UDP QoS micro-train probe (default 4 packets = 5,120B)
+    /// to detect ISP UDP QoS shaping, tail-packet RTT inflation (>2.5x), or MTU blackholes.
+    pub async fn run_qos_micro_train(
+        &self,
+        config: UdpQosMicroTrainConfig,
+        baseline_rtt_ms: f64,
+        seq_start: u32,
+    ) -> UdpQosMicroTrainResult {
+        let mut rtts_ms = Vec::with_capacity(config.train_len);
+        let mut receiver = self.ctrl_sender.subscribe();
+        for idx in 0..config.train_len {
+            let seq = seq_start.wrapping_add(idx as u32);
+            let req = UdpQosMicroTrain::build_probe_packet(
+                self.my_peer_id,
+                self.peer_id,
+                seq,
+                config.packet_size,
+            );
+            let req_len = req.buf_len() as u64;
+            let sent_at = Instant::now();
+            if self.sink.send(req).await.is_err() {
+                rtts_ms.push(None);
+                continue;
+            }
+            self.context.record_control_tx(&self.network_name, req_len);
+            let wait = timeout(Duration::from_millis(1500), async {
+                loop {
+                    match receiver.recv().await {
+                        Ok(p) => {
+                            let payload = p.payload();
+                            if payload.len() >= 4
+                                && u32::from_le_bytes(payload[0..4].try_into().unwrap()) == seq
+                            {
+                                return Some(sent_at.elapsed().as_secs_f64() * 1000.0);
+                            }
+                        }
+                        Err(_) => return None,
+                    }
+                }
+            })
+            .await;
+            rtts_ms.push(wait.ok().flatten());
+        }
+        UdpQosMicroTrain::evaluate(config, baseline_rtt_ms, &rtts_ms)
     }
 
     async fn do_pingpong_once(
@@ -232,8 +304,14 @@ impl PeerConnPinger {
         liveness_token: Option<u8>,
     ) -> Result<PingResponse, Error> {
         let now = Instant::now();
-        // should add seq here. so latency can be calculated more accurately
-        let req = Self::new_ping_packet(self.my_peer_id, self.peer_id, seq);
+        // Upstream reads payload[0..4] (seq) and echoes the full payload; fork nodes
+        // can additionally inspect/populate the trailing PingTelemetryTail.
+        let req = Self::new_ping_packet(
+            self.my_peer_id,
+            self.peer_id,
+            seq,
+            self.throughput_stats.as_ref(),
+        );
         let req_len = req.buf_len() as u64;
         self.sink.send(req).await?;
         self.context.record_control_tx(&self.network_name, req_len);
@@ -243,13 +321,13 @@ impl PeerConnPinger {
                 match receiver.recv().await {
                     Ok(p) => {
                         let payload = p.payload();
-                        let Ok(seq_buf) = payload[0..4].try_into() else {
+                        let Ok(seq_buf) = payload.get(0..4).unwrap_or_default().try_into() else {
                             tracing::debug!("pingpong recv invalid packet, continue");
                             continue;
                         };
                         let resp_seq = u32::from_le_bytes(seq_buf);
                         if resp_seq == seq {
-                            break;
+                            return Ok(PingTelemetryTail::decode_from_ping_payload(payload));
                         }
                     }
                     Err(e) => {
@@ -260,18 +338,21 @@ impl PeerConnPinger {
                     }
                 }
             }
-            Ok(())
         };
         let resp = timeout(Duration::from_secs(2), async {
             if let Some(token) = liveness_token {
                 tokio::select! {
-                    ret = wait_for_pong => ret.map(|()| PingResponse::Pong(now.elapsed().as_micros())),
+                    ret = wait_for_pong => ret.map(|remote_tail| PingResponse::Pong {
+                        rtt_us: now.elapsed().as_micros(),
+                        remote_tail,
+                    }),
                     () = self.liveness.wait_for_echo(token) => Ok(PingResponse::LivenessEcho),
                 }
             } else {
-                wait_for_pong
-                    .await
-                    .map(|()| PingResponse::Pong(now.elapsed().as_micros()))
+                wait_for_pong.await.map(|remote_tail| PingResponse::Pong {
+                    rtt_us: now.elapsed().as_micros(),
+                    remote_tail,
+                })
             }
         })
         .await;
@@ -323,6 +404,7 @@ impl PeerConnPinger {
 
         let mut req_seq = 0u32;
         let mut queue_delay_estimate = QueueDelayEstimate::default();
+        let mut last_qos_train_at: Option<std::time::Instant> = None;
         while trigger_receiver.recv().await.is_some() {
             tracing::debug!(
                 "pingpong controller send pingpong task, seq: {}, node_id: {}",
@@ -339,38 +421,101 @@ impl PeerConnPinger {
                 .await;
             req_seq = req_seq.wrapping_add(1);
 
+            let wall_now = std::time::Instant::now();
+            let inband_data_loss: f64;
+
             if let Ok(response) = &ret {
-                // A liveness echo proves reachability, not prompt delivery of a
-                // queued packet. Only a matching Pong supplies an RTT sample.
-                if let PingResponse::Pong(lat) = response {
-                    let rtt_us = *lat as u32;
-                    self.latency_stats.record_latency(rtt_us);
-                    let max_delay_us = queue_delay_estimate.record(Instant::now(), rtt_us);
-                    self.sink.set_max_queue_delay_us(max_delay_us);
-                }
                 if let Some(token) = liveness_token {
                     self.liveness.finish_probe(token);
                 }
-                loss_rate_stats_1.record_latency(0);
-                loss_counter.store(0, Ordering::Relaxed);
+                match response {
+                    PingResponse::Pong {
+                        rtt_us,
+                        remote_tail,
+                    } => {
+                        let rtt_u32 = (*rtt_us).min(u32::MAX as u128) as u32;
+                        self.latency_stats.record_latency(rtt_u32);
+                        let max_delay_us = queue_delay_estimate.record(Instant::now(), rtt_u32);
+                        self.sink.set_max_queue_delay_us(max_delay_us);
+                        loss_rate_stats_1.record_latency(0);
+                        loss_counter.store(0, Ordering::Relaxed);
+
+                        let eval = PathQualityRegistry::global().record_link_pong(
+                            self.my_peer_id,
+                            self.peer_id,
+                            wall_now,
+                            *rtt_us as u64,
+                            self.throughput_stats.tx_packets(),
+                            self.throughput_stats.tx_bytes(),
+                            self.throughput_stats.rx_bytes(),
+                            *remote_tail,
+                        );
+                        let mut data_loss = eval.snapshot.effective_loss_rate();
+
+                        // Trigger a lightweight 1,280B UDP QoS micro-train when queue delay spikes
+                        // beyond 2.5x baseline RTT (rate-limited by cooldown).
+                        let baseline_ms = eval.snapshot.baseline_rtt_ms;
+                        let rtt_ms = *rtt_us as f64 / 1000.0;
+                        let cooldown_ok = last_qos_train_at
+                            .is_none_or(|t| wall_now.saturating_duration_since(t) >= QOS_MICRO_TRAIN_COOLDOWN);
+                        if cooldown_ok && baseline_ms > 0.0 && rtt_ms > baseline_ms * 2.5 {
+                            last_qos_train_at = Some(wall_now);
+                            let train_seq = req_seq;
+                            let train_cfg = UdpQosMicroTrainConfig::default();
+                            req_seq = req_seq.wrapping_add(train_cfg.train_len as u32);
+                            let train_res =
+                                self.run_qos_micro_train(train_cfg, baseline_ms, train_seq).await;
+                            let train_eval = PathQualityRegistry::global().record_link_qos_train(
+                                self.my_peer_id,
+                                self.peer_id,
+                                train_res,
+                                std::time::Instant::now(),
+                            );
+                            data_loss = data_loss.max(train_eval.snapshot.effective_loss_rate());
+                        }
+                        inband_data_loss = data_loss;
+                    }
+                    PingResponse::LivenessEcho => {
+                        // A liveness echo proves reachability (so keep the connection alive by
+                        // resetting consecutive liveness failures), but the Ping/Pong probe itself
+                        // was lost — record the probe loss so real packet loss is NOT masked as 0%.
+                        loss_counter.store(0, Ordering::Relaxed);
+                        loss_rate_stats_1.record_latency(1);
+                        let eval = PathQualityRegistry::global().record_link_probe_loss(
+                            self.my_peer_id,
+                            self.peer_id,
+                            wall_now,
+                        );
+                        inband_data_loss = eval.snapshot.effective_loss_rate();
+                    }
+                }
             } else {
                 loss_rate_stats_1.record_latency(1);
                 loss_counter.fetch_add(1, Ordering::Relaxed);
+                let eval = PathQualityRegistry::global().record_link_probe_loss(
+                    self.my_peer_id,
+                    self.peer_id,
+                    wall_now,
+                );
+                inband_data_loss = eval.snapshot.effective_loss_rate();
             }
 
             let loss_rate_1: f64 = loss_rate_stats_1.get_latency_us();
+            let effective_loss = loss_rate_1.max(inband_data_loss).clamp(0.0, 1.0);
 
             tracing::trace!(
                 ?ret,
                 ?self,
                 ?loss_rate_1,
+                ?effective_loss,
                 "pingpong task recv pingpong_once result"
             );
 
             tracing::debug!(
-                "loss_counter: {:?}, loss_rate_1: {}, node_id: {}",
+                "loss_counter: {:?}, loss_rate_1: {}, effective_loss: {}, node_id: {}",
                 loss_counter,
                 loss_rate_1,
+                effective_loss,
                 my_node_id
             );
 
@@ -386,7 +531,7 @@ impl PeerConnPinger {
             }
 
             self.loss_rate_stats
-                .store((loss_rate_1 * 100.0) as u32, Ordering::Relaxed);
+                .store((effective_loss * 100.0).round() as u32, Ordering::Relaxed);
         }
     }
 }
@@ -473,7 +618,7 @@ mod tests {
             }
             panic!("queued Ping was not delivered");
         });
-        let PingResponse::Pong(rtt) = timeout(Duration::from_secs(1), probe)
+        let PingResponse::Pong { rtt_us: rtt, .. } = timeout(Duration::from_secs(1), probe)
             .await
             .unwrap()
             .unwrap()
@@ -603,6 +748,7 @@ mod tests {
             }
         });
 
+        let loss_rate_stats = Arc::new(AtomicU32::new(0));
         let (ctrl_sender, _) = broadcast::channel(16);
         let mut pinger = PeerConnPinger::new(
             1,
@@ -610,7 +756,7 @@ mod tests {
             local_tunnel.get_sink(),
             ctrl_sender,
             Arc::new(WindowLatency::new(15)),
-            Arc::new(AtomicU32::new(0)),
+            loss_rate_stats.clone(),
             Arc::new(Throughput::new()),
             Arc::new(NoopPeerContext::default()),
             "test".to_owned(),
@@ -625,6 +771,12 @@ mod tests {
         assert!(
             result.is_err(),
             "matching business-packet echoes did not keep the connection alive"
+        );
+        // Decoupled liveness vs loss: LivenessEcho kept the connection alive,
+        // yet real probe loss is NOT masked as 0%.
+        assert!(
+            loss_rate_stats.load(Ordering::Relaxed) > 0,
+            "LivenessEcho masked lost Ping/Pong probes as 0% loss"
         );
     }
 }

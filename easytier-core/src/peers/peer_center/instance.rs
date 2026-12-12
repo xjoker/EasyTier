@@ -14,6 +14,7 @@ use tracing::Instrument;
 use crate::{
     config::PeerId,
     peers::{
+        path::PathQualityRegistry,
         peer_rpc::PeerRpcManager,
         route::{RouteCostCalculator, RouteCostCalculatorInterface},
     },
@@ -377,6 +378,14 @@ impl PeerCenterInstance {
 
         impl RouteCostCalculatorImpl {
             fn directed_cost(&self, src: PeerId, dst: PeerId) -> Option<i32> {
+                if let Some(eval) = PathQualityRegistry::global().evaluate_link(src, dst) {
+                    let has_signal = eval.snapshot.effective_rtt_p50_ms() > 0.0
+                        || eval.snapshot.effective_loss_rate() > 0.0
+                        || eval.state.is_unusable();
+                    if has_signal {
+                        return Some(eval.cost.as_ospf_cost_i32());
+                    }
+                }
                 self.global_peer_map_clone
                     .map
                     .get(&src)
@@ -416,5 +425,100 @@ impl PeerCenterInstance {
             ),
             global_peer_map_update_time: self.global_peer_map_update_time.clone(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::peers::path::quality::{PingTelemetryTail, TELEMETRY_FLAG_REMOTE_COUNTERS};
+
+    #[test]
+    fn route_cost_calculator_uses_effective_cost_from_path_quality_registry() {
+        let reg = PathQualityRegistry::global();
+        let src: PeerId = 900_001;
+        let clean_dst: PeerId = 900_002;
+        let lossy_dst: PeerId = 900_003;
+        let t0 = Instant::now();
+
+        // Clean 30ms link (0% loss)
+        reg.record_link_pong(
+            src,
+            clean_dst,
+            t0,
+            30_000,
+            100,
+            100_000,
+            50_000,
+            Some(PingTelemetryTail::new(
+                TELEMETRY_FLAG_REMOTE_COUNTERS,
+                0,
+                0,
+                100,
+                100_000,
+            )),
+        );
+        reg.record_link_pong(
+            src,
+            clean_dst,
+            t0 + Duration::from_secs(1),
+            32_000,
+            200,
+            200_000,
+            100_000,
+            Some(PingTelemetryTail::new(
+                TELEMETRY_FLAG_REMOTE_COUNTERS,
+                0,
+                0,
+                200,
+                200_000,
+            )),
+        );
+
+        // Lossy 15ms link (4% data-plane loss)
+        reg.record_link_pong(
+            src,
+            lossy_dst,
+            t0,
+            15_000,
+            100,
+            100_000,
+            50_000,
+            Some(PingTelemetryTail::new(
+                TELEMETRY_FLAG_REMOTE_COUNTERS,
+                0,
+                0,
+                100,
+                100_000,
+            )),
+        );
+        reg.record_link_pong(
+            src,
+            lossy_dst,
+            t0 + Duration::from_secs(1),
+            25_000,
+            200,
+            200_000,
+            100_000,
+            Some(PingTelemetryTail::new(
+                TELEMETRY_FLAG_REMOTE_COUNTERS,
+                0,
+                0,
+                196,
+                196_000,
+            )),
+        );
+
+        let clean_eval = reg.evaluate_link(src, clean_dst).unwrap();
+        let lossy_eval = reg.evaluate_link(src, lossy_dst).unwrap();
+        assert!(
+            clean_eval.cost.as_ospf_cost_i32() < lossy_eval.cost.as_ospf_cost_i32(),
+            "clean 30ms link ({}) must have lower OSPF cost than 15ms 4%-loss link ({})",
+            clean_eval.cost.as_ospf_cost_i32(),
+            lossy_eval.cost.as_ospf_cost_i32(),
+        );
+
+        reg.remove_link(src, clean_dst);
+        reg.remove_link(src, lossy_dst);
     }
 }
