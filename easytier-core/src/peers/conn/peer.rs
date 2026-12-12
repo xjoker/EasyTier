@@ -186,7 +186,11 @@ impl Peer {
                     let info = conn.get_conn_info();
                     let latency_us = info.stats.as_ref().map(|s| s.latency_us).unwrap_or(0);
                     let loss_rate = f64::from(info.loss_rate).clamp(0.0, 1.0);
-                    if latency_us > 0 || loss_rate > 0.0 {
+                    if (latency_us > 0 || loss_rate > 0.0)
+                        && PathQualityRegistry::global()
+                            .evaluate_conn(conn.get_conn_id())
+                            .is_none_or(|e| e.snapshot.medium_60s.sample_count == 0)
+                    {
                         let transport = info
                             .tunnel
                             .as_ref()
@@ -262,7 +266,12 @@ impl Peer {
             .as_ref()
             .map(|t| TransportKind::from_tunnel_type(&t.tunnel_type))
             .unwrap_or_default();
-        PathQualityRegistry::global().register_conn(conn.get_conn_id(), transport);
+        PathQualityRegistry::global().register_conn_for_link(
+            conn.get_conn_id(),
+            conn_info.my_peer_id,
+            self.peer_node_id,
+            transport,
+        );
 
         conn.start_recv_loop(self.packet_recv_chan.clone()).await;
         conn.start_pingpong();

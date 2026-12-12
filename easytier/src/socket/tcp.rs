@@ -44,6 +44,7 @@ impl RuntimeTcpSocket {
         if let Err(error) = stream.set_nodelay(true) {
             tracing::warn!(?error, "set_nodelay failed for tcp stream");
         }
+        super::tuning::apply_high_bdp_tcp_opts(&stream);
         Self {
             inner: RuntimeTcpSocketInner::Tcp(stream),
         }

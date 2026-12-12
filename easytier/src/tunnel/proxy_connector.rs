@@ -84,6 +84,7 @@ impl EasyTierBaseDialer {
                 std::io::Error::new(std::io::ErrorKind::TimedOut, "proxy TCP connect timed out")
             })??;
         let _ = stream.set_nodelay(true);
+        crate::socket::tuning::apply_high_bdp_tcp_opts(&stream);
         Ok(stream)
     }
 }

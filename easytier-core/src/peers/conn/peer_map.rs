@@ -452,19 +452,24 @@ impl Drop for PeerMap {
 }
 
 /// Aggregates the directly-connected peers of several peer maps into the
-/// peer-center reporting format, keeping the lowest observed latency per peer.
+/// peer-center reporting format, reporting quantized `EffectiveCost` (with hysteresis)
+/// when path-quality telemetry is available so multi-hop OSPF sees remote loss/QoS
+/// penalties, falling back to the lowest observed latency per peer.
 pub(crate) async fn direct_peer_info(peer_maps: &[Arc<PeerMap>]) -> PeerInfoForGlobalMap {
     let mut peers = BTreeSet::new();
     for peer_map in peer_maps {
         peers.extend(peer_map.list_peers());
     }
 
+    let registry = crate::peers::path::PathQualityRegistry::global();
     let mut ret = PeerInfoForGlobalMap::default();
     for peer in peers {
         let mut conns = None;
+        let mut my_peer_id = None;
         for peer_map in peer_maps {
             if let Some(found) = peer_map.list_peer_conns(peer).await {
                 conns = Some(found);
+                my_peer_id = Some(peer_map.my_peer_id());
                 break;
             }
         }
@@ -477,10 +482,16 @@ pub(crate) async fn direct_peer_info(peer_maps: &[Arc<PeerMap>]) -> PeerInfoForG
             continue;
         };
 
+        let reported_cost_ms = my_peer_id
+            .and_then(|src| registry.evaluate_link(src, peer))
+            .filter(|eval| eval.has_signal())
+            .map(|eval| crate::peers::path::quantize_ospf_cost(eval.cost.as_ospf_cost_i32()))
+            .unwrap_or_else(|| std::cmp::max(1, (min_lat as u32 / 1000) as i32));
+
         ret.direct_peers.insert(
             peer,
             DirectConnectedPeerInfo {
-                latency_ms: std::cmp::max(1, (min_lat as u32 / 1000) as i32),
+                latency_ms: reported_cost_ms,
             },
         );
     }

@@ -127,6 +127,30 @@ pub fn build_telemetry_ping_packet(
     packet
 }
 
+/// Stamps the responder's own `PeerConn` counters and sets `TELEMETRY_FLAG_REMOTE_COUNTERS`
+/// in-place on a `Ping` payload carrying `PING_TELEMETRY_MAGIC` before echoing as `Pong`.
+///
+/// Upstream `Ping` payloads without `PING_TELEMETRY_MAGIC` (e.g. 4-byte `seq`-only) are
+/// left completely untouched and return `false`.
+pub fn stamp_pong_telemetry_payload(
+    payload: &mut [u8],
+    tx_pkts: u64,
+    tx_bytes: u64,
+    rx_pkts: u64,
+    rx_bytes: u64,
+) -> bool {
+    let Some(mut tail) = PingTelemetryTail::decode_from_ping_payload(payload) else {
+        return false;
+    };
+    tail.flags |= TELEMETRY_FLAG_REMOTE_COUNTERS;
+    tail.tx_pkts = tx_pkts;
+    tail.tx_bytes = tx_bytes;
+    tail.rx_pkts = rx_pkts;
+    tail.rx_bytes = rx_bytes;
+    payload[PING_SEQ_LEN..PING_SEQ_LEN + PING_TELEMETRY_TAIL_LEN].copy_from_slice(&tail.encode());
+    true
+}
+
 /// Configuration for the 1,280B UDP QoS micro-train probe.
 #[derive(Clone, Copy, Debug)]
 pub struct UdpQosMicroTrainConfig {
@@ -158,6 +182,7 @@ pub struct UdpQosMicroTrainResult {
     pub inflation_ratio: f64,
     pub mtu_blackhole: bool,
     pub qos_throttled: bool,
+    pub estimated_capacity_bps: Option<f64>,
 }
 
 /// Helper for building and evaluating 1,280B UDP QoS micro-train probes.
@@ -191,6 +216,17 @@ impl UdpQosMicroTrain {
         baseline_rtt_ms: f64,
         probe_rtts_ms: &[Option<f64>],
     ) -> UdpQosMicroTrainResult {
+        Self::evaluate_with_dispersion(config, baseline_rtt_ms, probe_rtts_ms, None)
+    }
+
+    /// Evaluates a burst micro-train with optional first-to-last pong arrival dispersion
+    /// to estimate bottleneck capacity (`estimated_capacity_bps`).
+    pub fn evaluate_with_dispersion(
+        config: UdpQosMicroTrainConfig,
+        baseline_rtt_ms: f64,
+        probe_rtts_ms: &[Option<f64>],
+        dispersion: Option<Duration>,
+    ) -> UdpQosMicroTrainResult {
         let sent = probe_rtts_ms.len();
         if sent == 0 {
             return UdpQosMicroTrainResult::default();
@@ -213,6 +249,18 @@ impl UdpQosMicroTrain {
         let qos_throttled = mtu_blackhole
             || inflation_ratio > config.rtt_inflation_threshold
             || loss_rate >= config.loss_threshold;
+        let estimated_capacity_bps = if received >= 2 {
+            dispersion.and_then(|d| {
+                let secs = d.as_secs_f64();
+                if secs > 1e-6 {
+                    Some(((received - 1) * config.packet_size * 8) as f64 / secs)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
 
         UdpQosMicroTrainResult {
             sent,
@@ -223,6 +271,7 @@ impl UdpQosMicroTrain {
             inflation_ratio,
             mtu_blackhole,
             qos_throttled,
+            estimated_capacity_bps,
         }
     }
 }
@@ -365,6 +414,7 @@ pub struct PathQualitySnapshot {
     pub qos_throttled: bool,
     pub mtu_blackhole: bool,
     pub consecutive_probe_losses: u32,
+    pub estimated_capacity_bps: Option<f64>,
 }
 
 impl PathQualitySnapshot {
@@ -426,6 +476,7 @@ pub struct PathQualityTracker {
     qos_throttled: bool,
     mtu_blackhole: bool,
     consecutive_probe_losses: u32,
+    estimated_capacity_bps: Option<f64>,
     last_counters: Option<CounterCheckpoint>,
 }
 
@@ -445,6 +496,7 @@ impl PathQualityTracker {
             qos_throttled: false,
             mtu_blackhole: false,
             consecutive_probe_losses: 0,
+            estimated_capacity_bps: None,
             last_counters: None,
         }
     }
@@ -566,6 +618,9 @@ impl PathQualityTracker {
     pub fn record_qos_train(&mut self, now: Instant, result: UdpQosMicroTrainResult) {
         self.qos_throttled = result.qos_throttled;
         self.mtu_blackhole = result.mtu_blackhole;
+        if result.estimated_capacity_bps.is_some() {
+            self.estimated_capacity_bps = result.estimated_capacity_bps;
+        }
         if result.loss_rate > 0.0 || result.tail_rtt_ms.is_some() {
             let sample = TimedSample {
                 at: now,
@@ -589,6 +644,7 @@ impl PathQualityTracker {
             qos_throttled: self.qos_throttled,
             mtu_blackhole: self.mtu_blackhole,
             consecutive_probe_losses: self.consecutive_probe_losses,
+            estimated_capacity_bps: self.estimated_capacity_bps,
         }
     }
 }
@@ -673,5 +729,74 @@ mod tests {
 
         let pkt = UdpQosMicroTrain::build_probe_packet(1, 2, 7, UDP_QOS_TRAIN_PACKET_SIZE);
         assert_eq!(pkt.payload().len(), 1280);
+    }
+
+    #[test]
+    fn responder_ping_to_pong_stamps_remote_counters_and_yields_data_loss_rate() {
+        let t0 = Instant::now();
+        let mut tracker = PathQualityTracker::new();
+
+        // Ping #1 from initiator with local tx=100 pkts; responder has rx=100 pkts
+        let mut ping1 = build_telemetry_ping_packet(
+            1,
+            2,
+            10,
+            PingTelemetryTail::new(0, 100, 100_000, 0, 0),
+        );
+        assert!(stamp_pong_telemetry_payload(
+            ping1.mut_payload(),
+            50,
+            50_000,
+            100,
+            100_000,
+        ));
+        let tail1 = PingTelemetryTail::decode_from_ping_payload(ping1.payload()).unwrap();
+        assert!(tail1.has_remote_counters());
+        assert_eq!(tail1.rx_pkts, 100);
+        assert_eq!(tail1.rx_bytes, 100_000);
+        tracker.record_pong(t0, 20_000, 100, 100_000, 0, Some(tail1));
+
+        // Ping #2: initiator sent 100 more pkts (total 200), responder only received 90 (total 190) -> 10% loss
+        let mut ping2 = build_telemetry_ping_packet(
+            1,
+            2,
+            11,
+            PingTelemetryTail::new(0, 200, 200_000, 0, 0),
+        );
+        assert!(stamp_pong_telemetry_payload(
+            ping2.mut_payload(),
+            100,
+            100_000,
+            190,
+            190_000,
+        ));
+        let tail2 = PingTelemetryTail::decode_from_ping_payload(ping2.payload()).unwrap();
+        assert!(tail2.has_remote_counters());
+        tracker.record_pong(
+            t0 + Duration::from_secs(1),
+            20_000,
+            200,
+            200_000,
+            0,
+            Some(tail2),
+        );
+
+        let snap = tracker.snapshot(t0 + Duration::from_secs(1));
+        assert!(
+            (snap.effective_loss_rate() - 0.10).abs() < 1e-6,
+            "expected 10% data loss rate, got {}",
+            snap.effective_loss_rate()
+        );
+
+        // Upstream 4-byte ping without PING_TELEMETRY_MAGIC must be untouched
+        let mut upstream_payload = 42u32.to_le_bytes().to_vec();
+        assert!(!stamp_pong_telemetry_payload(
+            &mut upstream_payload,
+            1,
+            2,
+            3,
+            4
+        ));
+        assert_eq!(upstream_payload, 42u32.to_le_bytes());
     }
 }

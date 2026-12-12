@@ -23,6 +23,13 @@ use super::{fsm::PathState, quality::PathQualitySnapshot};
 pub const LOCKED_PATH_COST_PENALTY: f64 = 100_000.0;
 /// Penalty applied when a 1,280B UDP QoS micro-train flags ISP shaping.
 pub const QOS_THROTTLE_CONGESTION_PENALTY: f64 = 200.0;
+/// Capacity floor (10 Mbps) below which a bandwidth penalty is applied.
+pub const BANDWIDTH_FLOOR_BPS: f64 = 10_000_000.0;
+/// Minimum delivered goodput (1 Mbps) before treating passive goodput as active load
+/// (prevents penalizing idle healthy links that only exchange 44B keepalive pings).
+pub const ACTIVE_LOAD_GOODPUT_THRESHOLD_BPS: f64 = 1_000_000.0;
+/// Maximum bandwidth penalty in ms-equivalent cost units for severely throttled links.
+pub const MAX_BANDWIDTH_PENALTY: f64 = 150.0;
 
 /// Transport category used for optional bias tuning.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -37,6 +44,7 @@ pub enum TransportKind {
     Wg,
     FakeTcp,
     Relay,
+    Proxy,
 }
 
 impl TransportKind {
@@ -50,6 +58,7 @@ impl TransportKind {
             "wg" => Self::Wg,
             "faketcp" => Self::FakeTcp,
             "relay" => Self::Relay,
+            "ss2022" | "vless" | "tcp+proxy" | "ws+proxy" | "wss+proxy" => Self::Proxy,
             _ => Self::Unknown,
         }
     }
@@ -68,6 +77,7 @@ pub struct EffectiveCostInput {
     pub baseline_rtt_ms: f64,
     pub loss_rate: f64,
     pub qos_throttled: bool,
+    pub observed_capacity_bps: Option<f64>,
     pub transport: TransportKind,
     pub transport_bias_override: Option<f64>,
     pub state: Option<PathState>,
@@ -80,6 +90,7 @@ pub struct EffectiveCost {
     pub tail_jitter_penalty: f64,
     pub loss_penalty: f64,
     pub congestion_penalty: f64,
+    pub bandwidth_penalty: f64,
     pub transport_bias: f64,
     pub state_penalty: f64,
     pub total: f64,
@@ -114,6 +125,19 @@ pub fn congestion_penalty(rtt_p50_ms: f64, baseline_rtt_ms: f64, qos_throttled: 
     penalty
 }
 
+/// Bandwidth/capacity penalty when observed capacity or active-load goodput falls
+/// below [`BANDWIDTH_FLOOR_BPS`] (10 Mbps).
+pub fn bandwidth_penalty(observed_capacity_bps: Option<f64>) -> f64 {
+    let Some(bps) = observed_capacity_bps else {
+        return 0.0;
+    };
+    if !bps.is_finite() || bps <= 0.0 || bps >= BANDWIDTH_FLOOR_BPS {
+        return 0.0;
+    }
+    let deficit = (1.0 - (bps / BANDWIDTH_FLOOR_BPS)).clamp(0.0, 1.0);
+    MAX_BANDWIDTH_PENALTY * deficit
+}
+
 impl EffectiveCost {
     pub fn compute(input: EffectiveCostInput) -> Self {
         let rtt_p50 = input.rtt_p50_ms.max(0.0);
@@ -121,6 +145,7 @@ impl EffectiveCost {
         let tail_jitter_penalty = 2.0 * (rtt_p95 - rtt_p50);
         let lp = loss_penalty(input.loss_rate);
         let cp = congestion_penalty(rtt_p50, input.baseline_rtt_ms, input.qos_throttled);
+        let bp = bandwidth_penalty(input.observed_capacity_bps);
         let tb = input
             .transport_bias_override
             .unwrap_or_else(|| input.transport.default_bias());
@@ -128,12 +153,13 @@ impl EffectiveCost {
             Some(s) if s.is_unusable() => LOCKED_PATH_COST_PENALTY,
             _ => 0.0,
         };
-        let total = (rtt_p50 + tail_jitter_penalty + lp + cp + tb + state_penalty).max(0.0);
+        let total = (rtt_p50 + tail_jitter_penalty + lp + cp + bp + tb + state_penalty).max(0.0);
         Self {
             rtt_p50_ms: rtt_p50,
             tail_jitter_penalty,
             loss_penalty: lp,
             congestion_penalty: cp,
+            bandwidth_penalty: bp,
             transport_bias: tb,
             state_penalty,
             total,
@@ -145,12 +171,20 @@ impl EffectiveCost {
         state: PathState,
         transport: TransportKind,
     ) -> Self {
+        let observed_capacity_bps = snap.estimated_capacity_bps.or_else(|| {
+            let gp = snap.fast_5s.delivered_goodput_bps;
+            let under_active_load = gp >= ACTIVE_LOAD_GOODPUT_THRESHOLD_BPS
+                || (gp > 0.0
+                    && (snap.rtt_inflation_ratio() > 1.5 || snap.effective_loss_rate() > 0.003));
+            under_active_load.then_some(gp)
+        });
         Self::compute(EffectiveCostInput {
             rtt_p50_ms: snap.effective_rtt_p50_ms(),
             rtt_p95_ms: snap.effective_rtt_p95_ms(),
             baseline_rtt_ms: snap.baseline_rtt_ms,
             loss_rate: snap.effective_loss_rate(),
             qos_throttled: snap.qos_throttled || snap.mtu_blackhole,
+            observed_capacity_bps,
             transport,
             transport_bias_override: None,
             state: Some(state),
@@ -194,6 +228,7 @@ mod tests {
             baseline_rtt_ms: 30.0,
             loss_rate: 0.0,
             qos_throttled: false,
+            observed_capacity_bps: None,
             transport: TransportKind::Tcp,
             transport_bias_override: None,
             state: Some(PathState::Healthy),
@@ -205,6 +240,7 @@ mod tests {
             baseline_rtt_ms: 15.0,
             loss_rate: 0.04,
             qos_throttled: false,
+            observed_capacity_bps: None,
             transport: TransportKind::Udp,
             transport_bias_override: None,
             state: Some(PathState::Degraded),
@@ -224,5 +260,74 @@ mod tests {
         assert!((loss_penalty(0.01) - 28.0).abs() < 1e-6);
         assert!((loss_penalty(0.02) - 68.0).abs() < 1e-6);
         assert!((loss_penalty(0.04) - 268.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn transport_kind_classifies_proxy_tunnel_types() {
+        assert_eq!(TransportKind::from_tunnel_type("ss2022"), TransportKind::Proxy);
+        assert_eq!(TransportKind::from_tunnel_type("vless"), TransportKind::Proxy);
+        assert_eq!(
+            TransportKind::from_tunnel_type("tcp+proxy"),
+            TransportKind::Proxy
+        );
+        assert_eq!(
+            TransportKind::from_tunnel_type("ws+proxy"),
+            TransportKind::Proxy
+        );
+        assert_eq!(
+            TransportKind::from_tunnel_type("wss+proxy"),
+            TransportKind::Proxy
+        );
+        assert_eq!(
+            TransportKind::from_tunnel_type("SS2022"),
+            TransportKind::Proxy
+        );
+    }
+
+    #[test]
+    fn effective_cost_penalizes_low_capacity_paths() {
+        let fast_path = EffectiveCost::compute(EffectiveCostInput {
+            rtt_p50_ms: 25.0,
+            rtt_p95_ms: 27.0,
+            baseline_rtt_ms: 25.0,
+            loss_rate: 0.0,
+            qos_throttled: false,
+            observed_capacity_bps: Some(50_000_000.0), // 50 Mbps -> no penalty
+            transport: TransportKind::Tcp,
+            transport_bias_override: None,
+            state: Some(PathState::Healthy),
+        });
+        let throttled_path = EffectiveCost::compute(EffectiveCostInput {
+            rtt_p50_ms: 15.0,
+            rtt_p95_ms: 17.0,
+            baseline_rtt_ms: 15.0,
+            loss_rate: 0.0,
+            qos_throttled: false,
+            observed_capacity_bps: Some(2_000_000.0), // 2 Mbps (< 10 Mbps floor)
+            transport: TransportKind::Udp,
+            transport_bias_override: None,
+            state: Some(PathState::Healthy),
+        });
+        let idle_path = EffectiveCost::compute(EffectiveCostInput {
+            rtt_p50_ms: 25.0,
+            rtt_p95_ms: 27.0,
+            baseline_rtt_ms: 25.0,
+            loss_rate: 0.0,
+            qos_throttled: false,
+            observed_capacity_bps: None,
+            transport: TransportKind::Tcp,
+            transport_bias_override: None,
+            state: Some(PathState::Healthy),
+        });
+
+        assert_eq!(fast_path.bandwidth_penalty, 0.0);
+        assert_eq!(idle_path.bandwidth_penalty, 0.0);
+        assert!(throttled_path.bandwidth_penalty > 100.0);
+        assert!(
+            fast_path.total < throttled_path.total,
+            "50Mbps 25ms path ({}) must outrank 2Mbps 15ms policed path ({})",
+            fast_path.total,
+            throttled_path.total
+        );
     }
 }

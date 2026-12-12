@@ -1521,6 +1521,7 @@ impl PeerConn {
         let sender = packet_recv_chan.clone();
         let close_event_notifier = self.close_event_notifier.clone();
         let ctrl_sender = self.ctrl_resp_sender.clone();
+        let throughput = self.throughput.clone();
         let conn_info_for_instrument = self.get_conn_info();
         let context = self.context.clone();
         let ingress = PeerPacketIngress::Peer {
@@ -1566,6 +1567,13 @@ impl PeerConn {
                     if peer_mgr_hdr.packet_type == PacketType::Ping as u8 {
                         context.record_control_rx(&control_network_name, buf_len);
                         peer_mgr_hdr.packet_type = PacketType::Pong as u8;
+                        crate::peers::path::quality::stamp_pong_telemetry_payload(
+                            zc_packet.mut_payload(),
+                            throughput.tx_packets(),
+                            throughput.tx_bytes(),
+                            throughput.rx_packets(),
+                            throughput.rx_bytes(),
+                        );
                         if let Err(e) = sink.send(zc_packet).await {
                             tracing::error!(?e, "peer conn send req error");
                         } else {
@@ -1598,9 +1606,16 @@ impl PeerConn {
     }
 
     pub fn start_pingpong(&mut self) {
+        let transport = self
+            .tunnel_info
+            .as_ref()
+            .map(|t| crate::peers::path::cost::TransportKind::from_tunnel_type(&t.tunnel_type))
+            .unwrap_or_default();
         let mut pingpong = PeerConnPinger::new(
+            self.conn_id,
             self.my_peer_id,
             self.get_peer_id(),
+            transport,
             self.sink.clone(),
             self.ctrl_resp_sender.clone(),
             self.latency_stats.clone(),

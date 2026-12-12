@@ -166,7 +166,7 @@ pub(crate) async fn create_udp_socket(options: &UdpBindOptions) -> anyhow::Resul
     let bind_addr = options
         .local_addr
         .unwrap_or_else(|| SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)));
-    Ok(bind::<UdpSocket>()
+    let socket = bind::<UdpSocket>()
         .addr(bind_addr)
         .dev(factory.bind_device_for(options))
         .net_ns(NetNS::from_socket_context(&options.context))
@@ -178,7 +178,9 @@ pub(crate) async fn create_udp_socket(options: &UdpBindOptions) -> anyhow::Resul
         .maybe_socket_mark(options.context.socket_mark)
         .need_protect(options.need_protect)
         .call()
-        .await?)
+        .await?;
+    super::tuning::apply_high_bdp_udp_opts(&socket);
+    Ok(socket)
 }
 
 #[async_trait]
