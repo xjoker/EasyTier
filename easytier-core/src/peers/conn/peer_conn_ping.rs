@@ -528,11 +528,12 @@ impl PeerConnPinger {
                         // was lost — record the probe loss so real packet loss is NOT masked as 0%.
                         loss_counter.store(0, Ordering::Relaxed);
                         loss_rate_stats_1.record_latency(1);
-                        let eval = PathQualityRegistry::global().record_conn_probe_loss(
+                        let eval = PathQualityRegistry::global().record_conn_missed_pong(
                             self.conn_id,
                             self.my_peer_id,
                             self.peer_id,
                             wall_now,
+                            true,
                         );
                         self.observe_link(wall_now);
                         inband_data_loss = eval.snapshot.effective_loss_rate();
@@ -835,6 +836,8 @@ mod tests {
             loss_rate_stats.load(Ordering::Relaxed) > 0,
             "LivenessEcho masked lost Ping/Pong probes as 0% loss"
         );
+        let eval = PathQualityRegistry::global().evaluate_conn(pinger.conn_id).unwrap();
+        assert!(!eval.state.is_unusable());
     }
 
     #[cfg(not(target_os = "wasi"))]

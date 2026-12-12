@@ -294,6 +294,7 @@ struct TimedSample {
     at: Instant,
     rtt_ms: Option<f64>,
     lost: bool,
+    delivery: Option<(u64, u64)>,
     data_loss_rate: Option<f64>,
     goodput_bps: Option<f64>,
 }
@@ -333,6 +334,8 @@ impl SlidingWindow {
         let mut total_probes = 0usize;
         let mut lost_probes = 0usize;
         let mut max_data_loss = 0.0f64;
+        let mut sent_packets = 0u64;
+        let mut received_packets = 0u64;
         let mut goodput_sum = 0.0f64;
         let mut goodput_cnt = 0usize;
         let mut active_goodput_sum = 0.0f64;
@@ -354,6 +357,10 @@ impl SlidingWindow {
                     max_data_loss = dl;
                 }
             }
+            if let Some((sent, received)) = s.delivery {
+                sent_packets = sent_packets.saturating_add(sent);
+                received_packets = received_packets.saturating_add(received);
+            }
             if let Some(bw) = s.goodput_bps {
                 goodput_sum += bw;
                 goodput_cnt += 1;
@@ -364,12 +371,19 @@ impl SlidingWindow {
             }
         }
 
-        let probe_loss = if total_probes > 0 {
+        let probe_loss = if lost_probes >= 2 {
             lost_probes as f64 / total_probes as f64
         } else {
             0.0
         };
-        let loss_rate = probe_loss.max(max_data_loss).clamp(0.0, 1.0);
+        // A packet queued across a Ping boundary is late in one interval and
+        // early in the next. Sum the counters before estimating missing packets.
+        let counter_loss = if sent_packets >= MIN_DATA_LOSS_PKT_DELTA {
+            sent_packets.saturating_sub(received_packets) as f64 / sent_packets as f64
+        } else {
+            0.0
+        };
+        let loss_rate = probe_loss.max(max_data_loss).max(counter_loss);
 
         let (rtt_p50_ms, rtt_p95_ms, jitter_ms) = if rtts.is_empty() {
             (0.0, 0.0, 0.0)
@@ -451,10 +465,13 @@ impl PathQualitySnapshot {
         }
     }
 
-    /// Conservative loss rate taking the max of fast (5s) and medium (60s) windows so
-    /// fresh loss bursts are reflected immediately without masking steady loss.
+    /// Prefer fresh measurements so a previous loss burst can age out of routing.
     pub fn effective_loss_rate(&self) -> f64 {
-        self.fast_5s.loss_rate.max(self.medium_60s.loss_rate)
+        if self.fast_5s.sample_count > 0 || self.fast_5s.loss_rate > 0.0 {
+            self.fast_5s.loss_rate
+        } else {
+            self.medium_60s.loss_rate
+        }
     }
 
     /// Ratio of current fast RTT p50 to long-term baseline RTT.
@@ -558,7 +575,7 @@ impl PathQualityTracker {
             .map(|t| (Some(t.rx_pkts), Some(t.rx_bytes)))
             .unwrap_or((None, None));
 
-        let mut data_loss_rate = None;
+        let mut delivery = None;
         let mut goodput_bps = None;
 
         if let Some(prev) = self.last_counters {
@@ -576,12 +593,9 @@ impl PathQualityTracker {
             if let (Some(cur_remote_rx), Some(prev_remote_rx)) =
                 (remote_rx_pkts, prev.remote_rx_pkts)
             {
-                let d_tx = local_tx_pkts.saturating_sub(prev.local_tx_pkts);
-                let d_rx = cur_remote_rx.saturating_sub(prev_remote_rx);
-                if d_tx >= MIN_DATA_LOSS_PKT_DELTA {
-                    let delivered_ratio = (d_rx as f64 / d_tx as f64).clamp(0.0, 1.0);
-                    data_loss_rate = Some((1.0 - delivered_ratio).clamp(0.0, 1.0));
-                }
+                delivery = local_tx_pkts
+                    .checked_sub(prev.local_tx_pkts)
+                    .zip(cur_remote_rx.checked_sub(prev_remote_rx));
             }
         }
 
@@ -597,7 +611,8 @@ impl PathQualityTracker {
             at: now,
             rtt_ms: Some(rtt_ms),
             lost: false,
-            data_loss_rate,
+            delivery,
+            data_loss_rate: None,
             goodput_bps,
         };
         self.fast.push(sample);
@@ -608,7 +623,7 @@ impl PathQualityTracker {
             goodput_bps.filter(|b| *b >= super::cost::ACTIVE_LOAD_GOODPUT_THRESHOLD_BPS)
         {
             let snap = self.snapshot(now);
-            let network_limited = data_loss_rate.is_some_and(|l| l > 0.005)
+            let network_limited = snap.fast_5s.loss_rate > 0.005
                 || snap.rtt_inflation_ratio() > 1.5
                 || self.qos_throttled;
             self.capacity
@@ -621,14 +636,22 @@ impl PathQualityTracker {
         self.capacity.record(now, sample);
     }
 
-    /// Records a lost probe (either full timeout or `LivenessEcho`-only recovery where
-    /// the Ping/Pong probe itself was dropped).
+    /// Records a lost probe with no liveness echo.
     pub fn record_probe_loss(&mut self, now: Instant) {
-        self.consecutive_probe_losses = self.consecutive_probe_losses.saturating_add(1);
+        self.record_missed_pong(now, false);
+    }
+
+    pub(super) fn record_missed_pong(&mut self, now: Instant, received_echo: bool) {
+        self.consecutive_probe_losses = if received_echo {
+            0
+        } else {
+            self.consecutive_probe_losses.saturating_add(1)
+        };
         let sample = TimedSample {
             at: now,
             rtt_ms: None,
             lost: true,
+            delivery: None,
             data_loss_rate: None,
             goodput_bps: None,
         };
@@ -646,6 +669,7 @@ impl PathQualityTracker {
             at: now,
             rtt_ms: (rtt_ms > 0.0).then_some(rtt_ms),
             lost: false,
+            delivery: None,
             data_loss_rate: Some(loss_rate.clamp(0.0, 1.0)),
             goodput_bps: None,
         };
@@ -654,7 +678,7 @@ impl PathQualityTracker {
         self.long.push(sample);
     }
 
-    /// Explicitly flags the path as QoS/CAR throttled (e.g. from active-load CAR detection).
+    /// Records an explicit QoS signal that persists until a clean train.
     pub fn mark_qos_throttled(&mut self) {
         self.qos_throttled = true;
     }
@@ -662,7 +686,7 @@ impl PathQualityTracker {
     /// Applies the outcome of a 1,280B UDP QoS micro-train probe.
     pub fn record_qos_train(&mut self, now: Instant, result: UdpQosMicroTrainResult) {
         if result.qos_throttled {
-            self.qos_throttled = true;
+            self.mark_qos_throttled();
         } else if !self.snapshot(now).is_active_car_throttled() {
             self.qos_throttled = false;
         }
@@ -674,6 +698,7 @@ impl PathQualityTracker {
                 at: now,
                 rtt_ms: result.tail_rtt_ms,
                 lost: result.mtu_blackhole,
+                delivery: None,
                 data_loss_rate: Some(result.loss_rate),
                 goodput_bps: None,
             };
@@ -777,6 +802,36 @@ mod tests {
 
         let pkt = UdpQosMicroTrain::build_probe_packet(1, 2, 7, UDP_QOS_TRAIN_PACKET_SIZE);
         assert_eq!(pkt.payload().len(), 1280);
+    }
+
+    #[test]
+    fn counter_intervals_cancel_queue_skew_and_an_isolated_ping_loss() {
+        let now = Instant::now();
+        let mut tracker = PathQualityTracker::new();
+        let pong = |tracker: &mut PathQualityTracker, secs, sent, received| {
+            tracker.record_pong(
+                now + Duration::from_secs(secs),
+                20_000,
+                sent,
+                sent * 1000,
+                0,
+                Some(PingTelemetryTail::new(
+                    TELEMETRY_FLAG_REMOTE_COUNTERS,
+                    0,
+                    0,
+                    received,
+                    received * 1000,
+                )),
+            );
+        };
+        pong(&mut tracker, 0, 100, 100);
+        pong(&mut tracker, 1, 200, 175);
+        tracker.record_probe_loss(now + Duration::from_secs(2));
+        pong(&mut tracker, 3, 300, 300);
+        assert_eq!(
+            tracker.snapshot(now + Duration::from_secs(3)).effective_loss_rate(),
+            0.0
+        );
     }
 
     #[test]

@@ -20,7 +20,10 @@ use dashmap::DashMap;
 use crate::{config::PeerId, peers::conn::peer_conn::PeerConnId};
 
 use self::{
-    cost::{ClassCosts, CostModel, EffectiveCost, TrafficClass, TransportKind},
+    cost::{
+        ACTIVE_LOAD_GOODPUT_THRESHOLD_BPS, ClassCosts, CostModel, EffectiveCost, TrafficClass,
+        TransportKind,
+    },
     fsm::{PathFsm, PathFsmConfig, PathState},
     link_monitor::{
         LinkMonitor,
@@ -57,11 +60,19 @@ impl TrackedPath {
         }
     }
 
-    fn summary(&self, now: Instant) -> PathEvaluation {
+    fn quality_snapshot(&self, now: Instant) -> PathQualitySnapshot {
         let mut snapshot = self.tracker.snapshot(now);
         if let Some(loss) = self.transport_loss {
             snapshot.fast_5s.loss_rate = snapshot.fast_5s.loss_rate.max(loss);
         }
+        if self.transport == TransportKind::Udp && snapshot.is_active_car_throttled() {
+            snapshot.qos_throttled = true;
+        }
+        snapshot
+    }
+
+    fn summary(&self, now: Instant) -> PathEvaluation {
+        let snapshot = self.quality_snapshot(now);
         let state = self.fsm.state();
         let model = CostModel::current();
         let cost = EffectiveCost::from_snapshot_for_class(
@@ -165,13 +176,28 @@ impl PathQualityRegistry {
         };
         let monitor = LinkMonitor::global();
         let cfg = monitor.damper_config();
-        let change = self.dampers.entry((src, dst)).or_default().observe(
-            &cfg,
-            now,
-            eval.cost.total,
-            eval.state.is_unusable(),
-            rand::random::<f64>(),
-        );
+        let recent = eval.snapshot.fast_5s;
+        let delivery_collapsed = eval.snapshot.capacity.is_some_and(|peak| {
+            recent.delivered_goodput_bps < peak.conservative_bps() * 0.5
+                && recent.loss_rate >= 0.05
+        });
+        let severe = eval.snapshot.consecutive_probe_losses >= 3
+            || (recent.delivered_goodput_bps >= ACTIVE_LOAD_GOODPUT_THRESHOLD_BPS
+                && (delivery_collapsed
+                    || (eval.transport == TransportKind::Udp
+                        && eval.snapshot.is_active_car_throttled())));
+        let change = self
+            .dampers
+            .entry((src, dst))
+            .or_default()
+            .observe_with_expedite(
+                &cfg,
+                now,
+                eval.cost.total,
+                eval.state.is_unusable(),
+                rand::random::<f64>(),
+                || severe && monitor.reserve_expedited_advert(now),
+            );
         if let Some(change) = change {
             self.version.fetch_add(1, Ordering::Release);
             monitor.record_advert((src, dst), now, change);
@@ -271,11 +297,7 @@ impl PathQualityRegistry {
             local_rx_bytes,
             remote_tail,
         );
-        let mut snap = entry.tracker.snapshot(now);
-        if entry.transport == TransportKind::Udp && snap.is_active_car_throttled() {
-            entry.tracker.mark_qos_throttled();
-            snap = entry.tracker.snapshot(now);
-        }
+        let snap = entry.quality_snapshot(now);
         entry.fsm.observe(now, &snap);
         let eval = entry.summary(now);
         let link = entry.link;
@@ -284,13 +306,24 @@ impl PathQualityRegistry {
         eval
     }
 
-    /// Records a probe loss (timeout or `LivenessEcho`-only recovery) for a specific `PeerConnId`.
+    /// Records a missed keepalive with no response from the peer.
     pub fn record_conn_probe_loss(
         &self,
         conn_id: PeerConnId,
         my_peer_id: PeerId,
         peer_id: PeerId,
         now: Instant,
+    ) -> PathEvaluation {
+        self.record_conn_missed_pong(conn_id, my_peer_id, peer_id, now, false)
+    }
+
+    pub(crate) fn record_conn_missed_pong(
+        &self,
+        conn_id: PeerConnId,
+        my_peer_id: PeerId,
+        peer_id: PeerId,
+        now: Instant,
+        received_echo: bool,
     ) -> PathEvaluation {
         let link = (my_peer_id, peer_id);
         self.attach_conn_to_link(conn_id, link);
@@ -299,7 +332,7 @@ impl PathQualityRegistry {
             .entry(conn_id)
             .or_insert_with(|| TrackedPath::new(now, TransportKind::Unknown, Some(link)));
         entry.link = Some(link);
-        entry.tracker.record_probe_loss(now);
+        entry.tracker.record_missed_pong(now, received_echo);
         let snap = entry.tracker.snapshot(now);
         entry.fsm.observe(now, &snap);
         let eval = entry.summary(now);
@@ -454,11 +487,7 @@ impl PathQualityRegistry {
             local_rx_bytes,
             remote_tail,
         );
-        let mut snap = entry.tracker.snapshot(now);
-        if entry.transport == TransportKind::Udp && snap.is_active_car_throttled() {
-            entry.tracker.mark_qos_throttled();
-            snap = entry.tracker.snapshot(now);
-        }
+        let snap = entry.quality_snapshot(now);
         entry.fsm.observe(now, &snap);
         let eval = entry.summary(now);
         let link = entry.link;
@@ -721,7 +750,7 @@ mod tests {
     }
 
     #[test]
-    fn car_5mbit_zero_ping_loss_active_goodput_triggers_qos_and_locks_against_idle_flap() {
+    fn passive_car_penalty_expires_but_idle_route_cost_stays_damped() {
         use crate::peers::path::quality::{UdpQosMicroTrain, UdpQosMicroTrainConfig};
 
         let reg = PathQualityRegistry::default();
@@ -781,7 +810,7 @@ mod tests {
         assert_eq!(eval_clean_5m.state, PathState::Healthy);
 
         // 3. Hardware CAR 5mbit under iperf3: 0% small-ping loss, 15ms RTT, 5Mbps goodput,
-        //    0.8% in-band tail drops -> immediately flags qos_throttled & Degraded (cost >> 34ms relay).
+        //    1.6% in-band tail drops -> flags QoS and raises the cost above a clean relay.
         let eval_car_1 = reg.record_conn_pong(
             conn_udp,
             src,
@@ -796,8 +825,8 @@ mod tests {
                 TELEMETRY_FLAG_REMOTE_COUNTERS,
                 0,
                 0,
-                1_006,
-                1_251_000,
+                1_002,
+                1_246_000,
             )),
         );
         assert!(
@@ -811,7 +840,10 @@ mod tests {
             eval_car_1.cost.total
         );
 
-        // 4. Second active-load pong (1s later) escalates Degraded -> Locked(5min).
+        let impaired_cost = reg.advertised_link_cost(src, dst).unwrap();
+        assert!(impaired_cost > 200);
+
+        // 4. Sustained CAR remains degraded while keepalives can still reach the peer.
         let eval_car_2 = reg.record_conn_pong(
             conn_udp,
             src,
@@ -826,17 +858,13 @@ mod tests {
                 TELEMETRY_FLAG_REMOTE_COUNTERS,
                 0,
                 0,
-                1_506,
-                1_881_000,
+                1_502,
+                1_876_000,
             )),
         );
-        assert!(
-            eval_car_2.state.is_locked(),
-            "sustained 5mbit CAR must enter 5-min anti-flap lock, got {:?}",
-            eval_car_2.state
-        );
+        assert_eq!(eval_car_2.state, PathState::Degraded);
 
-        // 5. 30s of clean idle pings after iperf3 ends must NOT flap back to Healthy.
+        // 5. One clean observation can expire passive QoS, but cannot readvertise recovery.
         let eval_idle = reg.record_conn_pong(
             conn_udp,
             src,
@@ -851,13 +879,12 @@ mod tests {
                 TELEMETRY_FLAG_REMOTE_COUNTERS,
                 0,
                 0,
-                1_511,
-                1_881_500,
+                1_507,
+                1_876_500,
             )),
         );
-        assert!(
-            eval_idle.state.is_locked(),
-            "locked CAR link must not flap during 30s idle window"
-        );
+        assert!(!eval_idle.snapshot.qos_throttled);
+        assert_eq!(eval_idle.state, PathState::Degraded);
+        assert_eq!(reg.advertised_link_cost(src, dst), Some(impaired_cost));
     }
 }

@@ -3808,13 +3808,7 @@ pub(crate) async fn send_msg_internal(
         // so switching to a 2-hop relay never stalls an active flow on Noise_IK.
         let _ = relay_peer_map.warm_session(dst_peer_id, NextHopPolicy::LeastCost);
     }
-    let direct_path_degraded = !p2p_only
-        && !is_latency_first
-        && link_eval.is_some_and(|eval| {
-            eval.state.is_unusable()
-                || eval.snapshot.qos_throttled
-                || eval.snapshot.is_active_car_throttled()
-        });
+    let direct_path_degraded = !is_latency_first && direct_path_warning;
     let effective_policy = if direct_path_degraded {
         NextHopPolicy::LeastCost
     } else {
@@ -3840,7 +3834,10 @@ pub(crate) async fn send_msg_internal(
                     .is_some_and(|peer| peer.has_live_conns());
                 let relay_ready = !is_local_origin
                     || relay_peer_map.warm_session(dst_peer_id, effective_policy.clone());
-                if relay_ready || !has_live_direct {
+                // During cost convergence the relay can still prefer the origin.
+                // Its live destination connection gives the packet a way forward.
+                let would_return_to_origin = !is_local_origin && gateway == from_peer_id;
+                if (relay_ready && !would_return_to_origin) || !has_live_direct {
                     if direct_path_degraded && is_local_origin {
                         msg.for_each_packet_mut(|packet| {
                             if let Some(h) = packet.mut_peer_manager_header() {

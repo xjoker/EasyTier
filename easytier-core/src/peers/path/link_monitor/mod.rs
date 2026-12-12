@@ -33,7 +33,7 @@ use self::{
     damper::{AdvertChange, DamperConfig},
     history::{NeighborHistory, Observation, RingShape, SampleView},
     jsonl::JsonlLog,
-    probe::{ProbeCandidate, ProbeGovernor, ProbeOutcome, ProbeResponder, ProbeVerdict},
+    probe::{ProbeCandidate, ProbeGovernor, ProbeOutcome, ProbeResponder, ProbeVerdict, TokenBucket},
     switch::SwitchConfig,
 };
 use super::cost::CostModel;
@@ -110,6 +110,7 @@ struct Neighbor {
 struct Inner {
     governor: ProbeGovernor,
     responder: ProbeResponder,
+    expedited_adverts: TokenBucket,
     neighbors: HashMap<LinkKey, Neighbor>,
     events: VecDeque<LinkEvent>,
     log: Option<JsonlLog>,
@@ -156,6 +157,7 @@ impl LinkMonitor {
             inner: Mutex::new(Inner {
                 governor: ProbeGovernor::new(&cfg, now),
                 responder: ProbeResponder::new(&cfg, now),
+                expedited_adverts: TokenBucket::new(1, 4, now),
                 neighbors: HashMap::new(),
                 events: VecDeque::new(),
                 log,
@@ -212,6 +214,10 @@ impl LinkMonitor {
 
     pub fn damper_config(&self) -> DamperConfig {
         DamperConfig::from(self.config.load().as_ref())
+    }
+
+    pub(super) fn reserve_expedited_advert(&self, now: Instant) -> bool {
+        self.inner.lock().expedited_adverts.try_take(now, 1)
     }
 
     pub fn switch_config(&self) -> SwitchConfig {

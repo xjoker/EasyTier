@@ -1,13 +1,12 @@
 //! `PathFsm`: hysteresis-based path health state machine with 5-minute anti-flap lock.
 //!
-//! Prevents throttled/lossy UDP links from flapping back into active selection
-//! immediately after traffic drains and idle RTT looks clean again.
+//! Gives congested links time to recover and locks paths that fail reachability.
 
 use std::time::{Duration, Instant};
 
 use super::quality::PathQualitySnapshot;
 
-/// Default 5-minute anti-flap lock duration after path failure or sustained QoS throttling.
+/// Default 5-minute anti-flap lock duration after path failure.
 pub const DEFAULT_LOCK_DURATION: Duration = Duration::from_secs(5 * 60);
 /// Default minimum dwell time in `Degraded` before returning to `Healthy`.
 pub const DEFAULT_DEGRADED_MIN_DWELL: Duration = Duration::from_secs(15);
@@ -36,13 +35,13 @@ impl PathState {
 pub struct PathFsmConfig {
     /// Loss rate at or above which `Healthy` transitions to `Degraded` (default: 2%).
     pub degraded_loss_threshold: f64,
-    /// Loss rate at or above which `Degraded` escalates to `Failed`/`Locked` (default: 5%).
+    /// Loss rate that confirms failure when two consecutive keepalives are lost.
     pub failed_loss_threshold: f64,
     /// Loss rate below which an observation counts as clean for recovery (default: 0.5%).
     pub recovery_loss_threshold: f64,
     /// RTT inflation ratio (fast p50 / baseline) indicating congestion/shaping (default: 2.5x).
     pub rtt_inflation_threshold: f64,
-    /// Consecutive degraded observations in `Degraded` before escalating to `Failed`/`Locked`.
+    /// Consecutive failure observations before locking a path.
     pub degraded_strikes_to_lock: u32,
     /// Consecutive clean observations required to recover `Degraded -> Healthy`.
     pub recovery_clean_samples: u32,
@@ -108,7 +107,7 @@ impl PathFsm {
         let inflation = snap.rtt_inflation_ratio();
         let is_severe = snap.mtu_blackhole
             || snap.consecutive_probe_losses >= 3
-            || loss >= self.config.failed_loss_threshold;
+            || (snap.consecutive_probe_losses >= 2 && loss >= self.config.failed_loss_threshold);
         let is_degraded = is_severe
             || snap.qos_throttled
             || snap.consecutive_probe_losses >= 2
@@ -124,7 +123,7 @@ impl PathFsm {
             PathState::Healthy => {
                 if is_degraded {
                     self.transition(PathState::Degraded, now);
-                    self.degraded_strikes = 1;
+                    self.degraded_strikes = u32::from(is_severe);
                     self.clean_samples = 0;
                 }
             }
@@ -139,12 +138,8 @@ impl PathFsm {
                         self.transition(PathState::Locked { until }, now);
                     }
                 } else if is_degraded {
-                    self.degraded_strikes = self.degraded_strikes.saturating_add(1);
+                    self.degraded_strikes = 0;
                     self.clean_samples = 0;
-                    if self.degraded_strikes >= self.config.degraded_strikes_to_lock {
-                        let until = now + self.config.lock_duration;
-                        self.transition(PathState::Locked { until }, now);
-                    }
                 } else if is_clean {
                     self.clean_samples = self.clean_samples.saturating_add(1);
                     let dwelled =
@@ -217,8 +212,9 @@ mod tests {
         let mut fsm = PathFsm::new(PathFsmConfig::default(), t0);
         assert_eq!(fsm.state(), PathState::Healthy);
 
-        // 1st degraded sample (4% loss) -> Degraded
-        let bad = snap_with(15.0, 15.0, 0.04, false);
+        // The first reachability failure starts probation.
+        let mut bad = snap_with(15.0, 15.0, 0.04, false);
+        bad.consecutive_probe_losses = 3;
         assert_eq!(fsm.observe(t0 + Duration::from_secs(1), &bad), PathState::Degraded);
 
         // 2nd degraded sample -> Locked for 5 minutes
@@ -260,7 +256,8 @@ mod tests {
         let mut fsm = PathFsm::new(cfg, t0);
 
         let degraded = snap_with(20.0, 20.0, 0.03, false);
-        let severe = snap_with(20.0, 20.0, 0.12, false);
+        let mut severe = snap_with(20.0, 20.0, 0.12, false);
+        severe.consecutive_probe_losses = 3;
         let clean = snap_with(15.0, 15.0, 0.0, false);
 
         assert_eq!(fsm.observe(t0 + Duration::from_secs(1), &degraded), PathState::Degraded);
