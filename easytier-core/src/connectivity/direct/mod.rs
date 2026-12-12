@@ -15,7 +15,9 @@ use url::{Host, Url};
 
 use crate::{
     config::PeerId,
-    connectivity::hole_punch::policy::{should_background_p2p_with_peer, should_try_p2p_with_peer},
+    connectivity::hole_punch::policy::{
+        should_background_p2p_with_peer_in_zone, should_try_p2p_with_peer_in_zone,
+    },
     connectivity::stun::{StunInfoProvider, StunSocketMapper},
     connectivity::{
         LocalListenerUrls,
@@ -325,6 +327,7 @@ where
         data.peer_blacklist.cleanup();
         let my_peer_id = data.peer_manager.my_peer_id();
         let policy = data.peer_manager.p2p_policy_flags();
+        let zone_policy = data.peer_manager.zone_policy();
         let now = Instant::now();
         data.peer_manager
             .get_route()
@@ -332,18 +335,27 @@ where
             .await
             .into_iter()
             .filter(|route| {
-                let static_allowed = should_background_p2p_with_peer(
+                let remote_zone = data
+                    .peer_manager
+                    .peer_zone(route.peer_id, Some(&route.hostname));
+                let static_allowed = should_background_p2p_with_peer_in_zone(
                     route.feature_flag.as_ref(),
                     data.options.allow_public_server,
                     policy.lazy_p2p,
                     policy.disable_p2p,
                     policy.need_p2p,
+                    &zone_policy,
+                    Some(route.peer_id),
+                    remote_zone.as_deref(),
                 );
-                let dynamic_allowed = should_try_p2p_with_peer(
+                let dynamic_allowed = should_try_p2p_with_peer_in_zone(
                     route.feature_flag.as_ref(),
                     data.options.allow_public_server,
                     policy.disable_p2p,
                     policy.need_p2p,
+                    &zone_policy,
+                    Some(route.peer_id),
+                    remote_zone.as_deref(),
                 ) && data.peer_manager.has_recent_traffic(route.peer_id, now);
                 route.peer_id != my_peer_id
                     && (static_allowed || dynamic_allowed)
@@ -374,6 +386,9 @@ where
         let mut attempt = 0usize;
 
         loop {
+            if !self.peer_manager.can_auto_p2p_with_peer(dst_peer_id, None) {
+                anyhow::bail!("peer {dst_peer_id} is blocked by cross-zone hard gate");
+            }
             if self.peer_blacklist.contains(&dst_peer_id) {
                 anyhow::bail!("peer {dst_peer_id} is blacklisted");
             }
