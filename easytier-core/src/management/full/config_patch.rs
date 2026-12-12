@@ -583,6 +583,10 @@ pub(super) fn apply_vpn_portal_client_patches(
                         name: client.name,
                         virtual_ip,
                         groups: client.groups,
+                        public_key: None,
+                        preshared_key: None,
+                        full_tunnel: false,
+                        mtu: None,
                     });
             }
             Ok(ConfigPatchAction::Remove) => {
@@ -660,6 +664,10 @@ mod tests {
                 name: "alice".to_owned(),
                 virtual_ip: "10.0.0.2/24".parse().unwrap(),
                 groups: Vec::new(),
+                public_key: None,
+                preshared_key: None,
+                full_tunnel: false,
+                mtu: None,
             }],
         });
         config
