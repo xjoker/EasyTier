@@ -478,6 +478,8 @@ enum PortForwardSubCommand {
         bind_addr: String,
         #[arg(help = "Destination address (e.g., 10.1.1.1:80)")]
         dst_addr: String,
+        #[arg(long, help = "Comment for this rule")]
+        comment: Option<String>,
     },
     /// Remove port forward rule
     Remove {
@@ -2928,6 +2930,7 @@ impl<'a> CommandHandler<'a> {
         protocol: &str,
         bind_addr: SocketAddr,
         dst_addr: Option<SocketAddr>,
+        comment: Option<String>,
     ) -> Result<(), Error> {
         let socket_type = match protocol {
             "tcp" => SocketType::Tcp,
@@ -2941,11 +2944,12 @@ impl<'a> CommandHandler<'a> {
             patch: Some(InstanceConfigPatch {
                 port_forwards: vec![PortForwardPatch {
                     action: action.into(),
-                    cfg: Some(PortForwardConfigPb {
-                        bind_addr: Some(bind_addr.into()),
-                        dst_addr: dst_addr.map(Into::into),
-                        socket_type: socket_type.into(),
-                    }),
+                    cfg: Some(PortForwardConfigPb::new(
+                        socket_type,
+                        bind_addr,
+                        dst_addr,
+                        comment,
+                    )),
                 }],
                 ..Default::default()
             }),
@@ -2969,6 +2973,7 @@ impl<'a> CommandHandler<'a> {
         protocol: &str,
         bind_addr: &str,
         dst_addr: Option<&str>,
+        comment: Option<&str>,
     ) -> Result<(), Error> {
         let protocol = protocol.to_string();
         let bind_addr = bind_addr
@@ -2980,11 +2985,13 @@ impl<'a> CommandHandler<'a> {
                     .with_context(|| format!("Invalid destination address: {addr}"))
             })
             .transpose()?;
+        let comment = comment.map(str::to_owned);
         self.apply_to_instances(|handler| {
             let protocol = protocol.clone();
+            let comment = comment.clone();
             Box::pin(async move {
                 handler
-                    .apply_port_forward_modify(action, &protocol, bind_addr, dst_addr)
+                    .apply_port_forward_modify(action, &protocol, bind_addr, dst_addr, comment)
                     .await
             })
         })
@@ -3004,6 +3011,7 @@ impl<'a> CommandHandler<'a> {
             protocol: String,
             bind_addr: String,
             dst_addr: String,
+            comment: String,
         }
 
         self.print_results(&results, |response| {
@@ -3011,19 +3019,17 @@ impl<'a> CommandHandler<'a> {
                 .cfgs
                 .iter()
                 .cloned()
-                .map(|rule| PortForwardTableItem {
-                    protocol: format!(
-                        "{:?}",
-                        SocketType::try_from(rule.socket_type).unwrap_or(SocketType::Tcp)
-                    ),
-                    bind_addr: rule
-                        .bind_addr
-                        .map(|addr| addr.to_string())
-                        .unwrap_or_default(),
-                    dst_addr: rule
-                        .dst_addr
-                        .map(|addr| addr.to_string())
-                        .unwrap_or_default(),
+                .map(|rule| {
+                    let (bind_addr, dst_addr) = rule.socket_addrs();
+                    PortForwardTableItem {
+                        comment: rule.comment.unwrap_or_default(),
+                        protocol: format!(
+                            "{:?}",
+                            SocketType::try_from(rule.socket_type).unwrap_or(SocketType::Tcp)
+                        ),
+                        bind_addr: bind_addr.to_string(),
+                        dst_addr: dst_addr.to_string(),
+                    }
                 })
                 .collect();
 
@@ -4354,6 +4360,7 @@ async fn main() -> Result<(), Error> {
                 protocol,
                 bind_addr,
                 dst_addr,
+                comment,
             }) => {
                 handler
                     .handle_port_forward_modify(
@@ -4361,6 +4368,7 @@ async fn main() -> Result<(), Error> {
                         protocol,
                         bind_addr,
                         Some(dst_addr),
+                        comment.as_deref(),
                     )
                     .await?;
             }
@@ -4375,6 +4383,7 @@ async fn main() -> Result<(), Error> {
                         protocol,
                         bind_addr,
                         dst_addr.as_deref(),
+                        None,
                     )
                     .await?;
             }
