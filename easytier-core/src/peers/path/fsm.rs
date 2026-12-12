@@ -207,7 +207,7 @@ mod tests {
             qos_throttled: qos,
             mtu_blackhole: false,
             consecutive_probe_losses: 0,
-            estimated_capacity_bps: None,
+            capacity: None,
         }
     }
 

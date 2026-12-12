@@ -2,6 +2,7 @@
 
 pub mod cost;
 pub mod fsm;
+pub mod link_monitor;
 pub mod quality;
 pub mod zone;
 
@@ -19,26 +20,17 @@ use dashmap::DashMap;
 use crate::{config::PeerId, peers::conn::peer_conn::PeerConnId};
 
 use self::{
-    cost::{EffectiveCost, TransportKind},
+    cost::{ClassCosts, CostModel, EffectiveCost, TrafficClass, TransportKind},
     fsm::{PathFsm, PathFsmConfig, PathState},
+    link_monitor::{
+        LinkMonitor,
+        capacity::{CapacityEstimate, CapacitySample},
+        damper::AdvertDamper,
+        transport::{TransportDelta, TransportReading},
+    },
     quality::{PathQualitySnapshot, PathQualityTracker, PingTelemetryTail, UdpQosMicroTrainResult},
 };
-
-/// Quantizes an OSPF cost into hysteresis buckets so sub-ms RTT jitter does not
-/// cause unnecessary OSPF recomputations or PeerCenter report storms while
-/// loss/QoS/bandwidth penalties propagate immediately.
-pub fn quantize_ospf_cost(cost_ms: i32) -> i32 {
-    let c = cost_ms.max(1);
-    if c <= 20 {
-        c
-    } else if c <= 100 {
-        ((c + 2) / 5) * 5
-    } else if c <= 500 {
-        ((c + 10) / 20) * 20
-    } else {
-        ((c + 25) / 50) * 50
-    }
-}
+use crate::tunnel::TransportSample;
 
 /// Combined per-connection or per-link quality + FSM + cost record.
 #[derive(Clone, Debug)]
@@ -47,7 +39,9 @@ struct TrackedPath {
     fsm: PathFsm,
     transport: TransportKind,
     link: Option<(PeerId, PeerId)>,
-    last_quantized_cost: i32,
+    transport_delta: TransportDelta,
+    transport_loss: Option<f64>,
+    outbound_data_rate: Option<(Instant, f64)>,
 }
 
 impl TrackedPath {
@@ -57,19 +51,33 @@ impl TrackedPath {
             fsm: PathFsm::new(PathFsmConfig::default(), now),
             transport,
             link,
-            last_quantized_cost: 0,
+            transport_delta: TransportDelta::default(),
+            transport_loss: None,
+            outbound_data_rate: None,
         }
     }
 
     fn summary(&self, now: Instant) -> PathEvaluation {
-        let snapshot = self.tracker.snapshot(now);
+        let mut snapshot = self.tracker.snapshot(now);
+        if let Some(loss) = self.transport_loss {
+            snapshot.fast_5s.loss_rate = snapshot.fast_5s.loss_rate.max(loss);
+        }
         let state = self.fsm.state();
-        let cost = EffectiveCost::from_snapshot(&snapshot, state, self.transport);
+        let model = CostModel::current();
+        let cost = EffectiveCost::from_snapshot_for_class(
+            &snapshot,
+            state,
+            self.transport,
+            &model,
+            model.route_class,
+        );
         PathEvaluation {
             snapshot,
             state,
             cost,
+            class_costs: EffectiveCost::class_costs(&snapshot, state, self.transport, &model),
             transport: self.transport,
+            transport_loss: self.transport_loss,
         }
     }
 }
@@ -79,8 +87,12 @@ impl TrackedPath {
 pub struct PathEvaluation {
     pub snapshot: PathQualitySnapshot,
     pub state: PathState,
+    /// Cost of the configured route class (advertised into OSPF).
     pub cost: EffectiveCost,
+    pub class_costs: ClassCosts,
     pub transport: TransportKind,
+    /// Transport-level loss (TCP retransmits, QUIC lost packets) of the last interval.
+    pub transport_loss: Option<f64>,
 }
 
 impl PathEvaluation {
@@ -88,6 +100,28 @@ impl PathEvaluation {
         self.snapshot.effective_rtt_p50_ms() > 0.0
             || self.snapshot.effective_loss_rate() > 0.0
             || self.state.is_unusable()
+    }
+
+    pub fn class_cost(&self, class: TrafficClass) -> f64 {
+        self.class_costs.get(class)
+    }
+
+    /// History observation of this evaluation.
+    pub fn observation(&self) -> link_monitor::history::Observation {
+        let s = &self.snapshot;
+        let capacity = s.capacity;
+        link_monitor::history::Observation {
+            rtt_p50_ms: s.effective_rtt_p50_ms(),
+            rtt_p95_ms: s.effective_rtt_p95_ms(),
+            jitter_ms: s.medium_60s.jitter_ms.max(s.fast_5s.jitter_ms),
+            loss_rate: s
+                .effective_loss_rate()
+                .max(self.transport_loss.unwrap_or(0.0)),
+            capacity_bps: capacity.map(|c| c.bps),
+            confidence: capacity.map(|c| c.confidence).unwrap_or(0.0),
+            source: capacity.map(|c| c.source),
+            goodput_bps: s.fast_5s.delivered_goodput_bps,
+        }
     }
 }
 
@@ -99,6 +133,8 @@ pub struct PathQualityRegistry {
     by_conn: DashMap<PeerConnId, TrackedPath>,
     link_conns: DashMap<(PeerId, PeerId), HashSet<PeerConnId>>,
     by_link: DashMap<(PeerId, PeerId), TrackedPath>,
+    /// Damped OSPF cost advertisement state per directed neighbor link.
+    dampers: DashMap<(PeerId, PeerId), AdvertDamper>,
     version: AtomicU64,
 }
 
@@ -108,23 +144,43 @@ impl PathQualityRegistry {
         INSTANCE.get_or_init(PathQualityRegistry::default)
     }
 
-    /// Monotonically increasing version counter bumped whenever any tracked path's
-    /// FSM state, quantized cost bucket, or membership changes.
+    /// Monotonically increasing version counter bumped whenever a link's damped
+    /// advertised cost or the tracked membership changes.
     pub fn version(&self) -> u64 {
         self.version.load(Ordering::Acquire)
     }
 
-    fn bump_version_if_changed(
-        &self,
-        entry: &mut TrackedPath,
-        prev_state: PathState,
-        eval: &PathEvaluation,
-    ) {
-        let q = quantize_ospf_cost(eval.cost.as_ospf_cost_i32());
-        if prev_state != eval.state || entry.last_quantized_cost != q {
-            entry.last_quantized_cost = q;
+    /// Feeds the link's best evaluation to its advertisement damper; bumps the version
+    /// only when the advertised cost changes. Must be called without holding a
+    /// `by_conn`/`by_link` entry guard.
+    fn readvertise(&self, link: Option<(PeerId, PeerId)>, now: Instant) {
+        let Some((src, dst)) = link else {
+            return;
+        };
+        let Some(eval) = self
+            .evaluate_link_at(src, dst, now)
+            .filter(PathEvaluation::has_signal)
+        else {
+            return;
+        };
+        let monitor = LinkMonitor::global();
+        let cfg = monitor.damper_config();
+        let change = self.dampers.entry((src, dst)).or_default().observe(
+            &cfg,
+            now,
+            eval.cost.total,
+            eval.state.is_unusable(),
+            rand::random::<f64>(),
+        );
+        if let Some(change) = change {
             self.version.fetch_add(1, Ordering::Release);
+            monitor.record_advert((src, dst), now, change);
         }
+    }
+
+    /// Damped OSPF cost currently advertised for a directed link, if it has signal.
+    pub fn advertised_link_cost(&self, src: PeerId, dst: PeerId) -> Option<i32> {
+        self.dampers.get(&(src, dst)).and_then(|d| d.advertised())
     }
 
     fn attach_conn_to_link(&self, conn_id: PeerConnId, link: (PeerId, PeerId)) {
@@ -164,13 +220,17 @@ impl PathQualityRegistry {
     pub fn remove_conn(&self, conn_id: &PeerConnId) {
         if let Some((_, removed)) = self.by_conn.remove(conn_id) {
             if let Some(link) = removed.link {
-                let mut empty = false;
                 if let Some(mut set) = self.link_conns.get_mut(&link) {
                     set.remove(conn_id);
-                    empty = set.is_empty();
                 }
-                if empty {
-                    self.link_conns.remove(&link);
+                if self.link_conns.remove_if(&link, |_, set| set.is_empty()).is_some()
+                    && !self.by_link.contains_key(&link)
+                {
+                    if let Some(mut damper) = self.dampers.get_mut(&link) {
+                        damper.detach();
+                    }
+                    let now = Instant::now();
+                    self.dampers.retain(|_, damper| !damper.expired(now));
                 }
             }
             self.version.fetch_add(1, Ordering::Release);
@@ -203,7 +263,6 @@ impl PathQualityRegistry {
             entry.transport = transport;
         }
         entry.link = Some(link);
-        let prev_state = entry.fsm.state();
         entry.tracker.record_pong(
             now,
             rtt_us,
@@ -219,7 +278,9 @@ impl PathQualityRegistry {
         }
         entry.fsm.observe(now, &snap);
         let eval = entry.summary(now);
-        self.bump_version_if_changed(&mut entry, prev_state, &eval);
+        let link = entry.link;
+        drop(entry);
+        self.readvertise(link, now);
         eval
     }
 
@@ -238,12 +299,13 @@ impl PathQualityRegistry {
             .entry(conn_id)
             .or_insert_with(|| TrackedPath::new(now, TransportKind::Unknown, Some(link)));
         entry.link = Some(link);
-        let prev_state = entry.fsm.state();
         entry.tracker.record_probe_loss(now);
         let snap = entry.tracker.snapshot(now);
         entry.fsm.observe(now, &snap);
         let eval = entry.summary(now);
-        self.bump_version_if_changed(&mut entry, prev_state, &eval);
+        let link = entry.link;
+        drop(entry);
+        self.readvertise(link, now);
         eval
     }
 
@@ -261,12 +323,15 @@ impl PathQualityRegistry {
             .entry(conn_id)
             .or_insert_with(|| TrackedPath::new(now, transport, None));
         entry.transport = transport;
-        let prev_state = entry.fsm.state();
-        entry.tracker.record_synthetic_sample(now, rtt_ms, loss_rate);
+        entry
+            .tracker
+            .record_synthetic_sample(now, rtt_ms, loss_rate);
         let snap = entry.tracker.snapshot(now);
         entry.fsm.observe(now, &snap);
         let eval = entry.summary(now);
-        self.bump_version_if_changed(&mut entry, prev_state, &eval);
+        let link = entry.link;
+        drop(entry);
+        self.readvertise(link, now);
         eval
     }
 
@@ -281,13 +346,79 @@ impl PathQualityRegistry {
             .by_conn
             .entry(conn_id)
             .or_insert_with(|| TrackedPath::new(now, TransportKind::Udp, None));
-        let prev_state = entry.fsm.state();
         entry.tracker.record_qos_train(now, result);
         let snap = entry.tracker.snapshot(now);
         entry.fsm.observe(now, &snap);
         let eval = entry.summary(now);
-        self.bump_version_if_changed(&mut entry, prev_state, &eval);
+        let link = entry.link;
+        drop(entry);
+        self.readvertise(link, now);
         eval
+    }
+
+    /// Folds a transport statistics sample (`TCP_INFO` / quinn) into a connection.
+    pub fn record_conn_transport(
+        &self,
+        conn_id: PeerConnId,
+        now: Instant,
+        sample: TransportSample,
+    ) -> TransportReading {
+        let Some(mut entry) = self.by_conn.get_mut(&conn_id) else {
+            return TransportReading::default();
+        };
+        let reading = entry.transport_delta.update(now, sample);
+        entry.transport_loss = reading.loss_rate;
+        if let Some(capacity) = reading.capacity {
+            entry.tracker.record_capacity(now, capacity);
+        }
+        reading
+    }
+
+    /// Records a capacity measurement (e.g. an active probe result) for a connection.
+    pub fn record_conn_capacity(&self, conn_id: PeerConnId, now: Instant, sample: CapacitySample) {
+        let Some(mut entry) = self.by_conn.get_mut(&conn_id) else {
+            return;
+        };
+        entry.tracker.record_capacity(now, sample);
+        let link = entry.link;
+        drop(entry);
+        self.readvertise(link, now);
+    }
+
+    pub fn conn_capacity(&self, conn_id: PeerConnId, now: Instant) -> Option<CapacityEstimate> {
+        self.by_conn
+            .get(&conn_id)
+            .and_then(|e| e.tracker.snapshot(now).capacity)
+    }
+
+    pub(crate) fn record_outbound_data_rate(&self, conn_id: PeerConnId, now: Instant, bps: f64) {
+        if let Some(mut path) = self.by_conn.get_mut(&conn_id) {
+            path.outbound_data_rate = Some((now, bps));
+        }
+    }
+
+    /// A sibling connection carrying data makes this connection an alternative.
+    pub fn bulk_flow_on_other_conn(
+        &self,
+        link: (PeerId, PeerId),
+        conn_id: PeerConnId,
+        now: Instant,
+        threshold_bps: f64,
+    ) -> bool {
+        let others: Vec<_> = self
+            .link_conns
+            .get(&link)
+            .map(|set| set.iter().copied().filter(|c| *c != conn_id).collect())
+            .unwrap_or_default();
+        others.into_iter().any(|other| {
+            self.by_conn
+                .get(&other)
+                .and_then(|path| path.outbound_data_rate)
+                .is_some_and(|(at, bps)| {
+                    now.saturating_duration_since(at) <= std::time::Duration::from_secs(5)
+                        && bps >= threshold_bps
+                })
+        })
     }
 
     /// Returns the latest evaluation for a specific connection ID, if tracked.
@@ -312,8 +443,9 @@ impl PathQualityRegistry {
         let mut entry = self
             .by_link
             .entry((my_peer_id, peer_id))
-            .or_insert_with(|| TrackedPath::new(now, TransportKind::Unknown, Some((my_peer_id, peer_id))));
-        let prev_state = entry.fsm.state();
+            .or_insert_with(|| {
+                TrackedPath::new(now, TransportKind::Unknown, Some((my_peer_id, peer_id)))
+            });
         entry.tracker.record_pong(
             now,
             rtt_us,
@@ -329,7 +461,9 @@ impl PathQualityRegistry {
         }
         entry.fsm.observe(now, &snap);
         let eval = entry.summary(now);
-        self.bump_version_if_changed(&mut entry, prev_state, &eval);
+        let link = entry.link;
+        drop(entry);
+        self.readvertise(link, now);
         eval
     }
 
@@ -343,13 +477,16 @@ impl PathQualityRegistry {
         let mut entry = self
             .by_link
             .entry((my_peer_id, peer_id))
-            .or_insert_with(|| TrackedPath::new(now, TransportKind::Unknown, Some((my_peer_id, peer_id))));
-        let prev_state = entry.fsm.state();
+            .or_insert_with(|| {
+                TrackedPath::new(now, TransportKind::Unknown, Some((my_peer_id, peer_id)))
+            });
         entry.tracker.record_probe_loss(now);
         let snap = entry.tracker.snapshot(now);
         entry.fsm.observe(now, &snap);
         let eval = entry.summary(now);
-        self.bump_version_if_changed(&mut entry, prev_state, &eval);
+        let link = entry.link;
+        drop(entry);
+        self.readvertise(link, now);
         eval
     }
 
@@ -364,13 +501,16 @@ impl PathQualityRegistry {
         let mut entry = self
             .by_link
             .entry((my_peer_id, peer_id))
-            .or_insert_with(|| TrackedPath::new(now, TransportKind::Udp, Some((my_peer_id, peer_id))));
-        let prev_state = entry.fsm.state();
+            .or_insert_with(|| {
+                TrackedPath::new(now, TransportKind::Udp, Some((my_peer_id, peer_id)))
+            });
         entry.tracker.record_qos_train(now, result);
         let snap = entry.tracker.snapshot(now);
         entry.fsm.observe(now, &snap);
         let eval = entry.summary(now);
-        self.bump_version_if_changed(&mut entry, prev_state, &eval);
+        let link = entry.link;
+        drop(entry);
+        self.readvertise(link, now);
         eval
     }
 
@@ -378,7 +518,10 @@ impl PathQualityRegistry {
     /// aggregating all per-`PeerConnId` entries registered for that link (falling back
     /// to `by_link` if no connection-scoped entries exist).
     pub fn evaluate_link(&self, src: PeerId, dst: PeerId) -> Option<PathEvaluation> {
-        let now = Instant::now();
+        self.evaluate_link_at(src, dst, Instant::now())
+    }
+
+    fn evaluate_link_at(&self, src: PeerId, dst: PeerId, now: Instant) -> Option<PathEvaluation> {
         let conn_ids: Vec<PeerConnId> = self
             .link_conns
             .get(&(src, dst))
@@ -428,6 +571,7 @@ impl PathQualityRegistry {
             }
         }
         self.by_link.remove(&(src, dst));
+        self.dampers.remove(&(src, dst));
         self.version.fetch_add(1, Ordering::Release);
     }
 }
@@ -438,6 +582,31 @@ mod tests {
 
     use super::*;
     use crate::peers::path::quality::TELEMETRY_FLAG_REMOTE_COUNTERS;
+
+    #[test]
+    fn reconnect_cannot_reset_cost_advertisement_interval() {
+        let reg = PathQualityRegistry::default();
+        let (src, dst) = (930_001, 930_002);
+        let t0 = Instant::now();
+        let first = PeerConnId::new_v4();
+        let second = PeerConnId::new_v4();
+        let pong = |conn, now, rtt| {
+            reg.record_conn_pong(conn, src, dst, TransportKind::Tcp, now, rtt, 0, 0, 0, None);
+        };
+
+        pong(first, t0, 10_000);
+        let advertised = reg.advertised_link_cost(src, dst).unwrap();
+        reg.remove_conn(&first);
+        assert!(reg.advertised_link_cost(src, dst).is_none());
+        let version = reg.version();
+        for seconds in 1..=4 {
+            pong(second, t0 + Duration::from_secs(seconds), 100_000);
+        }
+        assert_eq!(reg.advertised_link_cost(src, dst), Some(advertised));
+        assert_eq!(reg.version(), version);
+        pong(second, t0 + Duration::from_secs(45), 100_000);
+        assert!(reg.advertised_link_cost(src, dst).unwrap() > advertised);
+    }
 
     #[test]
     fn two_peer_conns_on_same_peer_have_zero_counter_aliasing() {

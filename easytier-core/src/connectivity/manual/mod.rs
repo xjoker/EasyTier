@@ -284,6 +284,10 @@ impl Tunnel for ResolvedManualTunnel {
     fn info(&self) -> Option<TunnelInfo> {
         Some(self.info.clone())
     }
+
+    fn transport_stats_probe(&self) -> Option<crate::tunnel::TransportStatsProbe> {
+        self.inner.transport_stats_probe()
+    }
 }
 
 #[derive(Debug)]

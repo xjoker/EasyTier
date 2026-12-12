@@ -23,11 +23,13 @@ use crate::{
         error::Error,
         path::{
             PathQualityRegistry,
-            cost::{ACTIVE_LOAD_GOODPUT_THRESHOLD_BPS, BANDWIDTH_FLOOR_BPS, TransportKind},
-            quality::{
-                PingTelemetryTail, UdpQosMicroTrain, UdpQosMicroTrainConfig,
-                UdpQosMicroTrainResult, build_telemetry_ping_packet,
+            cost::TransportKind,
+            link_monitor::{
+                LinkMonitor,
+                capacity::{CapacitySample, CapacitySource},
+                probe::{ProbeCandidate, ProbeOutcome, ProbeVerdict},
             },
+            quality::{PingTelemetryTail, build_telemetry_ping_packet},
         },
     },
     tunnel::{
@@ -46,13 +48,6 @@ enum PingResponse {
     },
     LivenessEcho,
 }
-
-const QOS_MICRO_TRAIN_COOLDOWN: Duration = Duration::from_secs(60);
-const QOS_MICRO_TRAIN_REACTIVE_COOLDOWN: Duration = Duration::from_secs(5);
-const QOS_MICRO_TRAIN_INITIAL_DELAY: Duration = Duration::from_secs(2);
-const QOS_MICRO_TRAIN_PERIODIC_INTERVAL: Duration = Duration::from_secs(45);
-const QOS_MICRO_TRAIN_BUDGET_WINDOW: Duration = Duration::from_secs(3600);
-const QOS_MICRO_TRAIN_MAX_PER_WINDOW: usize = 90;
 
 /// Byte delta per second above which a connection is considered under active data load
 /// and caps ping backoff at 1s (`backoff_idx = 0`) for fast in-band CAR/loss detection.
@@ -209,6 +204,8 @@ impl PingIntervalController {
 
 pub struct PeerConnPinger {
     pub(super) fast_ping: Arc<AtomicBool>,
+    pub(super) transport_stats: Option<crate::tunnel::TransportStatsProbe>,
+    pub(super) probe_resp: Option<broadcast::Sender<ZCPacket>>,
     conn_id: PeerConnId,
     my_peer_id: PeerId,
     peer_id: PeerId,
@@ -256,6 +253,8 @@ impl PeerConnPinger {
             conn_id,
             my_peer_id,
             fast_ping: Arc::new(AtomicBool::new(false)),
+            transport_stats: None,
+            probe_resp: None,
             peer_id,
             transport,
             sink,
@@ -268,6 +267,67 @@ impl PeerConnPinger {
             liveness,
             max_interval,
         }
+    }
+
+    fn observe_link(&self, now: std::time::Instant) {
+        let registry = PathQualityRegistry::global();
+        if let Some(eval) = registry.evaluate_link(self.my_peer_id, self.peer_id) {
+            LinkMonitor::global().observe(
+                (self.my_peer_id, self.peer_id),
+                now,
+                &eval.observation(),
+            );
+        }
+    }
+
+    /// Runs an active capacity probe on this conn only when the link monitor admits it:
+    /// another conn of this link carries a bulk flow and this conn's capacity is unknown
+    /// or stale. Checked on the keepalive cadence, never on its own timer.
+    async fn maybe_probe_capacity(&self, rx: Option<&mut broadcast::Receiver<ZCPacket>>) {
+        let Some(rx) = rx else {
+            return;
+        };
+        let monitor = LinkMonitor::global();
+        let cfg = monitor.config();
+        if !cfg.probing_enabled() {
+            return;
+        }
+        let registry = PathQualityRegistry::global();
+        let link = (self.my_peer_id, self.peer_id);
+        let now = std::time::Instant::now();
+        if !registry.bulk_flow_on_other_conn(link, self.conn_id, now, cfg.bulk_flow_threshold_bps())
+        {
+            return;
+        }
+        let cand = ProbeCandidate {
+            link,
+            capacity: registry.conn_capacity(self.conn_id, now),
+            bulk_flow_needs_alternative: true,
+        };
+        let ProbeVerdict::Start(plan) = monitor.probe_poll(now, &cand) else {
+            return;
+        };
+        let lease = monitor.probe_lease(link, plan);
+        let outcome =
+            super::link_probe::run_probe(&self.sink, rx, self.my_peer_id, self.peer_id, plan).await;
+        let done = std::time::Instant::now();
+        if let ProbeOutcome::Completed {
+            capacity_bps: Some(bps),
+            ..
+        } = outcome
+        {
+            registry.record_conn_capacity(
+                self.conn_id,
+                done,
+                CapacitySample {
+                    bps,
+                    confidence: 0.9,
+                    source: CapacitySource::Probe,
+                },
+            );
+        }
+        tracing::debug!(?plan, ?outcome, conn_id = ?self.conn_id, "link capacity probe finished");
+        lease.finish(done, outcome);
     }
 
     fn new_ping_packet(
@@ -284,80 +344,6 @@ impl PeerConnPinger {
             throughput.rx_bytes(),
         );
         build_telemetry_ping_packet(my_node_id, peer_id, seq, tail)
-    }
-
-    /// Runs a lightweight 1,280B UDP QoS micro-train probe (default 4 packets = 5,120B)
-    /// sent back-to-back as a burst to detect hardware CAR policers, ISP UDP QoS shaping,
-    /// tail-packet RTT inflation (>2.5x), dispersion-implied capacity, or MTU blackholes.
-    pub async fn run_qos_micro_train(
-        &self,
-        config: UdpQosMicroTrainConfig,
-        baseline_rtt_ms: f64,
-        seq_start: u32,
-    ) -> UdpQosMicroTrainResult {
-        let mut rtts_ms: Vec<Option<f64>> = vec![None; config.train_len];
-        let mut sent_at: Vec<Option<Instant>> = vec![None; config.train_len];
-        let mut receiver = self.ctrl_sender.subscribe();
-        let mut expected_count = 0usize;
-
-        for idx in 0..config.train_len {
-            let seq = seq_start.wrapping_add(idx as u32);
-            let req = UdpQosMicroTrain::build_probe_packet(
-                self.my_peer_id,
-                self.peer_id,
-                seq,
-                config.packet_size,
-            );
-            let req_len = req.buf_len() as u64;
-            let now = Instant::now();
-            if self.sink.send(req).await.is_ok() {
-                sent_at[idx] = Some(now);
-                expected_count += 1;
-                self.context.record_control_tx(&self.network_name, req_len);
-            }
-        }
-
-        let mut received_count = 0usize;
-        let mut first_recv_at: Option<std::time::Instant> = None;
-        let mut last_recv_at: Option<std::time::Instant> = None;
-
-        if expected_count > 0 {
-            let _ = timeout(Duration::from_millis(1500), async {
-                while received_count < expected_count {
-                    match receiver.recv().await {
-                        Ok(p) => {
-                            let payload = p.payload();
-                            if payload.len() >= 4 {
-                                let seq = u32::from_le_bytes(payload[0..4].try_into().unwrap());
-                                let offset = seq.wrapping_sub(seq_start) as usize;
-                                if offset < config.train_len
-                                    && rtts_ms[offset].is_none()
-                                    && let Some(t_sent) = sent_at[offset]
-                                {
-                                    rtts_ms[offset] =
-                                        Some(t_sent.elapsed().as_secs_f64() * 1000.0);
-                                    let wall_recv = std::time::Instant::now();
-                                    if first_recv_at.is_none() {
-                                        first_recv_at = Some(wall_recv);
-                                    }
-                                    last_recv_at = Some(wall_recv);
-                                    received_count += 1;
-                                }
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-            })
-            .await;
-        }
-
-        let dispersion = match (first_recv_at, last_recv_at) {
-            (Some(first), Some(last)) if last > first => Some(last.saturating_duration_since(first)),
-            _ => None,
-        };
-        UdpQosMicroTrain::evaluate_with_dispersion(config, baseline_rtt_ms, &rtts_ms, dispersion)
     }
 
     async fn do_pingpong_once(
@@ -471,20 +457,12 @@ impl PeerConnPinger {
             }
         });
 
+        let mut probe_rx = self.probe_resp.as_ref().map(|sender| sender.subscribe());
         let mut req_seq = 0u32;
         let mut queue_delay_estimate = QueueDelayEstimate::default();
-        let link_up_at = std::time::Instant::now();
-        let mut last_qos_train_at: Option<std::time::Instant> = None;
-        let mut last_reactive_qos_train_at: Option<std::time::Instant> = None;
-        let mut qos_budget_window_start = link_up_at;
-        let mut qos_trains_in_window: usize = 0;
+        let mut rate_at = std::time::Instant::now();
+        let mut tx_data_bytes = self.throughput_stats.tx_data_bytes();
         while trigger_receiver.recv().await.is_some() {
-            tracing::debug!(
-                "pingpong controller send pingpong task, seq: {}, node_id: {}",
-                req_seq,
-                my_node_id,
-            );
-
             let liveness_token = (loss_counter.load(Ordering::Relaxed) > 0)
                 .then(|| self.liveness.start_probe())
                 .flatten();
@@ -495,6 +473,19 @@ impl PeerConnPinger {
             req_seq = req_seq.wrapping_add(1);
 
             let wall_now = std::time::Instant::now();
+            let bytes = self.throughput_stats.tx_data_bytes();
+            let secs = wall_now.saturating_duration_since(rate_at).as_secs_f64();
+            let data_rate = bytes.saturating_sub(tx_data_bytes) as f64 * 8.0 / secs.max(0.001);
+            rate_at = wall_now;
+            tx_data_bytes = bytes;
+            PathQualityRegistry::global().record_outbound_data_rate(
+                self.conn_id,
+                wall_now,
+                data_rate,
+            );
+            if let Some(sample) = self.transport_stats.as_ref().and_then(|probe| probe()) {
+                PathQualityRegistry::global().record_conn_transport(self.conn_id, wall_now, sample);
+            }
             let inband_data_loss: f64;
 
             if let Ok(response) = &ret {
@@ -527,72 +518,9 @@ impl PeerConnPinger {
                             self.throughput_stats.rx_bytes(),
                             *remote_tail,
                         );
-                        let mut data_loss = eval.snapshot.effective_loss_rate();
-
-                        // Trigger a 4x1280B UDP QoS micro-train:
-                        // 1) Periodically on UDP conns (2s after link-up and every 45s) to catch
-                        //    hardware CAR policers that drop bursts without inflating 44B ping RTT.
-                        // 2) Reactively under load/loss/RTT-spike (5s reactive cooldown) so a
-                        //    CAR policer whose burst bucket absorbed the idle train is caught
-                        //    immediately once real traffic drains the bucket.
-                        if wall_now.saturating_duration_since(qos_budget_window_start)
-                            >= QOS_MICRO_TRAIN_BUDGET_WINDOW
-                        {
-                            qos_budget_window_start = wall_now;
-                            qos_trains_in_window = 0;
-                        }
-                        let budget_ok = qos_trains_in_window < QOS_MICRO_TRAIN_MAX_PER_WINDOW;
-                        let baseline_ms = eval.snapshot.baseline_rtt_ms;
-                        let rtt_ms = *rtt_us as f64 / 1000.0;
-                        let periodic_udp_due = self.transport == TransportKind::Udp
-                            && match last_qos_train_at {
-                                None => {
-                                    wall_now.saturating_duration_since(link_up_at)
-                                        >= QOS_MICRO_TRAIN_INITIAL_DELAY
-                                }
-                                Some(t) => {
-                                    wall_now.saturating_duration_since(t)
-                                        >= QOS_MICRO_TRAIN_PERIODIC_INTERVAL
-                                }
-                            };
-                        let fast_goodput = eval.snapshot.fast_5s.delivered_goodput_bps;
-                        let load_car_suspect = self.transport == TransportKind::Udp
-                            && !eval.snapshot.qos_throttled
-                            && (data_loss > 0.005
-                                || (fast_goodput >= ACTIVE_LOAD_GOODPUT_THRESHOLD_BPS
-                                    && fast_goodput < BANDWIDTH_FLOOR_BPS));
-                        let reactive_cooldown_ok = last_reactive_qos_train_at.is_none_or(|t| {
-                            wall_now.saturating_duration_since(t)
-                                >= QOS_MICRO_TRAIN_REACTIVE_COOLDOWN
-                        });
-                        let spike_due = last_qos_train_at.is_none_or(|t| {
-                            wall_now.saturating_duration_since(t) >= QOS_MICRO_TRAIN_COOLDOWN
-                        }) && baseline_ms > 0.0
-                            && rtt_ms > baseline_ms * 2.5;
-                        let reactive_udp_due = reactive_cooldown_ok
-                            && (load_car_suspect
-                                || (self.transport == TransportKind::Udp
-                                    && baseline_ms > 0.0
-                                    && rtt_ms > baseline_ms * 2.5));
-                        if budget_ok && (periodic_udp_due || spike_due || reactive_udp_due) {
-                            last_qos_train_at = Some(wall_now);
-                            if reactive_udp_due || spike_due {
-                                last_reactive_qos_train_at = Some(wall_now);
-                            }
-                            qos_trains_in_window += 1;
-                            let train_seq = req_seq;
-                            let train_cfg = UdpQosMicroTrainConfig::default();
-                            req_seq = req_seq.wrapping_add(train_cfg.train_len as u32);
-                            let train_res =
-                                self.run_qos_micro_train(train_cfg, baseline_ms, train_seq).await;
-                            let train_eval = PathQualityRegistry::global().record_conn_qos_train(
-                                self.conn_id,
-                                train_res,
-                                std::time::Instant::now(),
-                            );
-                            data_loss = data_loss.max(train_eval.snapshot.effective_loss_rate());
-                        }
-                        inband_data_loss = data_loss;
+                        self.observe_link(wall_now);
+                        self.maybe_probe_capacity(probe_rx.as_mut()).await;
+                        inband_data_loss = eval.snapshot.effective_loss_rate();
                     }
                     PingResponse::LivenessEcho => {
                         // A liveness echo proves reachability (so keep the connection alive by
@@ -606,6 +534,7 @@ impl PeerConnPinger {
                             self.peer_id,
                             wall_now,
                         );
+                        self.observe_link(wall_now);
                         inband_data_loss = eval.snapshot.effective_loss_rate();
                     }
                 }
@@ -618,6 +547,7 @@ impl PeerConnPinger {
                     self.peer_id,
                     wall_now,
                 );
+                self.observe_link(wall_now);
                 inband_data_loss = eval.snapshot.effective_loss_rate();
             }
 

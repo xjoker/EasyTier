@@ -401,10 +401,10 @@ impl PeerCenterInstance {
 
         impl RouteCostCalculatorImpl {
             fn directed_cost(&self, src: PeerId, dst: PeerId) -> Option<i32> {
-                if let Some(eval) = PathQualityRegistry::global().evaluate_link(src, dst) {
-                    if eval.has_signal() {
-                        return Some(eval.cost.as_ospf_cost_i32());
-                    }
+                // The same damped value this node reports to the peer center, so local and
+                // remote Dijkstra runs agree on this link's cost.
+                if let Some(cost) = PathQualityRegistry::global().advertised_link_cost(src, dst) {
+                    return Some(cost);
                 }
                 self.global_peer_map_clone
                     .map

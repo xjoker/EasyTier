@@ -36,6 +36,7 @@ use super::{ConfigFileStorage, ConfigPatchPersistence};
 mod config;
 #[cfg(feature = "management")]
 pub(super) mod full;
+mod link_monitor;
 #[cfg(all(feature = "management", feature = "proxy-packet"))]
 pub(super) mod packet_proxy;
 mod projection;

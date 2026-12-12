@@ -230,6 +230,7 @@ hickory-server = { version = "0.25.2", features = [
 
 bon.workspace = true
 derive_builder = { version = "0.20.2", optional = true }
+humantime = { version = "2", optional = true }
 humantime-serde = { version = "1.1.1", optional = true }
 shellexpand = "3.1.2"
 
@@ -380,7 +381,7 @@ full = [
     "tcp-hole-punch",
     "dns-discovery",
 ]
-cli = ["management", "dep:tabled", "dep:humansize", "dep:terminal_size", "dep:unicode-width", "dep:sha2"]
+cli = ["management", "dep:humantime", "dep:tabled", "dep:humansize", "dep:terminal_size", "dep:unicode-width", "dep:sha2"]
 wireguard = ["vpn-portal", "dep:boringtun", "dep:hkdf", "dep:sha2", "ring-crypto", "easytier-proto/wireguard"]
 quic = ["wrapped-transport", "easytier-core/proxy-packet", "dep:quinn", "dep:quinn-proto", "dep:seahash", "dep:rustls", "easytier-proto/quic"]
 kcp = ["wrapped-transport", "easytier-core/proxy-packet", "dep:kcp-sys"]

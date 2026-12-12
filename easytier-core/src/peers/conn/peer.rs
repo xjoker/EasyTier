@@ -24,7 +24,15 @@ use super::{
 use crate::peers::{
     PacketRecvChan,
     context::{ArcPeerContext, PeerEvent},
-    path::{PathQualityRegistry, cost::TransportKind, fsm::PathState},
+    path::{
+        PathQualityRegistry,
+        cost::TransportKind,
+        fsm::PathState,
+        link_monitor::{
+            LinkMonitor,
+            switch::{PathOption, SwitchDecision, SwitchGuard},
+        },
+    },
     util::shrink_dashmap,
 };
 use crate::{
@@ -124,7 +132,7 @@ pub struct Peer {
     peer_identity_type: Arc<AtomicCell<Option<PeerIdentityType>>>,
     peer_public_key: Arc<RwLock<Option<Vec<u8>>>>,
     #[allow(dead_code)]
-    default_conn_clear_task: AbortOnDropHandle<()>,
+    default_conn_update_task: AbortOnDropHandle<()>,
 }
 
 impl Peer {
@@ -210,12 +218,11 @@ impl Peer {
         let conns_copy = conns.clone();
         let default_conn_copy = default_conn.clone();
         let data_active_copy = data_active.clone();
-        let default_conn_clear_task = AbortOnDropHandle::new(tokio::spawn(async move {
+        let default_conn_update_lock_copy = default_conn_update_lock.clone();
+        let default_conn_update_task = AbortOnDropHandle::new(tokio::spawn(async move {
+            let mut switch_guard = SwitchGuard::default();
             loop {
                 crate::foundation::time::sleep(Duration::from_secs(5)).await;
-                if conns_copy.len() > 1 {
-                    default_conn_copy.store(None);
-                }
                 let active = data_active_copy.swap(false, Ordering::Relaxed);
                 let fast_ping = conns_copy.len() > 1 && active;
                 let now = Instant::now();
@@ -243,6 +250,42 @@ impl Peer {
                         );
                     }
                 }
+                let guard = default_conn_update_lock_copy.lock();
+                let Some(current) = default_conn_copy.load_full() else {
+                    continue;
+                };
+                let Some(best) = conns_copy
+                    .iter()
+                    .filter(|conn| !conn.is_closed())
+                    .min_by_key(|conn| conn_selection_key(conn.value()))
+                    .map(|conn| conn.value().clone())
+                else {
+                    continue;
+                };
+                let option = |conn: &PeerConn| {
+                    let (tier, cost_us) = conn_selection_key(conn);
+                    PathOption {
+                        key: conn.get_conn_id(),
+                        cost: cost_us as f64 / 1000.0,
+                        usable: tier < 4 && !conn.is_closed(),
+                    }
+                };
+                let monitor = LinkMonitor::global();
+                if let SwitchDecision::Switch { reason, .. } = switch_guard.evaluate(
+                    &monitor.switch_config(),
+                    Some(option(&current)),
+                    option(&best),
+                ) {
+                    default_conn_copy.store(Some(best.clone()));
+                    drop(guard);
+                    monitor.record_switch(
+                        (best.get_my_peer_id(), peer_node_id),
+                        now,
+                        current.get_conn_id().to_string(),
+                        best.get_conn_id().to_string(),
+                        reason,
+                    );
+                }
             }
         }));
 
@@ -262,7 +305,7 @@ impl Peer {
             data_active,
             peer_identity_type,
             peer_public_key,
-            default_conn_clear_task,
+            default_conn_update_task,
         }
     }
 
@@ -440,6 +483,14 @@ impl Peer {
                     {
                         binding.conn_id = best.get_conn_id();
                         binding.last_active = now;
+                        drop(flows);
+                        LinkMonitor::global().record_switch(
+                            (best.get_my_peer_id(), self.peer_node_id),
+                            now,
+                            conn.get_conn_id().to_string(),
+                            best.get_conn_id().to_string(),
+                            "flowlet on degraded path".to_owned(),
+                        );
                         return Some(best);
                     }
                     binding.last_active = now;
@@ -579,7 +630,8 @@ impl Peer {
 // pritn on drop
 impl Drop for Peer {
     fn drop(&mut self) {
-        self.conns.retain(|_, conn| {
+        self.conns.retain(|id, conn| {
+            PathQualityRegistry::global().remove_conn(id);
             self.context
                 .issue_event(PeerEvent::PeerConnRemoved(conn.get_conn_info()));
             false

@@ -111,6 +111,9 @@ pub enum PacketType {
     RelayHandshake = 20,
     RelayHandshakeAck = 21,
     HandshakeChunk = 22,
+    /// Link monitor capacity probe (`peers::path::link_monitor::probe` wire format).
+    /// Stock upstream peers drop it as unhandled and never answer.
+    LinkProbe = 23,
 
     // used internally,
     DataWithKcpSrcModified = 18,

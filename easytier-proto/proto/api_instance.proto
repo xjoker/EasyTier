@@ -201,6 +201,66 @@ service PeerManageRpc {
       returns (GetForeignNetworkSummaryResponse);
 }
 
+message LinkMonitorRequest {
+  InstanceIdentifier instance = 100;
+  optional uint32 peer_id = 101;
+  optional uint64 since_secs = 102;
+  optional uint32 after_peer_id = 103;
+}
+
+message LinkMonitorSample {
+  uint64 unix_secs = 100;
+  double rtt_p50_ms = 101;
+  double rtt_p95_ms = 102;
+  double jitter_ms = 103;
+  double loss_rate = 104;
+  optional double capacity_bps = 105;
+  double capacity_confidence = 106;
+  optional string capacity_source = 107;
+  double goodput_bps = 108;
+  uint64 probe_bytes = 109;
+  uint32 adverts = 110;
+  uint32 switches = 111;
+}
+
+message LinkMonitorNeighbor {
+  uint32 peer_id = 100;
+  uint64 last_update_unix = 101;
+  LinkMonitorSample latest = 102;
+  uint64 probe_bytes = 103;
+  uint64 adverts = 104;
+  uint64 switches = 105;
+  repeated LinkMonitorSample samples = 106;
+  optional int32 advertised_cost = 107;
+  optional double latency_cost_ms = 108;
+  optional double bulk_cost_ms = 109;
+}
+
+message LinkMonitorStatsResponse {
+  repeated LinkMonitorNeighbor neighbors = 100;
+  optional uint32 next_after_peer_id = 101;
+}
+
+message LinkMonitorEvent {
+  uint64 ts_ms = 100;
+  uint32 peer_id = 101;
+  string event = 102;
+  string reason = 103;
+  optional string from_path = 104;
+  optional string to_path = 105;
+  optional int32 from_cost = 106;
+  optional int32 to_cost = 107;
+  optional uint64 probe_bytes = 108;
+  optional double capacity_bps = 109;
+}
+
+message LinkMonitorEventsResponse { repeated LinkMonitorEvent events = 100; }
+
+service LinkMonitorRpc {
+  rpc LinkStats(LinkMonitorRequest) returns (LinkMonitorStatsResponse);
+  rpc LinkEvents(LinkMonitorRequest) returns (LinkMonitorEventsResponse);
+}
+
 enum ConnectorStatus {
   CONNECTED = 0;
   DISCONNECTED = 1;

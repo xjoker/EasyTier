@@ -32,6 +32,11 @@ pub trait VirtualTcpSocket: AsyncRead + AsyncWrite + Unpin + Send + 'static {
 
     fn peer_addr(&self) -> io::Result<SocketAddr>;
 
+    /// Kernel transport statistics source (`TCP_INFO`), when the platform has one.
+    fn transport_stats_probe(&self) -> Option<crate::tunnel::TransportStatsProbe> {
+        None
+    }
+
     /// Optional host transport label retained in tunnel management metadata.
     fn transport_label(&self) -> Option<&str> {
         None

@@ -853,6 +853,11 @@ where
             Some(vpn_portal.clone()),
         ));
 
+        if let Some(link_monitor) = toml_config.as_ref().and_then(TomlConfig::link_monitor) {
+            crate::peers::path::link_monitor::LinkMonitor::global()
+                .configure(link_monitor.with_env_overrides());
+        }
+
         Ok(Arc::new(Self {
             instance_name,
             management: ManagementState::new(toml_config, host_config),

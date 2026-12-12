@@ -14,6 +14,8 @@ use crate::{
     packet::{PacketType, ZCPacket},
 };
 
+use super::link_monitor::capacity::{CapacityEstimate, CapacityFilter, CapacitySample};
+
 /// Magic bytes (`"ETQ1"`) marking an optional in-band telemetry tail in `Ping`/`Pong` payloads.
 pub const PING_TELEMETRY_MAGIC: u32 = 0x4554_5131;
 /// Telemetry tail flag: counters in this tail were populated by the remote peer (fork node).
@@ -422,7 +424,8 @@ pub struct PathQualitySnapshot {
     pub qos_throttled: bool,
     pub mtu_blackhole: bool,
     pub consecutive_probe_losses: u32,
-    pub estimated_capacity_bps: Option<f64>,
+    /// Windowed-max capacity estimate (passive goodput, transport stats, probes).
+    pub capacity: Option<CapacityEstimate>,
 }
 
 impl PathQualitySnapshot {
@@ -486,7 +489,6 @@ impl PathQualitySnapshot {
 struct CounterCheckpoint {
     at: Instant,
     local_tx_pkts: u64,
-    local_tx_bytes: u64,
     local_rx_bytes: u64,
     remote_rx_pkts: Option<u64>,
     remote_rx_bytes: Option<u64>,
@@ -502,7 +504,7 @@ pub struct PathQualityTracker {
     qos_throttled: bool,
     mtu_blackhole: bool,
     consecutive_probe_losses: u32,
-    estimated_capacity_bps: Option<f64>,
+    capacity: CapacityFilter,
     last_counters: Option<CounterCheckpoint>,
 }
 
@@ -522,7 +524,7 @@ impl PathQualityTracker {
             qos_throttled: false,
             mtu_blackhole: false,
             consecutive_probe_losses: 0,
-            estimated_capacity_bps: None,
+            capacity: CapacityFilter::default(),
             last_counters: None,
         }
     }
@@ -534,7 +536,7 @@ impl PathQualityTracker {
         now: Instant,
         rtt_us: u64,
         local_tx_pkts: u64,
-        local_tx_bytes: u64,
+        _local_tx_bytes: u64,
         local_rx_bytes: u64,
         remote_tail: Option<PingTelemetryTail>,
     ) {
@@ -562,15 +564,12 @@ impl PathQualityTracker {
         if let Some(prev) = self.last_counters {
             let dt = now.saturating_duration_since(prev.at).as_secs_f64();
             if dt > 0.0 {
-                let d_bytes = if let (Some(cur_r), Some(prev_r)) =
-                    (remote_rx_bytes, prev.remote_rx_bytes)
-                {
-                    cur_r.saturating_sub(prev_r)
-                } else {
-                    local_tx_bytes
-                        .saturating_sub(prev.local_tx_bytes)
-                        .saturating_add(local_rx_bytes.saturating_sub(prev.local_rx_bytes))
-                };
+                let d_bytes =
+                    if let (Some(cur_r), Some(prev_r)) = (remote_rx_bytes, prev.remote_rx_bytes) {
+                        cur_r.saturating_sub(prev_r)
+                    } else {
+                        local_rx_bytes.saturating_sub(prev.local_rx_bytes)
+                    };
                 goodput_bps = Some((d_bytes as f64 * 8.0) / dt);
             }
 
@@ -589,7 +588,6 @@ impl PathQualityTracker {
         self.last_counters = Some(CounterCheckpoint {
             at: now,
             local_tx_pkts,
-            local_tx_bytes,
             local_rx_bytes,
             remote_rx_pkts,
             remote_rx_bytes,
@@ -605,6 +603,22 @@ impl PathQualityTracker {
         self.fast.push(sample);
         self.medium.push(sample);
         self.long.push(sample);
+
+        if let Some(bps) =
+            goodput_bps.filter(|b| *b >= super::cost::ACTIVE_LOAD_GOODPUT_THRESHOLD_BPS)
+        {
+            let snap = self.snapshot(now);
+            let network_limited = data_loss_rate.is_some_and(|l| l > 0.005)
+                || snap.rtt_inflation_ratio() > 1.5
+                || self.qos_throttled;
+            self.capacity
+                .record(now, CapacitySample::passive(bps, network_limited));
+        }
+    }
+
+    /// Records a capacity observation from transport stats or an active probe.
+    pub fn record_capacity(&mut self, now: Instant, sample: CapacitySample) {
+        self.capacity.record(now, sample);
     }
 
     /// Records a lost probe (either full timeout or `LivenessEcho`-only recovery where
@@ -652,10 +666,9 @@ impl PathQualityTracker {
         } else if !self.snapshot(now).is_active_car_throttled() {
             self.qos_throttled = false;
         }
+        // The 4-packet train fits inside policer burst buckets, so its dispersion
+        // estimate is not trusted as capacity; it only signals CAR and MTU problems.
         self.mtu_blackhole = result.mtu_blackhole;
-        if result.estimated_capacity_bps.is_some() {
-            self.estimated_capacity_bps = result.estimated_capacity_bps;
-        }
         if result.loss_rate > 0.0 || result.tail_rtt_ms.is_some() {
             let sample = TimedSample {
                 at: now,
@@ -679,7 +692,7 @@ impl PathQualityTracker {
             qos_throttled: self.qos_throttled,
             mtu_blackhole: self.mtu_blackhole,
             consecutive_probe_losses: self.consecutive_probe_losses,
-            estimated_capacity_bps: self.estimated_capacity_bps,
+            capacity: self.capacity.estimate(now),
         }
     }
 }

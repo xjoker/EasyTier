@@ -206,6 +206,7 @@ mod tests {
             | PacketType::RelayHandshake
             | PacketType::RelayHandshakeAck
             | PacketType::HandshakeChunk
+            | PacketType::LinkProbe
             | PacketType::DataWithKcpSrcModified
             | PacketType::DataWithQuicSrcModified => assert!((kind as u8) < SOURCE),
         };
@@ -231,6 +232,7 @@ mod tests {
             PacketType::RelayHandshake,
             PacketType::RelayHandshakeAck,
             PacketType::HandshakeChunk,
+            PacketType::LinkProbe,
             PacketType::DataWithKcpSrcModified,
             PacketType::DataWithQuicSrcModified,
         ] {

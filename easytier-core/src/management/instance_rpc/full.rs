@@ -8,7 +8,7 @@ use easytier_proto::{
             GenerateCredentialRequest, GenerateCredentialResponse, GetAclStatsRequest,
             GetAclStatsResponse, GetPrometheusStatsRequest, GetPrometheusStatsResponse,
             GetStatsRequest, GetStatsResponse, GetVpnPortalInfoRequest, GetVpnPortalInfoResponse,
-            GetWhitelistRequest, GetWhitelistResponse, ListCredentialsRequest,
+            GetWhitelistRequest, GetWhitelistResponse, LinkMonitorRpc, ListCredentialsRequest,
             ListCredentialsResponse, ListMappedListenerRequest, ListMappedListenerResponse,
             ListPortForwardRequest, ListPortForwardResponse, MappedListener,
             MappedListenerManageRpc, MetricSnapshot, PeerManageRpc, PortForwardManageRpc,
@@ -66,6 +66,9 @@ where
     match service_name {
         "api.instance.PeerManageRpcService" => {
             PeerManageRpc::json_call_method(&rpc, ctrl, method_name, payload).await
+        }
+        "api.instance.LinkMonitorRpcService" => {
+            LinkMonitorRpc::json_call_method(&rpc, ctrl, method_name, payload).await
         }
         "api.instance.PeerCenterManageRpcService" => {
             PeerCenterRpc::json_call_method(&rpc, ctrl, method_name, payload).await

@@ -2,6 +2,7 @@
 //! and the peer map that multiplexes them.
 
 pub(crate) mod fec;
+mod link_probe;
 pub(crate) mod peer;
 pub(crate) mod peer_conn;
 pub(crate) mod peer_conn_liveness;
