@@ -318,6 +318,9 @@ pub struct PeerConn {
     close_event_notifier: Arc<PeerConnCloseNotify>,
 
     ctrl_resp_sender: broadcast::Sender<ZCPacket>,
+    /// Link monitor probe answers (`Grant`/`Refuse`/`Report`) for this conn's pinger.
+    probe_resp_sender: broadcast::Sender<ZCPacket>,
+    transport_stats: Option<crate::tunnel::TransportStatsProbe>,
 
     latency_stats: Arc<WindowLatency>,
     pub(super) fast_ping: Arc<AtomicBool>,
@@ -368,7 +371,9 @@ impl PeerConn {
     ) -> Self {
         let flags = context.flags();
         let tunnel_info = tunnel.info();
+        let transport_stats = tunnel.transport_stats_probe();
         let (ctrl_sender, _ctrl_receiver) = broadcast::channel(8);
+        let (probe_resp_sender, _probe_resp_receiver) = broadcast::channel(8);
 
         let secure_mode_cfg = context.secure_mode();
         let session_filter = PeerSessionTunnelFilter::new_with_peer(
@@ -431,6 +436,8 @@ impl PeerConn {
             close_event_notifier: Arc::new(PeerConnCloseNotify::new(conn_id)),
 
             ctrl_resp_sender: ctrl_sender,
+            probe_resp_sender,
+            transport_stats,
 
             latency_stats: Arc::new(WindowLatency::new(15)),
             fast_ping: Arc::new(AtomicBool::new(false)),
@@ -1544,6 +1551,10 @@ impl PeerConn {
         let sender = packet_recv_chan.clone();
         let close_event_notifier = self.close_event_notifier.clone();
         let ctrl_sender = self.ctrl_resp_sender.clone();
+        let probe_resp_sender = self.probe_resp_sender.clone();
+        let link = (self.my_peer_id, self.get_peer_id());
+        let direct = self.origin != PeerConnectionOrigin::Attached;
+        let mut probe_endpoint = super::link_probe::ProbeEndpoint::default();
         let throughput = self.throughput.clone();
         let conn_info_for_instrument = self.get_conn_info();
         let context = self.context.clone();
@@ -1607,6 +1618,19 @@ impl PeerConn {
                         if let Err(e) = ctrl_sender.send(zc_packet) {
                             tracing::error!(?e, "peer conn send ctrl resp error");
                         }
+                    } else if peer_mgr_hdr.packet_type == PacketType::LinkProbe as u8 {
+                        if direct
+                            && peer_mgr_hdr.forward_counter == 1
+                            && (
+                                peer_mgr_hdr.to_peer_id.get(),
+                                peer_mgr_hdr.from_peer_id.get(),
+                            ) == link
+                        {
+                            context.record_control_rx(&control_network_name, buf_len);
+                            probe_endpoint
+                                .on_packet(zc_packet, &sink, &probe_resp_sender)
+                                .await;
+                        }
                     } else if send_peer_packet_to_chan(&sender, zc_packet, ingress)
                         .await
                         .is_err()
@@ -1650,6 +1674,10 @@ impl PeerConn {
             self.max_ping_interval(),
         );
         pingpong.fast_ping = self.fast_ping.clone();
+        pingpong.transport_stats = self.transport_stats.clone();
+        if self.origin != PeerConnectionOrigin::Attached {
+            pingpong.probe_resp = Some(self.probe_resp_sender.clone());
+        }
 
         let close_event_notifier = self.close_event_notifier.clone();
         let conn_id = self.conn_id;

@@ -6,12 +6,13 @@ use std::{
 
 use crate::proto::common::TunnelInfo;
 
-use super::{Tunnel, ZCPacketSink, ZCPacketStream};
+use super::{TransportStatsProbe, Tunnel, ZCPacketSink, ZCPacketStream};
 
 pub struct TunnelWrapper<R, W> {
     reader: Arc<Mutex<Option<R>>>,
     writer: Arc<Mutex<Option<W>>>,
     info: Option<TunnelInfo>,
+    stats_probe: Option<TransportStatsProbe>,
     _associate_data: Option<Box<dyn Any + Send + 'static>>,
 }
 
@@ -30,8 +31,14 @@ impl<R, W> TunnelWrapper<R, W> {
             reader: Arc::new(Mutex::new(Some(reader))),
             writer: Arc::new(Mutex::new(Some(writer))),
             info,
+            stats_probe: None,
             _associate_data: associate_data,
         }
+    }
+
+    pub fn with_transport_stats_probe(mut self, probe: TransportStatsProbe) -> Self {
+        self.stats_probe = Some(probe);
+        self
     }
 }
 
@@ -48,5 +55,9 @@ where
 
     fn info(&self) -> Option<TunnelInfo> {
         self.info.clone()
+    }
+
+    fn transport_stats_probe(&self) -> Option<TransportStatsProbe> {
+        self.stats_probe.clone()
     }
 }

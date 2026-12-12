@@ -48,7 +48,8 @@ use easytier::{
                 CredentialManageRpcClientFactory, DumpRouteRequest, ForeignNetworkEntryPb,
                 GenerateCredentialRequest, GetAclStatsRequest, GetPrometheusStatsRequest,
                 GetStatsRequest, GetVpnPortalInfoRequest, GetWhitelistRequest,
-                GetWhitelistResponse, InstanceIdentifier, ListConnectorRequest,
+                GetWhitelistResponse, InstanceIdentifier, LinkMonitorRequest, LinkMonitorRpc,
+                LinkMonitorRpcClientFactory, LinkMonitorSample, ListConnectorRequest,
                 ListCredentialsRequest, ListCredentialsResponse, ListForeignNetworkRequest,
                 ListGlobalForeignNetworkRequest, ListMappedListenerRequest, ListPeerRequest,
                 ListPeerResponse, ListPortForwardRequest, ListPortForwardResponse,
@@ -156,12 +157,27 @@ enum SubCommand {
     Whitelist(WhitelistArgs),
     #[command(about = "show statistics information")]
     Stats(StatsArgs),
+    #[command(about = "show passive link measurements and capacity estimates")]
+    LinkStats(LinkMonitorArgs),
+    #[command(about = "show recent link monitor events")]
+    LinkEvents(LinkMonitorArgs),
     #[command(about = "manage logger configuration")]
     Logger(LoggerArgs),
     #[command(about = "manage temporary credentials")]
     Credential(CredentialArgs),
     #[command(about = t!("core_clap.generate_completions").to_string())]
     GenAutocomplete { shell: ShellType },
+}
+
+#[derive(Args, Debug)]
+struct LinkMonitorArgs {
+    #[arg(long, value_name = "ID", help = "filter by neighbor peer ID")]
+    peer: Option<u32>,
+    #[arg(long, value_name = "DUR", value_parser = humantime::parse_duration,
+          help = "include data from the previous duration (e.g. 10m, 1h)")]
+    since: Option<Duration>,
+    #[arg(long, help = "output JSON")]
+    json: bool,
 }
 
 #[derive(clap::ValueEnum, Debug, Clone, PartialEq)]
@@ -1781,6 +1797,101 @@ impl<'a> CommandHandler<'a> {
             )
             .await?
             .connectors)
+    }
+
+    async fn handle_link_monitor(&self, args: &LinkMonitorArgs, events: bool) -> Result<(), Error> {
+        let client: Box<dyn LinkMonitorRpc<Controller = BaseController>> = self
+            .client
+            .lock()
+            .await
+            .scoped_client::<LinkMonitorRpcClientFactory<BaseController>>(String::new())
+            .await?;
+        let mut request = LinkMonitorRequest {
+            instance: Some(self.instance_selector.clone()),
+            peer_id: args.peer,
+            since_secs: args.since.map(|duration| duration.as_secs()),
+            after_peer_id: None,
+        };
+        let json = args.json || *self.output_format == OutputFormat::Json;
+        if events {
+            let response = client
+                .link_events(BaseController::default(), request)
+                .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&response.events)?);
+            } else {
+                for event in response.events {
+                    let detail = match event.event.as_str() {
+                        "cost_advertised" => {
+                            format!("{:?} -> {:?}", event.from_cost, event.to_cost)
+                        }
+                        "path_switch" => format!(
+                            "{} -> {}",
+                            event.from_path.as_deref().unwrap_or(""),
+                            event.to_path.as_deref().unwrap_or("")
+                        ),
+                        "probe" => format!("{} B", event.probe_bytes.unwrap_or_default()),
+                        _ => String::new(),
+                    };
+                    println!(
+                        "{}  {}  {}  {}  {}",
+                        event.ts_ms, event.peer_id, event.event, event.reason, detail
+                    );
+                }
+            }
+            return Ok(());
+        }
+
+        let mut neighbors = Vec::new();
+        loop {
+            let response = client
+                .link_stats(BaseController::default(), request.clone())
+                .await?;
+            neighbors.extend(response.neighbors);
+            let Some(after_peer_id) = response.next_after_peer_id else {
+                break;
+            };
+            request.after_peer_id = Some(after_peer_id);
+        }
+        if json {
+            println!("{}", serde_json::to_string_pretty(&neighbors)?);
+        } else {
+            fn print_sample(peer: u32, sample: &LinkMonitorSample) {
+                let capacity = sample.capacity_bps.map_or_else(
+                    || "unknown".to_owned(),
+                    |bps| {
+                        format!(
+                            "{:.2} Mbit/s ({} {:.0}%)",
+                            bps / 1e6,
+                            sample.capacity_source.as_deref().unwrap_or(""),
+                            sample.capacity_confidence * 100.0,
+                        )
+                    },
+                );
+                println!(
+                    "{peer:<10}  {:<10}  {:>8.1}  {:>8.1}  {:>7.2}%  {:>8.2}  {capacity}",
+                    sample.unix_secs,
+                    sample.rtt_p50_ms,
+                    sample.rtt_p95_ms,
+                    sample.loss_rate * 100.0,
+                    sample.goodput_bps / 1e6,
+                );
+            }
+
+            println!(
+                "PEER        UNIX TIME     RTT50 ms  RTT95 ms     LOSS  GOODPUT Mbit/s  CAPACITY"
+            );
+            for neighbor in neighbors {
+                if args.since.is_some() {
+                    for sample in &neighbor.samples {
+                        print_sample(neighbor.peer_id, sample);
+                    }
+                } else if let Some(sample) = &neighbor.latest {
+                    print_sample(neighbor.peer_id, sample);
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn fetch_acl_stats(&self) -> Result<Option<AclStats>, Error> {
@@ -4259,6 +4370,8 @@ async fn main() -> Result<(), Error> {
                 handler.handle_whitelist_show().await?;
             }
         },
+        SubCommand::LinkStats(args) => handler.handle_link_monitor(&args, false).await?,
+        SubCommand::LinkEvents(args) => handler.handle_link_monitor(&args, true).await?,
         SubCommand::Stats(stats_args) => match &stats_args.sub_command {
             Some(StatsSubCommand::Show) | None => {
                 handler.handle_stats_show().await?;

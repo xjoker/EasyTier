@@ -7,7 +7,7 @@
 //! on top of them, and the packet encryption primitives (`encrypt`,
 //! `secure_datagram`) shared by tunnels and peer sessions.
 
-use std::{fmt::Debug, pin::Pin};
+use std::{fmt::Debug, pin::Pin, sync::Arc};
 
 use futures::{Sink, Stream};
 
@@ -86,10 +86,45 @@ impl<T> ZCPacketSink for T where T: Sink<SinkItem, Error = SinkError> + Send {}
 
 pub type SplitTunnel = (Pin<Box<dyn ZCPacketStream>>, Pin<Box<dyn ZCPacketSink>>);
 
+/// Which transport produced a [`TransportSample`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TransportStatsKind {
+    /// Linux/Android kernel `TCP_INFO`.
+    #[default]
+    TcpInfo,
+    /// quinn connection path stats.
+    Quic,
+}
+
+/// Cumulative statistics of a tunnel's underlying transport connection.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TransportSample {
+    pub kind: TransportStatsKind,
+    pub rtt_us: u32,
+    pub rttvar_us: u32,
+    /// Most recent delivery-rate sample (`TCP_INFO` only).
+    pub delivery_rate_bps: Option<f64>,
+    /// The delivery-rate sample was limited by the application, not the network.
+    pub app_limited: bool,
+    pub bytes_acked: Option<u64>,
+    pub bytes_received: Option<u64>,
+    /// Retransmitted (TCP) or lost (QUIC) packets.
+    pub lost_packets: Option<u64>,
+    pub sent_packets: Option<u64>,
+}
+
+/// Reads [`TransportSample`]s from a live connection; returns `None` once it is gone.
+pub type TransportStatsProbe = Arc<dyn Fn() -> Option<TransportSample> + Send + Sync>;
+
 #[auto_impl::auto_impl(Box, Arc)]
 pub trait Tunnel: Send {
     fn split(&self) -> SplitTunnel;
     fn info(&self) -> Option<TunnelInfo>;
+    /// Transport statistics source for passive link measurement, when the transport
+    /// exposes one.
+    fn transport_stats_probe(&self) -> Option<TransportStatsProbe> {
+        None
+    }
 }
 
 impl std::fmt::Debug for dyn Tunnel {

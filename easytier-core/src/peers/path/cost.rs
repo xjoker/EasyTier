@@ -5,8 +5,11 @@
 //! EffectiveCost = rtt_p50 + 2.0 * (rtt_p95 - rtt_p50)
 //!                 + loss_penalty(p_data)
 //!                 + congestion_penalty
+//!                 + reference_bytes * 8 / capacity        (per traffic class)
 //!                 + transport_bias
 //! ```
+//! `capacity` is the conservative (confidence-shrunk) estimate from the link monitor's
+//! max filter, or `assumed_capacity_bps` for a never-measured link.
 //! where:
 //! - `p <= 0.3%`           => `0.0`
 //! - `0.3% < p <= 2.0%`    => `4000.0 * (p - 0.003)`
@@ -23,7 +26,7 @@ use super::{fsm::PathState, quality::PathQualitySnapshot};
 pub const LOCKED_PATH_COST_PENALTY: f64 = 100_000.0;
 /// Penalty applied when a 1,280B UDP QoS micro-train flags ISP shaping.
 pub const QOS_THROTTLE_CONGESTION_PENALTY: f64 = 200.0;
-/// Capacity floor (10 Mbps) below which a bandwidth penalty is applied.
+/// Active-load goodput below which a lossy UDP link is suspected of CAR policing.
 pub const BANDWIDTH_FLOOR_BPS: f64 = 10_000_000.0;
 /// Active-load goodput ceiling (8 Mbps) below which a UDP link experiencing data loss
 /// or queueing pressure is classified as CAR/token-bucket throttled.
@@ -31,8 +34,76 @@ pub const CAR_GOODPUT_CEILING_BPS: f64 = 8_000_000.0;
 /// Minimum delivered goodput (1 Mbps) before treating passive goodput as active load
 /// (prevents penalizing idle healthy links that only exchange 44B keepalive pings).
 pub const ACTIVE_LOAD_GOODPUT_THRESHOLD_BPS: f64 = 1_000_000.0;
-/// Maximum bandwidth penalty in ms-equivalent cost units for severely throttled links.
-pub const MAX_BANDWIDTH_PENALTY: f64 = 150.0;
+/// Capacity floor for the serialization term so a near-zero estimate cannot overflow.
+const MIN_CAPACITY_BPS: f64 = 1_000.0;
+
+/// Traffic class a cost is computed for. Each class charges the time to serialize
+/// its reference flow over the link's capacity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrafficClass {
+    /// Interactive traffic: small reference flow (default 16 KiB), RTT dominates.
+    #[default]
+    Latency,
+    /// Bulk transfers: large reference flow (default 4 MiB), capacity dominates.
+    Bulk,
+}
+
+impl TrafficClass {
+    pub const ALL: [Self; 2] = [Self::Latency, Self::Bulk];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Latency => "latency",
+            Self::Bulk => "bulk",
+        }
+    }
+}
+
+/// Parameters of the per-class capacity term.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CostModel {
+    pub route_class: TrafficClass,
+    pub latency_reference_bytes: u64,
+    pub bulk_reference_bytes: u64,
+    pub assumed_capacity_bps: f64,
+}
+
+impl Default for CostModel {
+    fn default() -> Self {
+        super::link_monitor::LinkMonitorConfig::default().cost_model()
+    }
+}
+
+impl CostModel {
+    /// The model of the process-wide link monitor configuration.
+    pub fn current() -> Self {
+        super::link_monitor::LinkMonitor::global().cost_model()
+    }
+
+    pub fn reference_bytes(&self, class: TrafficClass) -> u64 {
+        match class {
+            TrafficClass::Latency => self.latency_reference_bytes,
+            TrafficClass::Bulk => self.bulk_reference_bytes,
+        }
+    }
+}
+
+/// Cost of one link for both traffic classes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ClassCosts {
+    pub latency: f64,
+    pub bulk: f64,
+}
+
+impl ClassCosts {
+    pub fn get(&self, class: TrafficClass) -> f64 {
+        match class {
+            TrafficClass::Latency => self.latency,
+            TrafficClass::Bulk => self.bulk,
+        }
+    }
+}
 
 /// Transport category used for optional bias tuning.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -80,7 +151,12 @@ pub struct EffectiveCostInput {
     pub baseline_rtt_ms: f64,
     pub loss_rate: f64,
     pub qos_throttled: bool,
-    pub observed_capacity_bps: Option<f64>,
+    /// Conservative capacity estimate; `None` means never measured.
+    pub capacity_bps: Option<f64>,
+    /// Reference flow size of the traffic class; `0` disables the capacity term.
+    pub reference_bytes: u64,
+    /// Capacity charged when `capacity_bps` is `None`.
+    pub assumed_capacity_bps: f64,
     pub transport: TransportKind,
     pub transport_bias_override: Option<f64>,
     pub state: Option<PathState>,
@@ -93,7 +169,7 @@ pub struct EffectiveCost {
     pub tail_jitter_penalty: f64,
     pub loss_penalty: f64,
     pub congestion_penalty: f64,
-    pub bandwidth_penalty: f64,
+    pub capacity_penalty: f64,
     pub transport_bias: f64,
     pub state_penalty: f64,
     pub total: f64,
@@ -128,17 +204,22 @@ pub fn congestion_penalty(rtt_p50_ms: f64, baseline_rtt_ms: f64, qos_throttled: 
     penalty
 }
 
-/// Bandwidth/capacity penalty when observed capacity or active-load goodput falls
-/// below [`BANDWIDTH_FLOOR_BPS`] (10 Mbps).
-pub fn bandwidth_penalty(observed_capacity_bps: Option<f64>) -> f64 {
-    let Some(bps) = observed_capacity_bps else {
-        return 0.0;
-    };
-    if !bps.is_finite() || bps <= 0.0 || bps >= BANDWIDTH_FLOOR_BPS {
+/// Milliseconds to serialize `reference_bytes` over the link capacity.
+pub fn capacity_penalty(
+    reference_bytes: u64,
+    capacity_bps: Option<f64>,
+    assumed_capacity_bps: f64,
+) -> f64 {
+    if reference_bytes == 0 {
         return 0.0;
     }
-    let deficit = (1.0 - (bps / BANDWIDTH_FLOOR_BPS)).clamp(0.0, 1.0);
-    MAX_BANDWIDTH_PENALTY * deficit
+    let bps = capacity_bps
+        .filter(|b| b.is_finite() && *b > 0.0)
+        .unwrap_or(assumed_capacity_bps);
+    if !bps.is_finite() || bps <= 0.0 {
+        return 0.0;
+    }
+    reference_bytes as f64 * 8.0 * 1000.0 / bps.max(MIN_CAPACITY_BPS)
 }
 
 impl EffectiveCost {
@@ -148,7 +229,11 @@ impl EffectiveCost {
         let tail_jitter_penalty = 2.0 * (rtt_p95 - rtt_p50);
         let lp = loss_penalty(input.loss_rate);
         let cp = congestion_penalty(rtt_p50, input.baseline_rtt_ms, input.qos_throttled);
-        let bp = bandwidth_penalty(input.observed_capacity_bps);
+        let bp = capacity_penalty(
+            input.reference_bytes,
+            input.capacity_bps,
+            input.assumed_capacity_bps,
+        );
         let tb = input
             .transport_bias_override
             .unwrap_or_else(|| input.transport.default_bias());
@@ -162,17 +247,43 @@ impl EffectiveCost {
             tail_jitter_penalty,
             loss_penalty: lp,
             congestion_penalty: cp,
-            bandwidth_penalty: bp,
+            capacity_penalty: bp,
             transport_bias: tb,
             state_penalty,
             total,
         }
     }
 
+    /// Cost of the configured route class under the process-wide [`CostModel`].
     pub fn from_snapshot(
         snap: &PathQualitySnapshot,
         state: PathState,
         transport: TransportKind,
+    ) -> Self {
+        let model = CostModel::current();
+        Self::from_snapshot_for_class(snap, state, transport, &model, model.route_class)
+    }
+
+    pub fn class_costs(
+        snap: &PathQualitySnapshot,
+        state: PathState,
+        transport: TransportKind,
+        model: &CostModel,
+    ) -> ClassCosts {
+        let cost =
+            |class| Self::from_snapshot_for_class(snap, state, transport, model, class).total;
+        ClassCosts {
+            latency: cost(TrafficClass::Latency),
+            bulk: cost(TrafficClass::Bulk),
+        }
+    }
+
+    pub fn from_snapshot_for_class(
+        snap: &PathQualitySnapshot,
+        state: PathState,
+        transport: TransportKind,
+        model: &CostModel,
+        class: TrafficClass,
     ) -> Self {
         let gp = snap.fast_5s.delivered_goodput_bps;
         let car_throttled = transport == TransportKind::Udp && snap.is_active_car_throttled();
@@ -180,21 +291,13 @@ impl EffectiveCost {
             || car_throttled
             || snap.rtt_inflation_ratio() > 1.5
             || snap.effective_loss_rate() > 0.003;
-        let active_congested_goodput_bps = (gp > 0.0 && has_congestion_signal).then_some(gp);
-        let active_fallback_goodput_bps =
-            (gp >= ACTIVE_LOAD_GOODPUT_THRESHOLD_BPS).then_some(gp);
-        let observed_capacity_bps = match (
-            snap.estimated_capacity_bps,
-            active_congested_goodput_bps,
-            active_fallback_goodput_bps,
-        ) {
-            // An idle micro-train can fit inside a CAR token bucket (e.g. 5KB < 16KB burst)
-            // and report wire-speed capacity; under active congested load, take the tighter bound.
-            (Some(est), Some(cgp), _) => Some(est.min(cgp)),
-            (Some(est), None, _) => Some(est),
-            (None, Some(cgp), _) => Some(cgp),
-            (None, None, Some(fgp)) => Some(fgp),
-            (None, None, None) => None,
+        // Under congested load the current goodput is the tightest capacity bound: the
+        // max filter may still hold a peak from before a policer engaged.
+        let congested_goodput_bps = (gp > 0.0 && has_congestion_signal).then_some(gp);
+        let estimate_bps = snap.capacity.map(|c| c.conservative_bps());
+        let capacity_bps = match (estimate_bps, congested_goodput_bps) {
+            (Some(est), Some(cgp)) => Some(est.min(cgp)),
+            (est, cgp) => est.or(cgp),
         };
         Self::compute(EffectiveCostInput {
             rtt_p50_ms: snap.effective_rtt_p50_ms(),
@@ -202,7 +305,9 @@ impl EffectiveCost {
             baseline_rtt_ms: snap.baseline_rtt_ms,
             loss_rate: snap.effective_loss_rate(),
             qos_throttled: snap.qos_throttled || snap.mtu_blackhole || car_throttled,
-            observed_capacity_bps,
+            capacity_bps,
+            reference_bytes: model.reference_bytes(class),
+            assumed_capacity_bps: model.assumed_capacity_bps,
             transport,
             transport_bias_override: None,
             state: Some(state),
@@ -246,7 +351,9 @@ mod tests {
             baseline_rtt_ms: 30.0,
             loss_rate: 0.0,
             qos_throttled: false,
-            observed_capacity_bps: None,
+            capacity_bps: None,
+            reference_bytes: 0,
+            assumed_capacity_bps: 0.0,
             transport: TransportKind::Tcp,
             transport_bias_override: None,
             state: Some(PathState::Healthy),
@@ -258,7 +365,9 @@ mod tests {
             baseline_rtt_ms: 15.0,
             loss_rate: 0.04,
             qos_throttled: false,
-            observed_capacity_bps: None,
+            capacity_bps: None,
+            reference_bytes: 0,
+            assumed_capacity_bps: 0.0,
             transport: TransportKind::Udp,
             transport_bias_override: None,
             state: Some(PathState::Degraded),
@@ -302,51 +411,62 @@ mod tests {
         );
     }
 
-    #[test]
-    fn effective_cost_penalizes_low_capacity_paths() {
-        let fast_path = EffectiveCost::compute(EffectiveCostInput {
-            rtt_p50_ms: 25.0,
-            rtt_p95_ms: 27.0,
-            baseline_rtt_ms: 25.0,
-            loss_rate: 0.0,
-            qos_throttled: false,
-            observed_capacity_bps: Some(50_000_000.0), // 50 Mbps -> no penalty
+    fn class_cost(rtt_ms: f64, capacity_mbps: Option<f64>, class: TrafficClass) -> f64 {
+        let model = CostModel::default();
+        EffectiveCost::compute(EffectiveCostInput {
+            rtt_p50_ms: rtt_ms,
+            rtt_p95_ms: rtt_ms + 1.0,
+            baseline_rtt_ms: rtt_ms,
+            capacity_bps: capacity_mbps.map(|m| m * 1e6),
+            reference_bytes: model.reference_bytes(class),
+            assumed_capacity_bps: model.assumed_capacity_bps,
             transport: TransportKind::Tcp,
-            transport_bias_override: None,
             state: Some(PathState::Healthy),
-        });
-        let throttled_path = EffectiveCost::compute(EffectiveCostInput {
-            rtt_p50_ms: 15.0,
-            rtt_p95_ms: 17.0,
-            baseline_rtt_ms: 15.0,
-            loss_rate: 0.0,
-            qos_throttled: false,
-            observed_capacity_bps: Some(2_000_000.0), // 2 Mbps (< 10 Mbps floor)
-            transport: TransportKind::Udp,
-            transport_bias_override: None,
-            state: Some(PathState::Healthy),
-        });
-        let idle_path = EffectiveCost::compute(EffectiveCostInput {
-            rtt_p50_ms: 25.0,
-            rtt_p95_ms: 27.0,
-            baseline_rtt_ms: 25.0,
-            loss_rate: 0.0,
-            qos_throttled: false,
-            observed_capacity_bps: None,
-            transport: TransportKind::Tcp,
-            transport_bias_override: None,
-            state: Some(PathState::Healthy),
-        });
+            ..Default::default()
+        })
+        .total
+    }
 
-        assert_eq!(fast_path.bandwidth_penalty, 0.0);
-        assert_eq!(idle_path.bandwidth_penalty, 0.0);
-        assert!(throttled_path.bandwidth_penalty > 100.0);
-        assert!(
-            fast_path.total < throttled_path.total,
-            "50Mbps 25ms path ({}) must outrank 2Mbps 15ms policed path ({})",
-            fast_path.total,
-            throttled_path.total
-        );
+    /// The four latency x bandwidth combinations, with the expected winner per class.
+    #[test]
+    fn class_cost_orders_all_four_latency_bandwidth_combos() {
+        use TrafficClass::{Bulk, Latency};
+        // (rtt ms, capacity Mbps)
+        let low_rtt_low_bw = (5.0, Some(4.0));
+        let low_rtt_high_bw = (5.0, Some(500.0));
+        let high_rtt_low_bw = (80.0, Some(4.0));
+        let high_rtt_high_bw = (80.0, Some(500.0));
+        let c = |(rtt, bw): (f64, Option<f64>), class| class_cost(rtt, bw, class);
+
+        // Low/low vs high/high is where the classes disagree.
+        assert!(c(low_rtt_low_bw, Latency) < c(high_rtt_high_bw, Latency));
+        assert!(c(high_rtt_high_bw, Bulk) < c(low_rtt_low_bw, Bulk));
+        // Dominated combos lose in both classes.
+        for class in TrafficClass::ALL {
+            assert!(c(low_rtt_high_bw, class) < c(low_rtt_low_bw, class));
+            assert!(c(low_rtt_high_bw, class) < c(high_rtt_high_bw, class));
+            assert!(c(low_rtt_low_bw, class) < c(high_rtt_low_bw, class));
+            assert!(c(high_rtt_high_bw, class) < c(high_rtt_low_bw, class));
+        }
+        // A 2 Mbps link is slow even for interactive traffic: 16 KiB takes 65 ms.
+        assert!(c((5.0, Some(2.0)), Latency) > c((40.0, Some(500.0)), Latency));
+        // Unknown capacity is charged at the assumed 100 Mbps, so a measured fat pipe
+        // wins bulk while latency stays RTT-driven.
+        assert!(c((20.0, Some(900.0)), Bulk) < c((20.0, None), Bulk));
+        assert!(c((5.0, None), Latency) < c((20.0, Some(900.0)), Latency));
+    }
+
+    #[test]
+    fn capacity_penalty_is_finite_for_degenerate_inputs() {
+        assert_eq!(capacity_penalty(0, Some(1.0), 1.0), 0.0);
+        assert_eq!(capacity_penalty(16_384, Some(f64::NAN), 0.0), 0.0);
+        let tiny = capacity_penalty(4 << 20, Some(1e-9), 1e8);
+        assert!(tiny.is_finite() && tiny > 1e6);
+        let cost = EffectiveCost {
+            total: tiny * 1e6,
+            ..Default::default()
+        };
+        assert_eq!(cost.as_ospf_cost_i32(), i32::MAX);
     }
 
     #[test]
@@ -364,7 +484,9 @@ mod tests {
             baseline_rtt_ms: 30.0,
             loss_rate: 0.0,
             qos_throttled: false,
-            observed_capacity_bps: Some(500_000_000.0),
+            capacity_bps: Some(500_000_000.0),
+            reference_bytes: 0,
+            assumed_capacity_bps: 0.0,
             transport: TransportKind::Tcp,
             transport_bias_override: None,
             state: Some(PathState::Healthy),
@@ -415,14 +537,13 @@ mod tests {
             )),
         );
         let snap_goodput = tracker.snapshot(t0 + Duration::from_secs(3));
-        let cost_goodput = EffectiveCost::from_snapshot(
-            &snap_goodput,
-            PathState::Healthy,
-            TransportKind::Udp,
-        );
+        let cost_goodput =
+            EffectiveCost::from_snapshot(&snap_goodput, PathState::Healthy, TransportKind::Udp);
+        let model = CostModel::default();
+        let expected_ms = capacity_penalty(model.latency_reference_bytes, Some(5.0e6), 0.0);
         assert!(
-            cost_goodput.bandwidth_penalty >= 70.0,
-            "5Mbps CAR goodput must incur bandwidth penalty despite stale idle estimate, got {:?}",
+            cost_goodput.capacity_penalty >= expected_ms * 0.9,
+            "5Mbps CAR goodput must bound capacity despite the idle micro-train, got {:?}",
             cost_goodput
         );
         assert!(

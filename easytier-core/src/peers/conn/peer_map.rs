@@ -452,9 +452,9 @@ impl Drop for PeerMap {
 }
 
 /// Aggregates the directly-connected peers of several peer maps into the
-/// peer-center reporting format, reporting quantized `EffectiveCost` (with hysteresis)
-/// when path-quality telemetry is available so multi-hop OSPF sees remote loss/QoS
-/// penalties, falling back to the lowest observed latency per peer.
+/// peer-center reporting format, reporting the damped advertised `EffectiveCost` when
+/// path-quality telemetry is available so multi-hop OSPF sees remote loss/QoS/capacity
+/// penalties without measurement noise, falling back to the lowest observed latency.
 pub(crate) async fn direct_peer_info(peer_maps: &[Arc<PeerMap>]) -> PeerInfoForGlobalMap {
     let mut peers = BTreeSet::new();
     for peer_map in peer_maps {
@@ -483,9 +483,7 @@ pub(crate) async fn direct_peer_info(peer_maps: &[Arc<PeerMap>]) -> PeerInfoForG
         };
 
         let reported_cost_ms = my_peer_id
-            .and_then(|src| registry.evaluate_link(src, peer))
-            .filter(|eval| eval.has_signal())
-            .map(|eval| crate::peers::path::quantize_ospf_cost(eval.cost.as_ospf_cost_i32()))
+            .and_then(|src| registry.advertised_link_cost(src, peer))
             .unwrap_or_else(|| std::cmp::max(1, (min_lat as u32 / 1000) as i32));
 
         ret.direct_peers.insert(

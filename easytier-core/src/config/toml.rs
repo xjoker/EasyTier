@@ -14,7 +14,10 @@ use ariadne::{CharSet, Config as AriadneConfig, IndexType, Label, Report, Report
 use optionize::Optionizable;
 use serde::{Deserialize, Serialize};
 
-use crate::proto::{acl::Acl, common::SecureModeConfig};
+use crate::{
+    peers::path::link_monitor::LinkMonitorConfig,
+    proto::{acl::Acl, common::SecureModeConfig},
+};
 
 pub const DEFAULT_ET_DNS_ZONE: &str = "et.net.";
 
@@ -563,6 +566,7 @@ struct Config {
     netns: Option<String>,
     hostname: Option<String>,
     dns: Option<DnsConfig>,
+    link_monitor: Option<LinkMonitorConfig>,
     instance_name: Option<String>,
     instance_id: Option<uuid::Uuid>,
     ipv4: Option<String>,
@@ -662,6 +666,10 @@ impl Default for TomlConfig {
 }
 
 impl TomlConfig {
+    pub fn link_monitor(&self) -> Option<LinkMonitorConfig> {
+        self.config.lock().unwrap().link_monitor.clone()
+    }
+
     fn normalize_config_source(config: &mut Config) {
         if matches!(
             config.source.as_ref().map(|source| source.source),
@@ -2369,5 +2377,24 @@ profiles = ["fallback_vless"]
             let reparsed = TomlConfig::new_from_str(&dumped).unwrap();
             assert_eq!(reparsed.get_zone_proxies(), zone_proxies);
         }
+    }
+}
+
+#[cfg(test)]
+mod link_monitor_tests {
+    use super::*;
+
+    #[test]
+    fn reads_a_partial_link_monitor_section() {
+        let config = TomlConfig::new_from_str(
+            "[link_monitor]\nmode = \"passive_only\"\ncapacity_max_age_secs = 2400\n",
+        )
+        .unwrap();
+        let link_monitor = config.link_monitor().unwrap();
+        assert!(!link_monitor.probing_enabled());
+        assert_eq!(link_monitor.capacity_max_age_secs, 2400);
+        assert_eq!(link_monitor.min_advertise_interval_secs, 30);
+        assert!(TomlConfig::default().link_monitor().is_none());
+        assert!(TomlConfig::new_from_str("[link_monitor]\nunknown_key = true").is_err());
     }
 }

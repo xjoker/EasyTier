@@ -4,19 +4,21 @@ use crate::{
     proto::common::TunnelInfo,
     socket::tcp::VirtualTcpSocket,
     tunnel::framed::{FramedReader, FramedWriter, TCP_MTU_BYTES},
-    tunnel::{SplitTunnel, Tunnel, TunnelError},
+    tunnel::{SplitTunnel, TransportStatsProbe, Tunnel, TunnelError},
 };
 
 pub struct TcpTunnel<S> {
     info: Option<TunnelInfo>,
     socket: StdMutex<Option<S>>,
     max_packet_size: usize,
+    stats_probe: Option<TransportStatsProbe>,
 }
 
-impl<S> TcpTunnel<S> {
+impl<S: VirtualTcpSocket> TcpTunnel<S> {
     fn new(socket: S, tunnel_info: TunnelInfo, max_packet_size: usize) -> Self {
         Self {
             info: Some(tunnel_info),
+            stats_probe: socket.transport_stats_probe(),
             socket: StdMutex::new(Some(socket)),
             max_packet_size,
         }
@@ -43,6 +45,10 @@ where
 
     fn info(&self) -> Option<TunnelInfo> {
         self.info.clone()
+    }
+
+    fn transport_stats_probe(&self) -> Option<TransportStatsProbe> {
+        self.stats_probe.clone()
     }
 }
 

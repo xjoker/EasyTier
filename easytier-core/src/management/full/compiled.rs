@@ -5,8 +5,8 @@ use easytier_proto::{
         config::ConfigRpcServer,
         instance::{
             AclManageRpcServer, ConnectorManageRpcServer, CredentialManageRpcServer,
-            MappedListenerManageRpcServer, PeerManageRpcServer, PortForwardManageRpcServer,
-            StatsRpcServer, VpnPortalRpcServer,
+            LinkMonitorRpcServer, MappedListenerManageRpcServer, PeerManageRpcServer,
+            PortForwardManageRpcServer, StatsRpcServer, VpnPortalRpcServer,
         },
     },
     peer_rpc::PeerCenterRpcServer,
@@ -34,6 +34,7 @@ pub fn register_instance_management_rpc<F, H>(
 {
     let rpc = InstanceManagementRpc::<F>::new_with_config_storage(manager.clone(), storage);
     registry.register(PeerManageRpcServer::new(rpc.clone()), "");
+    registry.register(LinkMonitorRpcServer::new(rpc.clone()), "");
     registry.register(ConnectorManageRpcServer::new(rpc.clone()), "");
     registry.register(MappedListenerManageRpcServer::new(rpc.clone()), "");
     registry.register(VpnPortalRpcServer::new(rpc.clone()), "");

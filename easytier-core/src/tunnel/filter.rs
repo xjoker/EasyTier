@@ -7,7 +7,8 @@ use auto_impl::auto_impl;
 use futures::{Sink, SinkExt, Stream, StreamExt};
 
 use crate::{
-    packet::ZCPacket,
+    packet::{PacketType, ZCPacket},
+    peers::traffic_metrics::data_packet_payload_len,
     proto::common::TunnelInfo,
     tunnel::{
         SinkError, SinkItem, StreamItem, Tunnel, ZCPacketSink, ZCPacketStream, stats::Throughput,
@@ -206,6 +207,10 @@ where
         self.inner.info()
     }
 
+    fn transport_stats_probe(&self) -> Option<crate::tunnel::TransportStatsProbe> {
+        self.inner.transport_stats_probe()
+    }
+
     fn split(
         &self,
     ) -> (
@@ -267,6 +272,12 @@ impl PacketRecorderTunnelFilter {
     }
 }
 
+fn is_link_probe(packet: &ZCPacket) -> bool {
+    packet
+        .peer_manager_header()
+        .is_some_and(|header| header.packet_type == PacketType::LinkProbe as u8)
+}
+
 pub struct StatsRecorderTunnelFilter {
     throughput: Arc<Throughput>,
 }
@@ -275,14 +286,21 @@ impl TunnelFilter for StatsRecorderTunnelFilter {
     type FilterOutput = Arc<Throughput>;
 
     fn before_send(&self, data: SinkItem) -> Option<SinkItem> {
-        self.throughput.record_tx_bytes(data.buf_len() as u64);
+        if !is_link_probe(&data) {
+            self.throughput.record_tx_bytes(data.buf_len() as u64);
+        }
+        if let Some(bytes) = data_packet_payload_len(&data) {
+            self.throughput.record_tx_data_bytes(bytes);
+        }
         Some(data)
     }
 
     fn after_received(&self, data: StreamItem) -> Option<StreamItem> {
         match data {
             Ok(v) => {
-                self.throughput.record_rx_bytes(v.buf_len() as u64);
+                if !is_link_probe(&v) {
+                    self.throughput.record_rx_bytes(v.buf_len() as u64);
+                }
                 Some(Ok(v))
             }
             Err(e) => Some(Err(e)),

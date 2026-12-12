@@ -11,7 +11,7 @@ use easytier_core::{
     },
     socket::udp::UdpSession,
     tunnel::{
-        Tunnel, TunnelError,
+        TransportSample, TransportStatsKind, TransportStatsProbe, Tunnel, TunnelError,
         framed::{FramedReader, FramedWriter},
         wrapper::TunnelWrapper,
     },
@@ -447,6 +447,22 @@ impl Drop for ConnWrapper {
     }
 }
 
+fn transport_stats_probe(connection: &Arc<ConnWrapper>) -> TransportStatsProbe {
+    let connection = Arc::downgrade(connection);
+    Arc::new(move || {
+        let connection = connection.upgrade()?;
+        let stats = connection.conn.stats();
+        Some(TransportSample {
+            kind: TransportStatsKind::Quic,
+            rtt_us: stats.path.rtt.as_micros().min(u32::MAX as u128) as u32,
+            bytes_received: Some(stats.udp_rx.bytes),
+            lost_packets: Some(stats.path.lost_packets),
+            sent_packets: Some(stats.path.sent_packets),
+            ..Default::default()
+        })
+    })
+}
+
 pub(crate) async fn upgrade_connected(
     connected: ConnectedUdpSession,
     remote_url: url::Url,
@@ -478,11 +494,15 @@ pub(crate) async fn upgrade_connected(
             super::build_url_from_socket_addr(&resolved_remote_addr.to_string(), "quic").into(),
         ),
     };
-    Ok(Box::new(TunnelWrapper::new(
-        FramedReader::new_with_associate_data(read, 4500, Some(Box::new(connection.clone()))),
-        FramedWriter::new_with_associate_data(write, Some(Box::new(connection))),
-        Some(info),
-    )))
+    let stats_probe = transport_stats_probe(&connection);
+    Ok(Box::new(
+        TunnelWrapper::new(
+            FramedReader::new_with_associate_data(read, 4500, Some(Box::new(connection.clone()))),
+            FramedWriter::new_with_associate_data(write, Some(Box::new(connection))),
+            Some(info),
+        )
+        .with_transport_stats_probe(stats_probe),
+    ))
 }
 
 struct PendingQuicSessionTunnel {
@@ -523,11 +543,15 @@ async fn finish_quic_session_tunnel(
         remote_addr: Some(remote_url.clone().into()),
         resolved_remote_addr: Some(remote_url.into()),
     };
-    Ok(Box::new(TunnelWrapper::new(
-        FramedReader::new_with_associate_data(read, 2000, Some(Box::new(connection.clone()))),
-        FramedWriter::new_with_associate_data(write, Some(Box::new(connection))),
-        Some(info),
-    )))
+    let stats_probe = transport_stats_probe(&connection);
+    Ok(Box::new(
+        TunnelWrapper::new(
+            FramedReader::new_with_associate_data(read, 2000, Some(Box::new(connection.clone()))),
+            FramedWriter::new_with_associate_data(write, Some(Box::new(connection))),
+            Some(info),
+        )
+        .with_transport_stats_probe(stats_probe),
+    ))
 }
 
 async fn run_quic_accepted_session(

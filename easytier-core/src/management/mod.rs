@@ -17,7 +17,9 @@ use crate::{
 };
 #[cfg(all(feature = "management", target_os = "wasi"))]
 use easytier_proto::api::config::ConfigRpcServer;
-use easytier_proto::api::instance::{ConnectorManageRpcServer, PeerManageRpcServer};
+use easytier_proto::api::instance::{
+    ConnectorManageRpcServer, LinkMonitorRpcServer, PeerManageRpcServer,
+};
 
 pub use crate::instance::manager::{
     ConfigFileControl, ConfigFilePermission, DaemonGuard, InstanceManager, ProcessRuntimeProvider,
@@ -64,6 +66,7 @@ pub fn register_read_only_management_rpc<F, H>(
 {
     let rpc = InstanceManagementRpc::<F>::new(manager);
     registry.register(PeerManageRpcServer::new(rpc.clone()), "");
+    registry.register(LinkMonitorRpcServer::new(rpc.clone()), "");
     registry.register(ConnectorManageRpcServer::new(rpc), "");
 }
 
@@ -76,6 +79,7 @@ pub(crate) fn register_bound_management_rpc<H>(
 {
     let rpc = instance_rpc::bound_rpc(instance);
     registry.register(PeerManageRpcServer::new(rpc.clone()), "");
+    registry.register(LinkMonitorRpcServer::new(rpc.clone()), "");
     registry.register(ConnectorManageRpcServer::new(rpc.clone()), "");
     #[cfg(feature = "management")]
     registry.register(ConfigRpcServer::new(rpc), "");

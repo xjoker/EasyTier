@@ -27,6 +27,9 @@ use crate::{
     tunnel::common::{BindDev, apply_socket_mark, bind},
 };
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod tcp_info;
+
 enum RuntimeTcpSocketInner {
     Tcp(TcpStream),
     #[cfg(unix)]
@@ -167,6 +170,14 @@ impl VirtualTcpSocket for RuntimeTcpSocket {
             )),
             #[cfg(feature = "faketcp")]
             RuntimeTcpSocketInner::FakeTcp(socket) => socket.peer_addr(),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn transport_stats_probe(&self) -> Option<easytier_core::tunnel::TransportStatsProbe> {
+        match &self.inner {
+            RuntimeTcpSocketInner::Tcp(stream) => tcp_info::probe(stream),
+            _ => None,
         }
     }
 
