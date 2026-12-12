@@ -18,7 +18,7 @@ const RAW_VERSION: &str = git_version::git_version!(
     fallback = env!("CARGO_PKG_VERSION")
 );
 
-pub const EASYTIER_VERSION: &str = {
+const DEV_VERSION: &str = {
     const VERSION_BYTES: [u8; RAW_VERSION.len()] = {
         let mut version = [0; RAW_VERSION.len()];
         version.copy_from_slice(RAW_VERSION.as_bytes());
@@ -37,4 +37,9 @@ pub const EASYTIER_VERSION: &str = {
         Ok(version) => version,
         Err(_) => panic!("version must be valid UTF-8"),
     }
+};
+
+pub const EASYTIER_VERSION: &str = match option_env!("EASYTIER_RELEASE_VERSION") {
+    Some(version) => version,
+    None => DEV_VERSION,
 };
