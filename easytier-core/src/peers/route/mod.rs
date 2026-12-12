@@ -170,6 +170,10 @@ pub trait Route {
 
     fn get_peer_groups(&self, peer_id: PeerId) -> Arc<Vec<String>>;
 
+    fn get_peer_node_zone(&self, _peer_id: PeerId) -> Option<String> {
+        None
+    }
+
     async fn refresh_acl_groups(&self) {}
 
     async fn get_peer_groups_by_ip(&self, ip: &std::net::IpAddr) -> Arc<Vec<String>> {

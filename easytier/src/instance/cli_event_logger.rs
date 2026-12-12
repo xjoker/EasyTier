@@ -83,15 +83,18 @@ fn log_event(instance_id: Uuid, event: GlobalCtxEvent) {
             );
         }
         GlobalCtxEvent::ListenerAddFailed(listener, msg) => {
+            let listener = easytier_core::config::redact_url_for_log(&listener);
             event!(warn, %listener, msg, "[{}] listener add failed", instance_id);
         }
         GlobalCtxEvent::ListenerAcceptFailed(listener, msg) => {
+            let listener = easytier_core::config::redact_url_for_log(&listener);
             event!(warn, %listener, msg, "[{}] listener accept failed", instance_id);
         }
         GlobalCtxEvent::ListenerAdded(listener) => {
             if listener.scheme() == "ring" {
                 return;
             }
+            let listener = easytier_core::config::redact_url_for_log(&listener);
             event!(
                 info,
                 %listener,
@@ -141,6 +144,7 @@ fn log_event(instance_id: Uuid, event: GlobalCtxEvent) {
             event!(error, %err, "[{}] tun device error", instance_id);
         }
         GlobalCtxEvent::Connecting(dst) => {
+            let dst = easytier_core::config::redact_url_for_log(&dst);
             event!(
                 debug,
                 category: "CONNECTION",

@@ -160,6 +160,13 @@ where
     if external_factory.is_some_and(|factory| factory.supports_scheme("unix")) {
         schemes = schemes.support("unix", ListenerKind::External);
     }
+    for scheme in ["ss2022", "vless"] {
+        if server_protocol.is_some_and(|protocol| protocol.supports_scheme(scheme))
+            && external_factory.is_some_and(|factory| factory.supports_scheme(scheme))
+        {
+            schemes = schemes.support(scheme, ListenerKind::External);
+        }
+    }
     schemes = schemes.disable_ipv6_shadow("faketcp");
 
     let plan = plan_listeners(config.request(self_id), &schemes);
@@ -350,16 +357,22 @@ fn should_add_ipv6_shadow_listener(
 
 fn ipv6_shadow_listener(url: &Url) -> Result<Url, String> {
     let mut ipv6_url = url.clone();
-    ipv6_url
-        .set_host(Some("[::]"))
-        .map_err(|_| format!("failed to set ipv6 host for listener: {url}"))?;
+    ipv6_url.set_host(Some("[::]")).map_err(|_| {
+        format!(
+            "failed to set ipv6 host for listener: {}",
+            crate::config::redact_url_for_log(url)
+        )
+    })?;
     Ok(ipv6_url)
 }
 
 fn unsupported_listener(url: &Url) -> ListenerPlanFailure {
     ListenerPlanFailure {
         url: url.clone(),
-        message: format!("failed to get listener by url: {url}, maybe not supported"),
+        message: format!(
+            "failed to get listener by url: {}, maybe not supported",
+            crate::config::redact_url_for_log(url)
+        ),
     }
 }
 

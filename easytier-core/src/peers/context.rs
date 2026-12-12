@@ -277,6 +277,7 @@ pub(crate) struct CorePeerContext {
     send_queue_slots: Arc<Semaphore>,
     peer_events: tokio::sync::broadcast::Sender<PeerContextEvent>,
     events: Arc<dyn CoreEventSink>,
+    node_zone: parking_lot::RwLock<Option<String>>,
 }
 
 impl CorePeerContext {
@@ -329,7 +330,16 @@ impl CorePeerContext {
             send_queue_slots: Arc::new(Semaphore::new(NETWORK_QUEUE_SLOTS)),
             peer_events: tokio::sync::broadcast::channel(PEER_EVENT_CAPACITY).0,
             events: adapters.events,
+            node_zone: parking_lot::RwLock::new(
+                crate::peers::path::zone::ZonePolicy::from_env()
+                    .local_zone()
+                    .map(str::to_owned),
+            ),
         }
+    }
+
+    pub(crate) fn set_node_zone(&self, zone: Option<String>) {
+        *self.node_zone.write() = zone.and_then(|z| crate::peers::path::zone::normalize_zone(&z));
     }
 
     fn snapshot(&self) -> Arc<PeerRuntimeSnapshot> {
@@ -621,6 +631,10 @@ pub(crate) trait PeerContext: Send + Sync {
         String::new()
     }
 
+    fn node_zone(&self) -> Option<String> {
+        None
+    }
+
     fn feature_flags(&self) -> PeerFeatureFlag {
         PeerFeatureFlag::default()
     }
@@ -854,6 +868,10 @@ impl PeerContext for CorePeerContext {
             .hostname
             .clone()
             .unwrap_or_default()
+    }
+
+    fn node_zone(&self) -> Option<String> {
+        self.node_zone.read().clone()
     }
 
     fn feature_flags(&self) -> PeerFeatureFlag {

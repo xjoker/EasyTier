@@ -50,6 +50,10 @@ message RoutePeerInfo {
 
   optional common.Ipv6Inet ipv6_public_addr_prefix = 22;
   optional common.Ipv6Inet ipv6_public_addr_lease = 24;
+
+  // High field number (>= 100) so stock upstream peers ignore it cleanly.
+  // Field 100 is used by route_peer_wire unknown-field unit tests as a synthetic varint tag.
+  optional string node_zone = 101;
 }
 
 message PeerIdVersion {

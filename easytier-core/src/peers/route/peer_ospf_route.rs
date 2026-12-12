@@ -803,6 +803,7 @@ fn new_route_peer_info_with_version(easytier_version: String) -> RoutePeerInfo {
         trusted_credential_pubkeys: Vec::new(),
         ipv6_public_addr_prefix: None,
         ipv6_public_addr_lease: None,
+        node_zone: None,
     }
 }
 
@@ -858,6 +859,7 @@ pub fn new_updated_self_route_peer_info(
         groups: context.peer_groups(my_peer_id),
 
         noise_static_pubkey,
+        node_zone: context.node_zone(),
 
         // Only admin nodes (holding network_secret) publish trusted credential pubkeys
         trusted_credential_pubkeys: if let Some(network_secret) =
@@ -4851,6 +4853,14 @@ impl Route for PeerRoute {
 
     fn get_peer_groups(&self, peer_id: PeerId) -> Arc<Vec<String>> {
         self.service_impl.get_peer_groups(peer_id)
+    }
+
+    fn get_peer_node_zone(&self, peer_id: PeerId) -> Option<String> {
+        self.service_impl
+            .route_table
+            .get_peer_info(peer_id)
+            .and_then(|info| info.node_zone)
+            .and_then(|z| crate::peers::path::zone::normalize_zone(&z))
     }
 
     async fn refresh_acl_groups(&self) {

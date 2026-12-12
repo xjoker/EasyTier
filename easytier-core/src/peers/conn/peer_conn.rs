@@ -728,6 +728,17 @@ impl PeerConn {
             .pinned_remote_static_pubkey(self.tunnel_info.as_ref())
     }
 
+    fn is_datagram_tunnel(&self) -> bool {
+        self.tunnel_info.as_ref().is_some_and(|info| {
+            let base = info
+                .tunnel_type
+                .rsplit('-')
+                .next()
+                .unwrap_or(&info.tunnel_type);
+            matches!(base, "udp" | "wg" | "quic" | "faketcp")
+        })
+    }
+
     async fn send_noise_msg<Msg: prost::Message>(
         &self,
         pb: Msg,
@@ -750,7 +761,11 @@ impl PeerConn {
             .map_err(|e| Error::WaitRespError(format!("noise write msg1 failed: {e:?}")))?;
         let mut pkt = ZCPacket::new_with_payload(&msg[..msg_len]);
         pkt.fill_peer_manager_hdr(self.my_peer_id, remote_peer_id, packet_type as u8);
-        let chunks = chunk_handshake_packet(pkt, DEFAULT_HANDSHAKE_CHUNK_PAYLOAD);
+        let chunks = if self.is_datagram_tunnel() {
+            chunk_handshake_packet(pkt, DEFAULT_HANDSHAKE_CHUNK_PAYLOAD)
+        } else {
+            vec![pkt]
+        };
         for chunk in chunks {
             let pkt_len = chunk.buf_len() as u64;
             self.sink.send(chunk).await?;

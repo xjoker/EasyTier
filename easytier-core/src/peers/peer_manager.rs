@@ -1168,6 +1168,8 @@ impl PeerManagerCore {
     }
 
     pub fn set_zone_policy(&self, policy: crate::peers::path::zone::ZonePolicy) {
+        self.context
+            .set_node_zone(policy.local_zone().map(str::to_owned));
         *self.zone_policy.write() = policy;
     }
 
@@ -1182,6 +1184,9 @@ impl PeerManagerCore {
     pub fn peer_zone(&self, peer_id: PeerId, hostname_hint: Option<&str>) -> Option<String> {
         if let Some(z) = self.peer_zones.get(&peer_id) {
             return Some(z.value().clone());
+        }
+        if let Some(z) = self.route.get_peer_node_zone(peer_id) {
+            return Some(z);
         }
         hostname_hint.and_then(crate::peers::path::zone::extract_zone_from_hostname)
     }
@@ -5307,5 +5312,104 @@ mod tests {
             ),
             Some(30)
         );
+    }
+
+    #[tokio::test]
+    async fn ospf_node_zone_propagates_and_blocks_cross_zone_p2p_for_plain_hostnames() {
+        use crate::peers::path::zone::ZonePolicy;
+        use crate::peers::route::peer_ospf_route::new_updated_self_route_peer_info;
+        use crate::proto::peer_rpc::RoutePeerInfo;
+        use prost::Message as _;
+
+        let runtime = portable_runtime_config("zone-net");
+        let core = build_portable_for_test(runtime).unwrap();
+        core.set_zone_policy(ZonePolicy::new(Some("cn"), ["cn"], false));
+
+        // 1. Local RoutePeerInfo must advertise `node_zone = Some("cn")` on field 101
+        //    and survive protobuf wire round-trip.
+        let self_info =
+            new_updated_self_route_peer_info(core.my_peer_id(), 1, core.context.as_ref(), None);
+        assert_eq!(self_info.node_zone.as_deref(), Some("cn"));
+        let decoded = RoutePeerInfo::decode(self_info.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded.node_zone.as_deref(), Some("cn"));
+
+        // 2. Wire a Route exposing remote `RoutePeerInfo.node_zone` for plain hostnames.
+        struct ZoneRoute {
+            zones: std::collections::HashMap<PeerId, String>,
+        }
+
+        #[async_trait::async_trait]
+        impl Route for ZoneRoute {
+            async fn open(
+                &self,
+                _interface: crate::peers::route::RouteInterfaceBox,
+            ) -> Result<u8, ()> {
+                Ok(0)
+            }
+            async fn close(&self) {}
+            async fn get_next_hop(&self, _peer_id: PeerId) -> Option<PeerId> {
+                None
+            }
+            async fn list_routes(&self) -> Vec<crate::proto::core_peer::peer::Route> {
+                Vec::new()
+            }
+            async fn list_proxy_cidrs(&self) -> std::collections::BTreeSet<cidr::Ipv4Cidr> {
+                Default::default()
+            }
+            async fn list_proxy_cidrs_v6(&self) -> std::collections::BTreeSet<cidr::Ipv6Cidr> {
+                Default::default()
+            }
+            async fn get_peer_info(&self, peer_id: PeerId) -> Option<RoutePeerInfo> {
+                self.zones.get(&peer_id).map(|z| RoutePeerInfo {
+                    peer_id,
+                    hostname: Some(format!("peer-{peer_id}")),
+                    node_zone: Some(z.clone()),
+                    ..Default::default()
+                })
+            }
+            async fn get_peer_info_last_update_time(&self) -> quanta::Instant {
+                quanta::Instant::now()
+            }
+            fn get_peer_groups(&self, _peer_id: PeerId) -> Arc<Vec<String>> {
+                Arc::new(Vec::new())
+            }
+            fn get_peer_node_zone(&self, peer_id: PeerId) -> Option<String> {
+                self.zones.get(&peer_id).cloned()
+            }
+        }
+
+        let hk_peer_id = 1001;
+        let cn_peer_id = 1002;
+        let border_peer_id = 1003;
+        let zone_route = Arc::new(ZoneRoute {
+            zones: std::collections::HashMap::from([
+                (hk_peer_id, "hk".to_owned()),
+                (cn_peer_id, "cn".to_owned()),
+                (border_peer_id, "border-hk".to_owned()),
+            ]),
+        });
+        let mut core_with_route = build_portable_for_test(portable_runtime_config("zone-net-2")).unwrap();
+        core_with_route.route = zone_route;
+        core_with_route.set_zone_policy(ZonePolicy::new(Some("cn"), ["cn"], false));
+
+        // Plain hostname "hk-1" (no `[zone:hk]` suffix) resolves to `Some("hk")` from OSPF wire
+        // and is blocked from direct `cn <-> hk` auto-P2P even with `fail_closed = false`.
+        assert_eq!(
+            core_with_route.peer_zone(hk_peer_id, Some("hk-1")),
+            Some("hk".to_owned())
+        );
+        assert!(!core_with_route.can_auto_p2p_with_peer(hk_peer_id, Some("hk-1")));
+        assert!(!core_with_route.can_auto_p2p_with_peer(hk_peer_id, None));
+
+        // Same-zone `cn-b` and border gateway `ix-hk` remain allowed.
+        assert_eq!(
+            core_with_route.peer_zone(cn_peer_id, Some("cn-b")),
+            Some("cn".to_owned())
+        );
+        assert!(core_with_route.can_auto_p2p_with_peer(cn_peer_id, Some("cn-b")));
+        assert!(core_with_route.can_auto_p2p_with_peer(border_peer_id, Some("ix-hk")));
+
+        core.clear_resources().await;
+        core_with_route.clear_resources().await;
     }
 }
