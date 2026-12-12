@@ -143,6 +143,8 @@ impl PeerRuntimeSnapshot {
             need_p2p: flags.need_p2p,
             disable_p2p: flags.disable_p2p,
             avoid_relay_data: flags.disable_relay_data,
+            support_pqc_mlkem768: crate::tunnel::pqc::PqcPolicy::parse(&flags.pqc_policy)
+                .is_enabled(),
             ..Default::default()
         };
         let peer_policy = PeerPolicyConfig {

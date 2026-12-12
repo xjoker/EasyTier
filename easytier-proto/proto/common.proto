@@ -92,6 +92,9 @@ message Flags {
   bool enable_udp_fec = 45 [(easytier.flag) = { default: "false" }];
   bool enable_udp_fec_kcp = 46 [(easytier.flag) = { default: "false" }];
   bool enable_udp_fec_quic = 47 [(easytier.flag) = { default: "false" }];
+
+  // Post-quantum hybrid handshake policy: "hybrid_prefer" (default) | "strict" | "off"
+  string pqc_policy = 100 [(easytier.flag) = { default: "hybrid_prefer" }];
 }
 
 
@@ -263,6 +266,7 @@ message PeerFeatureFlag {
   bool need_p2p = 9;
   bool disable_p2p = 10;
   bool ipv6_public_addr_provider = 11;
+  bool support_pqc_mlkem768 = 100;
 }
 
 enum SocketType {

@@ -110,6 +110,7 @@ pub enum PacketType {
     NoiseHandshakeMsg3 = 15,
     RelayHandshake = 20,
     RelayHandshakeAck = 21,
+    HandshakeChunk = 22,
 
     // used internally,
     DataWithKcpSrcModified = 18,

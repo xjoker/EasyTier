@@ -95,8 +95,18 @@ async fn peer_conn_handshake_over_memory_tunnel() {
     server_ret.unwrap();
     assert_eq!(client.get_peer_id(), 2);
     assert_eq!(server.get_peer_id(), 1);
-    assert_eq!(client.get_conn_info().features, ["liveness-echo-v1"]);
-    assert_eq!(server.get_conn_info().features, ["liveness-echo-v1"]);
+    assert!(
+        client
+            .get_conn_info()
+            .features
+            .contains(&"liveness-echo-v1".to_owned())
+    );
+    assert!(
+        server
+            .get_conn_info()
+            .features
+            .contains(&"liveness-echo-v1".to_owned())
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -359,8 +369,18 @@ async fn peer_conn_noise_handshake_advertises_liveness_echo() {
 
     client_ret.unwrap();
     server_ret.unwrap();
-    assert_eq!(client.get_conn_info().features, ["liveness-echo-v1"]);
-    assert_eq!(server.get_conn_info().features, ["liveness-echo-v1"]);
+    assert!(
+        client
+            .get_conn_info()
+            .features
+            .contains(&"liveness-echo-v1".to_owned())
+    );
+    assert!(
+        server
+            .get_conn_info()
+            .features
+            .contains(&"liveness-echo-v1".to_owned())
+    );
 }
 
 #[tokio::test]
@@ -469,7 +489,17 @@ impl NoiseTestPeer {
         &mut self,
         packet_type: PacketType,
     ) -> (Msg, PeerId) {
-        let packet = self.stream.next().await.unwrap().unwrap();
+        let mut assembler = crate::tunnel::pqc::HandshakeChunkAssembler::new();
+        let packet = loop {
+            let pkt = self.stream.next().await.unwrap().unwrap();
+            if pkt.peer_manager_header().unwrap().packet_type == PacketType::HandshakeChunk as u8 {
+                if let Some(reassembled) = assembler.push(&pkt).unwrap() {
+                    break reassembled;
+                }
+                continue;
+            }
+            break pkt;
+        };
         assert_eq!(
             packet.peer_manager_header().unwrap().packet_type,
             packet_type as u8

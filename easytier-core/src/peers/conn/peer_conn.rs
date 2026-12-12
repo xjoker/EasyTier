@@ -58,6 +58,11 @@ use crate::{
         Tunnel, TunnelError, ZCPacketStream,
         filter::{StatsRecorderTunnelFilter, TunnelFilter, TunnelFilterChain, TunnelWithFilter},
         mpsc::{MpscTunnel, MpscTunnelSender, is_heartbeat},
+        pqc::{
+            DEFAULT_HANDSHAKE_CHUNK_PAYLOAD, HandshakeChunkAssembler, MlKem768Keypair,
+            PQC_FEATURE_MLKEM768_V1, PqcPolicy, chunk_handshake_packet, derive_hybrid_root_key,
+            encapsulate as pqc_encapsulate,
+        },
         stats::{Throughput, WindowLatency},
     },
 };
@@ -130,6 +135,7 @@ impl PeerSessionTunnelFilter {
             || hdr.packet_type == PacketType::NoiseHandshakeMsg3 as u8
             || hdr.packet_type == PacketType::RelayHandshake as u8
             || hdr.packet_type == PacketType::RelayHandshakeAck as u8
+            || hdr.packet_type == PacketType::HandshakeChunk as u8
             || hdr.packet_type == PacketType::Ping as u8
             || hdr.packet_type == PacketType::Pong as u8
     }
@@ -430,8 +436,21 @@ impl PeerConn {
         }
     }
 
+    fn pqc_policy(&self) -> PqcPolicy {
+        PqcPolicy::parse(&self.context.flags().pqc_policy)
+    }
+
+    pub fn is_pqc_session(&self) -> bool {
+        self.noise_handshake_result
+            .as_ref()
+            .is_some_and(|r| r.session.is_pqc())
+    }
+
     fn local_features(&self) -> Vec<String> {
         let mut features = vec![LIVENESS_ECHO_FEATURE.to_owned()];
+        if self.is_secure_mode_enabled() && self.pqc_policy().is_enabled() {
+            features.push(PQC_FEATURE_MLKEM768_V1.to_owned());
+        }
         if let Some(fec) = &self.fec {
             features.extend_from_slice(fec.local_features());
         }
@@ -643,6 +662,7 @@ impl PeerConn {
     ) -> Result<ZCPacket, Error> {
         let mut locked = self.recv.lock().await;
         let recv = locked.as_mut().unwrap();
+        let mut chunk_assembler = HandshakeChunkAssembler::new();
 
         loop {
             let Some(ret) = recv.next().await else {
@@ -658,6 +678,24 @@ impl PeerConn {
                         e
                     )));
                 }
+            };
+
+            let Some(peer_mgr_hdr) = pkt.peer_manager_header() else {
+                continue;
+            };
+
+            let pkt = if peer_mgr_hdr.packet_type == PacketType::HandshakeChunk as u8 {
+                match chunk_assembler.push(&pkt) {
+                    Ok(Some(reassembled)) => reassembled,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        return Err(Error::WaitRespError(format!(
+                            "handshake chunk reassembly failed: {e:?}"
+                        )));
+                    }
+                }
+            } else {
+                pkt
             };
 
             let Some(peer_mgr_hdr) = pkt.peer_manager_header() else {
@@ -712,9 +750,12 @@ impl PeerConn {
             .map_err(|e| Error::WaitRespError(format!("noise write msg1 failed: {e:?}")))?;
         let mut pkt = ZCPacket::new_with_payload(&msg[..msg_len]);
         pkt.fill_peer_manager_hdr(self.my_peer_id, remote_peer_id, packet_type as u8);
-        let pkt_len = pkt.buf_len() as u64;
-        self.sink.send(pkt).await?;
-        self.record_control_tx(metric_network_name, pkt_len);
+        let chunks = chunk_handshake_packet(pkt, DEFAULT_HANDSHAKE_CHUNK_PAYLOAD);
+        for chunk in chunks {
+            let pkt_len = chunk.buf_len() as u64;
+            self.sink.send(chunk).await?;
+            self.record_control_tx(metric_network_name, pkt_len);
+        }
         Ok(())
     }
 
@@ -838,6 +879,9 @@ impl PeerConn {
             })
             .map(|s| s.session_generation());
 
+        let pqc_policy = self.pqc_policy();
+        let mlkem_kp = pqc_policy.is_enabled().then(MlKem768Keypair::generate);
+
         let a_conn_id = uuid::Uuid::new_v4();
         let msg1_pb = PeerConnNoiseMsg1Pb {
             version: VERSION,
@@ -846,6 +890,9 @@ impl PeerConn {
             a_conn_id: Some(a_conn_id.into()),
             client_encryption_algorithm: self.my_encrypt_algo.clone(),
             features: self.local_features(),
+            mlkem768_ek: mlkem_kp
+                .as_ref()
+                .map(|kp| kp.encapsulation_key_bytes().to_vec()),
         };
 
         let mut hs = builder
@@ -958,7 +1005,7 @@ impl PeerConn {
         );
 
         let algo = self.context.flags().encryption_algorithm.clone();
-        let root_key = msg2_pb
+        let base_root_key = msg2_pb
             .root_key_32
             .as_deref()
             .filter(|v| v.len() == 32)
@@ -967,21 +1014,57 @@ impl PeerConn {
                 key.copy_from_slice(v);
                 key
             });
+
+        let (root_key, handshake_is_pqc) = match (&mlkem_kp, msg2_pb.mlkem768_ct.as_deref()) {
+            (Some(kp), Some(ct_bytes)) => {
+                let ss_pq = kp.decapsulate(ct_bytes).map_err(|e| {
+                    Error::WaitRespError(format!("mlkem768 decapsulate failed: {e:?}"))
+                })?;
+                let derived = base_root_key.map(|base_rk| {
+                    derive_hybrid_root_key(
+                        &base_rk,
+                        &ss_pq,
+                        kp.encapsulation_key_bytes(),
+                        ct_bytes,
+                        &server_handshake_hash,
+                        &[0u8; 32],
+                    )
+                });
+                (derived, true)
+            }
+            (None, Some(_)) => {
+                return Err(Error::WaitRespError(
+                    "unexpected mlkem768_ct from responder when PQC is off".to_owned(),
+                ));
+            }
+            (_, None) => {
+                if pqc_policy.is_strict() {
+                    return Err(Error::WaitRespError(
+                        "pqc_policy=strict rejected classical responder".to_owned(),
+                    ));
+                }
+                (base_root_key, false)
+            }
+        };
+
         let session_action = match action {
             PeerConnSessionActionPb::Join => PeerSessionAction::Join,
             PeerConnSessionActionPb::Sync => PeerSessionAction::Sync,
             PeerConnSessionActionPb::Create => PeerSessionAction::Create,
         };
-        let session = self.get_peer_session_store().apply_initiator_action(
-            &SessionKey::new(network.network_name.clone(), remote_peer_id),
-            session_action,
-            msg2_pb.b_session_generation,
-            root_key,
-            msg2_pb.initial_epoch,
-            algo,
-            msg2_pb.server_encryption_algorithm.clone(),
-            remote_static_key,
-        )?;
+        let session = self
+            .get_peer_session_store()
+            .apply_initiator_action_with_pqc(
+                &SessionKey::new(network.network_name.clone(), remote_peer_id),
+                session_action,
+                msg2_pb.b_session_generation,
+                root_key,
+                msg2_pb.initial_epoch,
+                algo,
+                msg2_pb.server_encryption_algorithm.clone(),
+                remote_static_key,
+                handshake_is_pqc,
+            )?;
 
         Ok(NoiseHandshakeResult {
             peer_id: remote_peer_id,
@@ -1025,9 +1108,9 @@ impl PeerConn {
         MsgT: prost::Message + Default,
     {
         tracing::info!(
-            "decode_handshake_message: {:?}, expected_pkt_type: {:?}",
-            pkt,
-            expected_pkt_type
+            expected_pkt_type = ?expected_pkt_type,
+            payload_len = pkt.payload().len(),
+            "decode_handshake_message"
         );
         let Some(hdr) = pkt.peer_manager_header() else {
             return Err(Error::WaitRespError(
@@ -1121,13 +1204,54 @@ impl PeerConn {
             (2, None)
         };
 
+        let handshake_hash_after_msg1 = hs.get_handshake_hash().to_vec();
+        let pqc_policy = self.pqc_policy();
+        let pqc_encaps = match msg1_pb.mlkem768_ek.as_deref() {
+            Some(ek_bytes) if pqc_policy.is_enabled() => {
+                let (ct, ss_pq) = pqc_encapsulate(ek_bytes).map_err(|e| {
+                    Error::WaitRespError(format!("mlkem768 encapsulate failed: {e:?}"))
+                })?;
+                Some((ek_bytes, ct, ss_pq))
+            }
+            _ => {
+                if pqc_policy.is_strict() {
+                    return Err(Error::WaitRespError(
+                        "pqc_policy=strict rejected classical initiator".to_owned(),
+                    ));
+                }
+                None
+            }
+        };
+        let handshake_is_pqc = pqc_encaps.is_some();
+
         let algo = self.context.flags().encryption_algorithm.clone();
-        let pending_session = self.get_peer_session_store().prepare_responder_session(
-            &SessionKey::new(remote_network_name.clone(), remote_peer_id),
-            msg1_pb.a_session_generation,
-            algo.clone(),
-            msg1_pb.client_encryption_algorithm.clone(),
-        )?;
+        let mut pending_session = self
+            .get_peer_session_store()
+            .prepare_responder_session_with_pqc(
+                &SessionKey::new(remote_network_name.clone(), remote_peer_id),
+                msg1_pb.a_session_generation,
+                algo.clone(),
+                msg1_pb.client_encryption_algorithm.clone(),
+                handshake_is_pqc,
+            )?;
+
+        let wire_root_key = pending_session.root_key;
+        let mlkem768_ct = if let Some((ek_bytes, ct, ss_pq)) = pqc_encaps {
+            if let Some(base_rk) = wire_root_key {
+                let hybrid_rk = derive_hybrid_root_key(
+                    &base_rk,
+                    &ss_pq,
+                    ek_bytes,
+                    &ct,
+                    &handshake_hash_after_msg1,
+                    &[0u8; 32],
+                );
+                pending_session.apply_hybrid_root_key(hybrid_rk);
+            }
+            Some(ct)
+        } else {
+            None
+        };
 
         let b_conn_id = uuid::Uuid::new_v4();
         let msg2_pb = PeerConnNoiseMsg2Pb {
@@ -1139,13 +1263,14 @@ impl PeerConn {
                 PeerSessionAction::Create => PeerConnSessionActionPb::Create as i32,
             },
             b_session_generation: pending_session.session_generation,
-            root_key_32: pending_session.root_key.map(|k| k.to_vec()),
+            root_key_32: wire_root_key.map(|k| k.to_vec()),
             initial_epoch: pending_session.initial_epoch,
             b_conn_id: Some(b_conn_id.into()),
             a_conn_id_echo: msg1_pb.a_conn_id,
             secret_proof_32,
             server_encryption_algorithm: algo,
             features: self.local_features(),
+            mlkem768_ct,
         };
         self.send_noise_msg(
             msg2_pb,
@@ -1965,6 +2090,203 @@ mod tests {
                 "{origin:?}",
             );
             assert_eq!(conn.is_attached(), origin == PeerConnectionOrigin::Attached);
+        }
+    }
+
+    struct PqcTestPeerContext {
+        inner: NoopPeerContext,
+        flags: crate::proto::common::Flags,
+    }
+
+    impl crate::peers::context::PeerContext for PqcTestPeerContext {
+        fn network_identity(&self) -> NetworkIdentity {
+            self.inner.network_identity()
+        }
+
+        fn secure_mode(&self) -> Option<SecureModeConfig> {
+            self.inner.secure_mode()
+        }
+
+        fn secret_proof(&self, handshake_hash: &[u8]) -> Option<hmac::Hmac<sha2::Sha256>> {
+            self.inner.secret_proof(handshake_hash)
+        }
+
+        fn flags(&self) -> crate::proto::common::Flags {
+            self.flags.clone()
+        }
+    }
+
+    fn pqc_test_context(seed: u8, pqc_policy: &str) -> ArcPeerContext {
+        let private = x25519_dalek::StaticSecret::from([seed; 32]);
+        let public = x25519_dalek::PublicKey::from(&private);
+        let inner = NoopPeerContext::new(NetworkIdentity {
+            network_name: "pqc-net".to_owned(),
+            network_secret: Some("pqc-secret".to_owned()),
+            network_secret_digest: None,
+        })
+        .with_secure_mode(SecureModeConfig {
+            enabled: true,
+            local_private_key: Some(BASE64_STANDARD.encode(private.as_bytes())),
+            local_public_key: Some(BASE64_STANDARD.encode(public.as_bytes())),
+        });
+        Arc::new(PqcTestPeerContext {
+            inner,
+            flags: crate::proto::common::Flags {
+                encryption_algorithm: "aes-gcm".to_owned(),
+                pqc_policy: pqc_policy.to_owned(),
+                ..Default::default()
+            },
+        })
+    }
+
+    async fn run_peer_conn_handshake(
+        client_policy: &str,
+        server_policy: &str,
+        client_store: Arc<PeerSessionStore>,
+        server_store: Arc<PeerSessionStore>,
+        peer_id_hint: Option<PeerId>,
+    ) -> Result<(PeerConn, PeerConn), Error> {
+        let (t_client, t_server) = create_ring_tunnel_pair();
+        let mut client = PeerConn::new_with_peer_id_hint_and_origin(
+            10,
+            pqc_test_context(11, client_policy),
+            t_client,
+            peer_id_hint,
+            client_store,
+            PeerConnectionOrigin::Direct,
+        );
+        let mut server = PeerConn::new_with_peer_id_hint_and_origin(
+            20,
+            pqc_test_context(22, server_policy),
+            t_server,
+            None,
+            server_store,
+            PeerConnectionOrigin::Listener,
+        );
+
+        let (c_res, s_res) = tokio::join!(
+            client.do_handshake_as_client(),
+            server.do_handshake_as_server_ext(|_, _| Ok(())),
+        );
+        c_res?;
+        s_res?;
+        Ok((client, server))
+    }
+
+    #[tokio::test]
+    async fn pqc_peer_conn_hybrid_fallback_strict_and_relay_handoff() {
+        // 1. Fork <-> Fork hybrid PQC handshake over PeerConn (Noise_XX) with micro-chunking.
+        let c_store = Arc::new(PeerSessionStore::new());
+        let s_store = Arc::new(PeerSessionStore::new());
+        let (client, server) = run_peer_conn_handshake(
+            "hybrid_prefer",
+            "hybrid_prefer",
+            c_store.clone(),
+            s_store.clone(),
+            None,
+        )
+        .await
+        .expect("hybrid_prefer <-> hybrid_prefer handshake must succeed");
+        assert!(client.is_pqc_session());
+        assert!(server.is_pqc_session());
+        assert!(
+            client
+                .get_conn_info()
+                .features
+                .contains(&PQC_FEATURE_MLKEM768_V1.to_owned())
+        );
+
+        let key_c = SessionKey::new("pqc-net".to_owned(), 20);
+        let key_s = SessionKey::new("pqc-net".to_owned(), 10);
+        let sess_c = c_store.get(&key_c).unwrap();
+        let sess_s = s_store.get(&key_s).unwrap();
+        assert_eq!(sess_c.root_key(), sess_s.root_key());
+
+        let mut pkt = ZCPacket::new_with_payload(b"hello-pqc-peerconn");
+        pkt.fill_peer_manager_hdr(10, 20, PacketType::Data as u8);
+        sess_c.encrypt_payload(10, 20, &mut pkt).unwrap();
+        sess_s.decrypt_payload(10, 20, &mut pkt).unwrap();
+        assert_eq!(pkt.payload(), b"hello-pqc-peerconn");
+
+        // 2. Relay -> Direct P2P handoff (with peer_id_hint -> Join, and without hint -> Sync + SyncRxGrace)
+        // preserving PQ session with zero drops.
+        let mut inflight_over_relay = ZCPacket::new_with_payload(b"inflight-relay-pqc");
+        inflight_over_relay.fill_peer_manager_hdr(10, 20, PacketType::Data as u8);
+        sess_c
+            .encrypt_payload(10, 20, &mut inflight_over_relay)
+            .unwrap();
+
+        let (c_join, s_join) = run_peer_conn_handshake(
+            "hybrid_prefer",
+            "hybrid_prefer",
+            c_store.clone(),
+            s_store.clone(),
+            Some(20),
+        )
+        .await
+        .expect("PQC Join handoff must succeed");
+        assert!(c_join.is_pqc_session());
+        assert!(s_join.is_pqc_session());
+
+        let (c_sync, s_sync) = run_peer_conn_handshake(
+            "hybrid_prefer",
+            "hybrid_prefer",
+            c_store.clone(),
+            s_store.clone(),
+            None,
+        )
+        .await
+        .expect("PQC Sync handoff must succeed");
+        assert!(c_sync.is_pqc_session());
+        assert!(s_sync.is_pqc_session());
+        // In-flight relay packet encrypted before Sync still decrypts via SyncRxGrace!
+        s_store
+            .get(&key_s)
+            .unwrap()
+            .decrypt_payload(10, 20, &mut inflight_over_relay)
+            .expect("in-flight packet before PQC Sync must decrypt with zero drops");
+        assert_eq!(inflight_over_relay.payload(), b"inflight-relay-pqc");
+
+        // 3. Sticky is_pqc: classical ("off") PeerConn must be rejected against existing PQ session!
+        let downgrade = run_peer_conn_handshake(
+            "off",
+            "hybrid_prefer",
+            Arc::new(PeerSessionStore::new()),
+            s_store.clone(),
+            None,
+        )
+        .await;
+        assert!(
+            downgrade.is_err(),
+            "classical handshake against existing PQC session must fail"
+        );
+
+        // 4. Fork (hybrid_prefer) <-> Classical (off) fallback interop (fresh stores).
+        for (cp, sp) in [("hybrid_prefer", "off"), ("off", "hybrid_prefer")] {
+            let cs = Arc::new(PeerSessionStore::new());
+            let ss = Arc::new(PeerSessionStore::new());
+            let (c, s) = run_peer_conn_handshake(cp, sp, cs.clone(), ss.clone(), None)
+                .await
+                .expect("hybrid_prefer <-> off must fall back cleanly to classical");
+            assert!(!c.is_pqc_session());
+            assert!(!s.is_pqc_session());
+            assert_eq!(
+                cs.get(&key_c).unwrap().root_key(),
+                ss.get(&key_s).unwrap().root_key()
+            );
+        }
+
+        // 5. strict rejects classical in both directions.
+        for (cp, sp) in [("strict", "off"), ("off", "strict")] {
+            let res = run_peer_conn_handshake(
+                cp,
+                sp,
+                Arc::new(PeerSessionStore::new()),
+                Arc::new(PeerSessionStore::new()),
+                None,
+            )
+            .await;
+            assert!(res.is_err(), "strict policy ({cp} <-> {sp}) must reject classical");
         }
     }
 }
