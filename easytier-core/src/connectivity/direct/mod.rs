@@ -16,7 +16,8 @@ use url::{Host, Url};
 use crate::{
     config::PeerId,
     connectivity::hole_punch::policy::{
-        should_background_p2p_with_peer_in_zone, should_try_p2p_with_peer_in_zone,
+        should_background_p2p_with_peer, should_background_p2p_with_peer_in_zone,
+        should_try_p2p_with_peer, should_try_p2p_with_peer_in_zone,
     },
     connectivity::stun::{StunInfoProvider, StunSocketMapper},
     connectivity::{
@@ -65,6 +66,7 @@ mod udp;
 const DIRECT_CONNECTOR_BLACKLIST_TIMEOUT: Duration = Duration::from_secs(300);
 const INVALID_SERVICE_BLACKLIST_TIMEOUT: Duration = Duration::from_secs(3600);
 const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const ZONE_PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const DIRECT_CONNECT_FALLBACK_DELAY: Duration = Duration::from_millis(200);
 const DIRECT_TASK_LOOP_INTERVAL_MS: u64 = 5000;
 const MAX_IPV6_HOLE_PUNCH_CONNECTOR_ADDRS: usize = 16;
@@ -94,6 +96,12 @@ pub trait DirectConnectorHost: ManualConnectorHost {
         context: SocketContext,
     ) -> Option<PreferredIpv6Source> {
         self.preferred_ipv6_source(ip, context).await
+    }
+
+    /// Returns `true` when the host has an outbound `[[zone_proxy]]` pool configured
+    /// for `remote_zone` (exact match or wildcard fallback).
+    fn has_zone_proxy_for(&self, _remote_zone: &str) -> bool {
+        false
     }
 }
 
@@ -357,8 +365,25 @@ where
                     Some(route.peer_id),
                     remote_zone.as_deref(),
                 ) && data.peer_manager.has_recent_traffic(route.peer_id, now);
+                let zone_proxy_allowed = !zone_policy
+                    .can_auto_p2p(Some(route.peer_id), remote_zone.as_deref())
+                    && remote_zone
+                        .as_deref()
+                        .is_some_and(|z| data.host.has_zone_proxy_for(z))
+                    && (should_background_p2p_with_peer(
+                        route.feature_flag.as_ref(),
+                        data.options.allow_public_server,
+                        policy.lazy_p2p,
+                        policy.disable_p2p,
+                        policy.need_p2p,
+                    ) || (should_try_p2p_with_peer(
+                        route.feature_flag.as_ref(),
+                        data.options.allow_public_server,
+                        policy.disable_p2p,
+                        policy.need_p2p,
+                    ) && data.peer_manager.has_recent_traffic(route.peer_id, now)));
                 route.peer_id != my_peer_id
-                    && (static_allowed || dynamic_allowed)
+                    && (static_allowed || dynamic_allowed || zone_proxy_allowed)
                     && !data.peer_manager.has_directly_connected_conn(route.peer_id)
                     && !data.peer_blacklist.contains(&route.peer_id)
             })
@@ -386,9 +411,15 @@ where
         let mut attempt = 0usize;
 
         loop {
-            if !self.peer_manager.can_auto_p2p_with_peer(dst_peer_id, None) {
+            let proxy_zone = if self.peer_manager.can_auto_p2p_with_peer(dst_peer_id, None) {
+                None
+            } else if let Some(remote_zone) = self.peer_manager.peer_zone(dst_peer_id, None)
+                && self.host.has_zone_proxy_for(&remote_zone)
+            {
+                Some(remote_zone)
+            } else {
                 anyhow::bail!("peer {dst_peer_id} is blocked by cross-zone hard gate");
-            }
+            };
             if self.peer_blacklist.contains(&dst_peer_id) {
                 anyhow::bail!("peer {dst_peer_id} is blacklisted");
             }
@@ -421,9 +452,9 @@ where
                 Err(error) => return Err(error.into()),
             };
 
-            tracing::info!(?ip_list, dst_peer_id, "got direct-connect IP list");
+            tracing::info!(?ip_list, dst_peer_id, ?proxy_zone, "got direct-connect IP list");
             let result = self
-                .try_direct_connect_with_ip_list(dst_peer_id, ip_list)
+                .try_direct_connect_with_ip_list_for_zone(dst_peer_id, ip_list, proxy_zone.as_deref())
                 .await;
             tracing::info!(?result, dst_peer_id, "direct-connect attempt returned");
             if self.peer_manager.has_directly_connected_conn(dst_peer_id) {
@@ -432,10 +463,21 @@ where
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn try_direct_connect_with_ip_list(
         self: &Arc<Self>,
         dst_peer_id: PeerId,
         ip_list: GetIpListResponse,
+    ) -> anyhow::Result<()> {
+        self.try_direct_connect_with_ip_list_for_zone(dst_peer_id, ip_list, None)
+            .await
+    }
+
+    async fn try_direct_connect_with_ip_list_for_zone(
+        self: &Arc<Self>,
+        dst_peer_id: PeerId,
+        ip_list: GetIpListResponse,
+        proxy_zone: Option<&str>,
     ) -> anyhow::Result<()> {
         let mut available_listeners = ip_list
             .listeners
@@ -443,6 +485,9 @@ where
             .into_iter()
             .map(Into::<Url>::into)
             .filter(|listener| listener.scheme() != "ring")
+            .filter(|listener| {
+                proxy_zone.is_none() || matches!(listener.scheme(), "tcp" | "ws" | "wss")
+            })
             .filter(|listener| {
                 mapped_listener_port(listener).is_some() && listener.host().is_some()
             })
@@ -495,6 +540,11 @@ where
                 self.collect_direct_connect_candidates(&ip_list, &listener, &mut candidates)
                     .await;
             }
+            if let Some(zone) = proxy_zone {
+                for url in &mut candidates {
+                    *url = rewrite_url_for_zone_proxy(url, zone);
+                }
+            }
             self.listener_blacklist.cleanup();
             let prefer_interface = candidates.iter().any(|url| {
                 is_interface_candidate(url, &interface_ipv4s)
@@ -519,8 +569,13 @@ where
                     break;
                 }
                 let mut candidates = Vec::new();
-                self.collect_direct_connect_candidates(&ip_list, &listener, &mut candidates)
-                    .await;
+                if let Some(zone) = proxy_zone {
+                    // Preserve domain name for remote DNS resolution at the proxy exit.
+                    candidates.push(rewrite_url_for_zone_proxy(&listener, zone));
+                } else {
+                    self.collect_direct_connect_candidates(&ip_list, &listener, &mut candidates)
+                        .await;
+                }
                 self.spawn_direct_connect_tasks(
                     dst_peer_id,
                     candidates,
@@ -693,7 +748,13 @@ where
 
     async fn connect_to_url_once(&self, dst_peer_id: PeerId, raw_url: &str) -> anyhow::Result<()> {
         let url = Url::parse(raw_url)?;
-        let (peer_id, conn_id) = if url.scheme() == "udp" {
+        let has_proxy_param = url
+            .query_pairs()
+            .any(|(k, v)| k == "proxy" && !v.is_empty());
+        let (peer_id, conn_id) = if has_proxy_param {
+            self.connect_via_external_tunnel(dst_peer_id, url.clone())
+                .await?
+        } else if url.scheme() == "udp" {
             match url.host() {
                 Some(Host::Ipv6(_)) => self.connect_public_ipv6(dst_peer_id, &url).await?,
                 Some(Host::Ipv4(ip)) if is_public_ipv4(ip) => {
@@ -716,6 +777,25 @@ where
             anyhow::bail!("direct peer mismatch for {url}: expected {dst_peer_id}, got {peer_id}");
         }
         Ok(())
+    }
+
+    async fn connect_via_external_tunnel(
+        &self,
+        dst_peer_id: PeerId,
+        url: Url,
+    ) -> anyhow::Result<(PeerId, PeerConnId)> {
+        let tunnel = crate::foundation::time::timeout(
+            ZONE_PROXY_CONNECT_TIMEOUT,
+            self.host.connect_external_tunnel(&url),
+        )
+        .await??
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "host did not handle zone-proxy external tunnel URL: {}",
+                crate::config::redact_url_for_log(&url)
+            )
+        })?;
+        self.admit(tunnel, dst_peer_id).await
     }
 
     async fn connect_ordinary(
@@ -1255,6 +1335,24 @@ fn mapped_listener_port(url: &Url) -> Option<u16> {
         .or_else(|| crate::connectivity::protocol::protocol_default_port(url.scheme()))
 }
 
+fn rewrite_url_for_zone_proxy(url: &Url, target_zone: &str) -> Url {
+    let mut rewritten = url.clone();
+    let existing: Vec<(String, String)> = rewritten
+        .query_pairs()
+        .filter(|(k, _)| k != "proxy")
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    {
+        let mut pairs = rewritten.query_pairs_mut();
+        pairs.clear();
+        for (k, v) in existing {
+            pairs.append_pair(&k, &v);
+        }
+        pairs.append_pair("proxy", &format!("zone:{target_zone}"));
+    }
+    rewritten
+}
+
 async fn resolve_mapped_listener_addrs(
     listener: &Url,
     context: SocketContext,
@@ -1460,5 +1558,35 @@ mod tests {
         let set = ExpiringSet::default();
         set.insert(7u32, Duration::ZERO);
         assert!(!set.contains(&7));
+    }
+
+    #[test]
+    fn rewrite_url_for_zone_proxy_sets_zone_query_param() {
+        let url: Url = "tcp://203.0.113.10:11010".parse().unwrap();
+        let rewritten = rewrite_url_for_zone_proxy(&url, "jp");
+        assert_eq!(rewritten.as_str(), "tcp://203.0.113.10:11010?proxy=zone%3Ajp");
+        assert_eq!(
+            rewritten
+                .query_pairs()
+                .find(|(k, _)| k == "proxy")
+                .map(|(_, v)| v.into_owned()),
+            Some("zone:jp".to_owned())
+        );
+
+        let with_query: Url = "wss://jp.example.com:443/ws?sni=cdn.example.com&proxy=old"
+            .parse()
+            .unwrap();
+        let rewritten2 = rewrite_url_for_zone_proxy(&with_query, "jp");
+        let pairs: Vec<(String, String)> = rewritten2
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("sni".to_owned(), "cdn.example.com".to_owned()),
+                ("proxy".to_owned(), "zone:jp".to_owned()),
+            ]
+        );
     }
 }

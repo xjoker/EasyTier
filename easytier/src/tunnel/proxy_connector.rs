@@ -1,7 +1,8 @@
 use std::{
+    collections::HashMap,
     net::{IpAddr, SocketAddr},
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, bail};
@@ -12,8 +13,10 @@ use easytier_core::{
         ProxyHopProtocolConfig as CoreProxyHopProtocolConfig,
         ProxyProfileConfig as CoreProxyProfileConfig,
         ProxyTransportConfig as CoreProxyTransportConfig,
+        ZoneProxyConfig as CoreZoneProxyConfig,
     },
     connectivity::protocol::protocol_default_port,
+    peers::path::zone::normalize_zone,
     socket::{SocketContext, tcp::TcpBindOptions},
     tunnel::{
         Tunnel,
@@ -39,6 +42,7 @@ use crate::{
 
 const PROXY_STREAM_MAX_PACKET_SIZE: usize = 4096;
 const DEFAULT_PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_ZONE_PROXY_PROFILE_COOLDOWN: Duration = Duration::from_secs(30);
 
 /// [`BaseDialer`] backed by EasyTier's native TCP socket creation path so that
 /// first-hop proxy connections inherit `SocketContext` (`socket_mark`, `netns`),
@@ -259,11 +263,122 @@ pub(crate) fn convert_profile_config(
     })
 }
 
-/// Outbound connector handling `?proxy=<profile>`, `ss2022://`, and `vless://` URLs
-/// before EasyTier's local DNS resolution path.
+/// Resolves the ordered list of `[[proxy_profile]]` names configured for `target_zone`.
+///
+/// Lookup precedence:
+/// 1. Exact case-insensitive match on `target_zone`
+/// 2. Wildcard `"*"`
+/// 3. Fallback `"default"`
+/// 4. Fallback `"overseas"`
+pub(crate) fn resolve_zone_proxy_profiles(
+    zone_proxies: &[CoreZoneProxyConfig],
+    target_zone: &str,
+) -> Vec<String> {
+    let Some(norm_target) = normalize_zone(target_zone) else {
+        return Vec::new();
+    };
+
+    let collect_for = |key: &str| -> Vec<String> {
+        let mut out = Vec::new();
+        for entry in zone_proxies {
+            if normalize_zone(&entry.target_zone).as_deref() == Some(key) {
+                for profile in &entry.profiles {
+                    let trimmed = profile.trim();
+                    if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+                        out.push(trimmed.to_owned());
+                    }
+                }
+            }
+        }
+        out
+    };
+
+    for candidate_key in [norm_target.as_str(), "*", "default", "overseas"] {
+        let profiles = collect_for(candidate_key);
+        if !profiles.is_empty() {
+            return profiles;
+        }
+    }
+    Vec::new()
+}
+
+/// Tracks per-profile failure cooldowns for `[[zone_proxy]]` failover pools.
+pub(crate) struct ZoneProxyPool {
+    cooldown: Duration,
+    failed_at: Mutex<HashMap<String, Instant>>,
+}
+
+impl ZoneProxyPool {
+    pub(crate) fn new(cooldown: Duration) -> Self {
+        Self {
+            cooldown,
+            failed_at: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn default_pool() -> Self {
+        Self::new(DEFAULT_ZONE_PROXY_PROFILE_COOLDOWN)
+    }
+
+    /// Returns candidate profiles for `target_zone`, ordered with healthy profiles
+    /// first (in configured order), followed by profiles currently in cooldown
+    /// (oldest failure first) as a last-resort fallback.
+    pub(crate) fn ordered_profiles(
+        &self,
+        zone_proxies: &[CoreZoneProxyConfig],
+        target_zone: &str,
+    ) -> Vec<String> {
+        let profiles = resolve_zone_proxy_profiles(zone_proxies, target_zone);
+        if profiles.len() <= 1 {
+            return profiles;
+        }
+
+        let now = Instant::now();
+        let mut failed_map = self.failed_at.lock().unwrap();
+        failed_map.retain(|_, ts| now.saturating_duration_since(*ts) < self.cooldown);
+
+        let mut healthy = Vec::with_capacity(profiles.len());
+        let mut cooling: Vec<(Instant, String)> = Vec::new();
+        for profile in profiles {
+            if let Some(&ts) = failed_map.get(&profile) {
+                cooling.push((ts, profile));
+            } else {
+                healthy.push(profile);
+            }
+        }
+        cooling.sort_by_key(|(ts, _)| *ts);
+        healthy.extend(cooling.into_iter().map(|(_, p)| p));
+        healthy
+    }
+
+    pub(crate) fn mark_failed(&self, profile_name: &str) {
+        self.failed_at
+            .lock()
+            .unwrap()
+            .insert(profile_name.to_owned(), Instant::now());
+    }
+
+    pub(crate) fn mark_healthy(&self, profile_name: &str) {
+        self.failed_at.lock().unwrap().remove(profile_name);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_cooling_down(&self, profile_name: &str) -> bool {
+        let now = Instant::now();
+        self.failed_at
+            .lock()
+            .unwrap()
+            .get(profile_name)
+            .is_some_and(|ts| now.saturating_duration_since(*ts) < self.cooldown)
+    }
+}
+
+/// Outbound connector handling `?proxy=<profile>`, `?proxy=zone:<zone>`,
+/// `ss2022://`, and `vless://` URLs before EasyTier's local DNS resolution path.
 pub(crate) struct ProxyTunnelConnector {
     global_ctx: ArcGlobalCtx,
     socket_context: SocketContext,
+    zone_pool: ZoneProxyPool,
 }
 
 impl ProxyTunnelConnector {
@@ -271,7 +386,13 @@ impl ProxyTunnelConnector {
         Self {
             global_ctx,
             socket_context,
+            zone_pool: ZoneProxyPool::default_pool(),
         }
+    }
+
+    pub(crate) fn has_zone_proxy_for(&self, target_zone: &str) -> bool {
+        let zone_proxies = self.global_ctx.config.get_zone_proxies();
+        !resolve_zone_proxy_profiles(&zone_proxies, target_zone).is_empty()
     }
 
     pub(crate) fn supports_scheme(scheme: &str) -> bool {
@@ -297,14 +418,61 @@ impl ProxyTunnelConnector {
     }
 
     pub(crate) async fn connect(&self, url: &Url) -> anyhow::Result<Box<dyn Tunnel>> {
-        if let Some(profile_name) = query_param(url, "proxy").filter(|p| !p.is_empty()) {
-            return self.connect_via_profile(url, &profile_name).await;
+        if let Some(proxy_spec) = query_param(url, "proxy").filter(|p| !p.is_empty()) {
+            if let Some(target_zone) = proxy_spec.strip_prefix("zone:") {
+                return self.connect_via_zone_pool(url, target_zone).await;
+            }
+            return self.connect_via_profile(url, &proxy_spec).await;
         }
         match url.scheme() {
             "ss2022" => self.connect_direct_ss2022(url).await,
             "vless" => self.connect_direct_vless(url).await,
             other => bail!("URL scheme {other} is not a proxy/stealth tunnel URL"),
         }
+    }
+
+    async fn connect_via_zone_pool(
+        &self,
+        url: &Url,
+        target_zone: &str,
+    ) -> anyhow::Result<Box<dyn Tunnel>> {
+        let zone_proxies = self.global_ctx.config.get_zone_proxies();
+        let candidates = self.zone_pool.ordered_profiles(&zone_proxies, target_zone);
+        if candidates.is_empty() {
+            bail!("no [[zone_proxy]] configured for target zone '{target_zone}'");
+        }
+
+        let mut errors = Vec::with_capacity(candidates.len());
+        for profile_name in &candidates {
+            match self.connect_via_profile(url, profile_name).await {
+                Ok(tunnel) => {
+                    self.zone_pool.mark_healthy(profile_name);
+                    tracing::info!(
+                        %target_zone,
+                        %profile_name,
+                        url = %sanitize_url_for_info(url),
+                        "connected outbound tunnel via zone proxy pool"
+                    );
+                    return Ok(tunnel);
+                }
+                Err(err) => {
+                    self.zone_pool.mark_failed(profile_name);
+                    tracing::warn!(
+                        %target_zone,
+                        %profile_name,
+                        url = %sanitize_url_for_info(url),
+                        ?err,
+                        "zone proxy profile failed; failing over to next profile"
+                    );
+                    errors.push(format!("{profile_name}: {err}"));
+                }
+            }
+        }
+
+        bail!(
+            "all zone proxy profiles failed for zone '{target_zone}': {}",
+            errors.join("; ")
+        )
     }
 
     async fn connect_via_profile(
@@ -710,5 +878,157 @@ protocol = "socks5"
 
         web_task.await.unwrap();
         server_task.await.unwrap();
+    }
+
+    #[test]
+    fn resolve_zone_proxy_profiles_exact_and_wildcard_fallback() {
+        let zone_proxies = vec![
+            CoreZoneProxyConfig {
+                target_zone: "jp".to_owned(),
+                profiles: vec!["jp_ss2022_1".to_owned(), "jp_vless_1".to_owned()],
+            },
+            CoreZoneProxyConfig {
+                target_zone: "*".to_owned(),
+                profiles: vec!["intl_mixed".to_owned()],
+            },
+        ];
+
+        assert_eq!(
+            resolve_zone_proxy_profiles(&zone_proxies, "jp"),
+            vec!["jp_ss2022_1".to_owned(), "jp_vless_1".to_owned()]
+        );
+        assert_eq!(
+            resolve_zone_proxy_profiles(&zone_proxies, "JP"),
+            vec!["jp_ss2022_1".to_owned(), "jp_vless_1".to_owned()]
+        );
+        // Unmapped zone falls back to "*"
+        assert_eq!(
+            resolve_zone_proxy_profiles(&zone_proxies, "us"),
+            vec!["intl_mixed".to_owned()]
+        );
+
+        // Fallback to "overseas" when "*" is absent
+        let overseas_only = vec![CoreZoneProxyConfig {
+            target_zone: "overseas".to_owned(),
+            profiles: vec!["overseas_vless".to_owned()],
+        }];
+        assert_eq!(
+            resolve_zone_proxy_profiles(&overseas_only, "sg"),
+            vec!["overseas_vless".to_owned()]
+        );
+
+        // Cooldown moves failed profile to the back of the candidate list
+        let pool = ZoneProxyPool::new(Duration::from_secs(30));
+        pool.mark_failed("jp_ss2022_1");
+        assert!(pool.is_cooling_down("jp_ss2022_1"));
+        assert!(!pool.is_cooling_down("jp_vless_1"));
+        assert_eq!(
+            pool.ordered_profiles(&zone_proxies, "jp"),
+            vec!["jp_vless_1".to_owned(), "jp_ss2022_1".to_owned()]
+        );
+        pool.mark_healthy("jp_ss2022_1");
+        assert!(!pool.is_cooling_down("jp_ss2022_1"));
+        assert_eq!(
+            pool.ordered_profiles(&zone_proxies, "jp"),
+            vec!["jp_ss2022_1".to_owned(), "jp_vless_1".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn e2e_zone_proxy_pool_fails_over_from_dead_ss2022_to_live_vless() {
+        use easytier_proxy::protocol::vless::{VlessAcceptOutcome, VlessServer};
+
+        // 1. Start a remote EasyTier framed TCP echo server (simulating a JP peer's tcp://11010 listener).
+        let peer_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let peer_addr = peer_listener.local_addr().unwrap();
+        let peer_task = tokio::spawn(async move {
+            let (sock, _) = peer_listener.accept().await.unwrap();
+            let tunnel = wrap_box_stream_as_tunnel(
+                Box::new(sock),
+                "tcp".to_owned(),
+                None,
+                format!("tcp://{peer_addr}").parse().unwrap(),
+            );
+            crate::tunnel::common::tests::_tunnel_echo_server(tunnel, true).await;
+        });
+
+        // 2. Reserve and immediately drop a TCP port to simulate a dead SS-2022 proxy server.
+        let dead_ss_addr = {
+            let tmp = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            tmp.local_addr().unwrap()
+        };
+
+        // 3. Start a live VLESS outbound proxy server that forwards to the requested target.
+        let vless_uuid = Uuid::new_v4();
+        let vless_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let vless_addr = vless_listener.local_addr().unwrap();
+        let vless_server = VlessServer::new([vless_uuid]);
+        let vless_task = tokio::spawn(async move {
+            let (sock, _) = vless_listener.accept().await.unwrap();
+            let VlessAcceptOutcome::Proxy {
+                target,
+                mut stream,
+                ..
+            } = vless_server.accept(Box::new(sock)).await.unwrap()
+            else {
+                panic!("expected authenticated VLESS proxy request");
+            };
+            assert_eq!(target, ProxyTarget::SocketAddr(peer_addr));
+            let mut upstream = tokio::net::TcpStream::connect(peer_addr).await.unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+        });
+
+        // 4. Configure [[proxy_profile]] + [[zone_proxy]] with dead_ss2022 first and live_vless second.
+        let psk = BASE64_STANDARD.encode([0x11u8; 32]);
+        let toml_str = format!(
+            r#"
+[[proxy_profile]]
+name = "dead_ss2022"
+[[proxy_profile.hops]]
+server = "{dead_ss_addr}"
+protocol = "ss2022"
+cipher = "2022-blake3-aes-256-gcm"
+psk = "{psk}"
+
+[[proxy_profile]]
+name = "live_vless"
+[[proxy_profile.hops]]
+server = "{vless_addr}"
+protocol = "vless"
+uuid = "{vless_uuid}"
+
+[[zone_proxy]]
+target_zone = "jp"
+profiles = ["dead_ss2022", "live_vless"]
+"#
+        );
+        let cfg = TomlConfig::new_from_str(&toml_str).unwrap();
+        let global_ctx = Arc::new(GlobalCtx::new(cfg));
+        let host = native_instance_host(global_ctx);
+
+        // 5. Dial tcp://<peer_addr>?proxy=zone:jp — must fail over from dead_ss2022 to live_vless.
+        let url: Url = format!("tcp://{peer_addr}?proxy=zone:jp").parse().unwrap();
+        let tunnel = host
+            .connect_external_tunnel(&url)
+            .await
+            .unwrap()
+            .expect("host must handle ?proxy=zone:jp via connect_external_tunnel");
+
+        let (mut recv, mut send) = tunnel.split();
+        send.send(ZCPacket::new_with_payload(b"hello over zone proxy failover"))
+            .await
+            .unwrap();
+        let reply = recv.next().await.unwrap().unwrap();
+        assert_eq!(reply.payload(), b"hello over zone proxy failover".as_slice());
+
+        send.close().await.unwrap();
+        peer_task.await.unwrap();
+        vless_task.await.unwrap();
     }
 }

@@ -99,6 +99,10 @@ impl ConnectorRuntime for NativeInstanceConnectorRuntime {
         self.runtime.connect_external_tunnel(url).await
     }
 
+    fn has_zone_proxy_for(&self, remote_zone: &str) -> bool {
+        self.proxy_connector.has_zone_proxy_for(remote_zone)
+    }
+
     async fn connect_byte_stream(
         &self,
         url: &url::Url,

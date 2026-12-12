@@ -114,6 +114,10 @@ pub trait ConnectorRuntime: VirtualTcpSocketFactory + Send + Sync + 'static {
         Ok(None)
     }
 
+    fn has_zone_proxy_for(&self, _remote_zone: &str) -> bool {
+        false
+    }
+
     async fn connect_byte_stream(
         &self,
         url: &Url,
@@ -297,6 +301,10 @@ where
             return None;
         }
         self.sockets.preferred_ipv6_source(ip, context).await
+    }
+
+    fn has_zone_proxy_for(&self, remote_zone: &str) -> bool {
+        self.sockets.has_zone_proxy_for(remote_zone)
     }
 
     async fn preferred_foreign_ipv6_source(
