@@ -17,6 +17,7 @@ use easytier_proxy::dialer::{BoxStream, ProxyConnector, SocketContext, TcpBaseDi
 use easytier_proxy::error::ProxyError;
 use easytier_proxy::protocol::http_connect::HttpConnectConnector;
 use easytier_proxy::protocol::socks5::Socks5Connector;
+use easytier_proxy::protocol::ss_aead::{SsAeadCipher, SsAeadConnector, SsAeadServer};
 use easytier_proxy::protocol::ss2022::{Ss2022Cipher, Ss2022Connector, Ss2022Server};
 use easytier_proxy::protocol::vless::{VlessAcceptOutcome, VlessConnector, VlessServer};
 use easytier_proxy::target::ProxyTarget;
@@ -669,4 +670,131 @@ async fn two_hop_proxy_chain_socks5h_to_ss2022_to_target() {
     let mut reply = vec![0u8; msg.len()];
     tunnel.read_exact(&mut reply).await.unwrap();
     assert_eq!(&reply, msg);
+}
+
+async fn run_ss_aead_echo_test(cipher: SsAeadCipher, target: ProxyTarget) {
+    let server = Arc::new(SsAeadServer::new(cipher, "legacy-ss-password"));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = listener.local_addr().unwrap();
+
+    let srv = server.clone();
+    let expected = target.clone();
+    let server_task = tokio::spawn(async move {
+        let (sock, _) = listener.accept().await.unwrap();
+        let (got, mut stream) = srv.accept(Box::new(sock)).await.unwrap();
+        assert_eq!(got, expected);
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let n = stream.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            stream.write_all(&buf[..n]).await.unwrap();
+            stream.flush().await.unwrap();
+        }
+    });
+
+    let raw = TcpStream::connect(server_addr).await.unwrap();
+    let connector = SsAeadConnector::new(cipher, "legacy-ss-password");
+    let mut client = connector.connect(Box::new(raw), &target).await.unwrap();
+
+    // > 2 * 0x3FFF bytes exercises multi-chunk framing and nonce counters.
+    let payload: Vec<u8> = (0..40_000).map(|i| (i % 251) as u8).collect();
+    client.write_all(&payload).await.unwrap();
+    client.flush().await.unwrap();
+    let mut received = vec![0u8; payload.len()];
+    client.read_exact(&mut received).await.unwrap();
+    assert_eq!(received, payload);
+
+    client.shutdown().await.unwrap();
+    server_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn ss_aead_aes_256_gcm_echo() {
+    let t = ProxyTarget::domain("ss.target.test", 8443).unwrap();
+    run_ss_aead_echo_test(SsAeadCipher::Aes256Gcm, t).await;
+}
+
+#[tokio::test]
+async fn ss_aead_aes_128_gcm_echo() {
+    let t = ProxyTarget::socket_addr("10.1.2.3:80".parse().unwrap());
+    run_ss_aead_echo_test(SsAeadCipher::Aes128Gcm, t).await;
+}
+
+#[tokio::test]
+async fn ss_aead_chacha20_ietf_poly1305_echo() {
+    let t = ProxyTarget::socket_addr("[2001:db8::1]:443".parse().unwrap());
+    run_ss_aead_echo_test(SsAeadCipher::ChaCha20Poly1305, t).await;
+}
+
+#[tokio::test]
+async fn ss_aead_wrong_password_is_rejected() {
+    let server = SsAeadServer::new(SsAeadCipher::Aes256Gcm, "right");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let (sock, _) = listener.accept().await.unwrap();
+        server.accept(Box::new(sock)).await.err()
+    });
+    let raw = TcpStream::connect(addr).await.unwrap();
+    let target = ProxyTarget::domain("x.test", 1).unwrap();
+    let _client = SsAeadConnector::new(SsAeadCipher::Aes256Gcm, "wrong")
+        .connect(Box::new(raw), &target)
+        .await
+        .unwrap();
+    let err = task.await.unwrap().expect("server must reject");
+    assert!(matches!(err, ProxyError::AuthFailed(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn ss_aead_chain_config_roundtrip_redacts_password() {
+    let toml_str = r#"
+name = "legacy"
+[[hops]]
+server = "127.0.0.1:8388"
+protocol = "shadowsocks"
+cipher = "chacha20-ietf-poly1305"
+password = "hunter2-secret"
+"#;
+    let cfg: ProxyProfileConfig = toml::from_str(toml_str).unwrap();
+    assert!(matches!(
+        cfg.hops[0].protocol,
+        ProxyHopProtocolConfig::Ss {
+            cipher: SsAeadCipher::ChaCha20Poly1305,
+            ..
+        }
+    ));
+    assert!(!format!("{cfg:?}").contains("hunter2-secret"));
+    let again: ProxyProfileConfig = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(again, cfg);
+
+    let server = SsAeadServer::new(SsAeadCipher::ChaCha20Poly1305, "hunter2-secret");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let (sock, _) = listener.accept().await.unwrap();
+        let (t, mut s) = server.accept(Box::new(sock)).await.unwrap();
+        let mut b = [0u8; 5];
+        s.read_exact(&mut b).await.unwrap();
+        s.write_all(&b).await.unwrap();
+        s.flush().await.unwrap();
+        t
+    });
+    let mut cfg = cfg;
+    cfg.hops[0].server = addr.to_string();
+    let chain = ProxyChain::from_config(&cfg, Arc::new(TcpBaseDialer::default())).unwrap();
+    let mut s = chain
+        .connect(&ProxyTarget::domain("chain.test", 9).unwrap())
+        .await
+        .unwrap();
+    s.write_all(b"hello").await.unwrap();
+    s.flush().await.unwrap();
+    let mut b = [0u8; 5];
+    s.read_exact(&mut b).await.unwrap();
+    assert_eq!(&b, b"hello");
+    assert_eq!(
+        task.await.unwrap(),
+        ProxyTarget::domain("chain.test", 9).unwrap()
+    );
 }

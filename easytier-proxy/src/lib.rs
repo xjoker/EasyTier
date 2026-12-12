@@ -5,7 +5,7 @@
 //! - [`dialer::BaseDialer`] & [`dialer::ProxyConnector`] — composable dialer × connector pipeline.
 //! - [`transport::StreamTransport`] — pluggable TLS / WebSocket / WSS stream wrappers.
 //! - [`chain::ProxyChain`] & [`chain::ProxyProfileConfig`] — multi-hop chaining with redacted credentials.
-//! - [`protocol`] — `socks5h`, HTTP/1.1 `CONNECT`, Shadowsocks-2022 (SIP022), and VLESS v0.
+//! - [`protocol`] — `socks5h`, HTTP/1.1 `CONNECT`, Shadowsocks-2022 (SIP022), legacy Shadowsocks AEAD (SIP004), and VLESS v0.
 
 pub mod chain;
 pub mod dialer;

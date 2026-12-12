@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -12,8 +12,7 @@ use easytier_core::{
         ConfigLoader as _, ProxyHopConfig as CoreProxyHopConfig,
         ProxyHopProtocolConfig as CoreProxyHopProtocolConfig,
         ProxyProfileConfig as CoreProxyProfileConfig,
-        ProxyTransportConfig as CoreProxyTransportConfig,
-        ZoneProxyConfig as CoreZoneProxyConfig,
+        ProxyTransportConfig as CoreProxyTransportConfig, ZoneProxyConfig as CoreZoneProxyConfig,
     },
     connectivity::protocol::protocol_default_port,
     peers::path::zone::normalize_zone,
@@ -26,13 +25,17 @@ use easytier_core::{
 };
 use easytier_proxy::{
     BaseDialer, BoxStream, ProxyChain, ProxyConnector, ProxyError, ProxyHopConfig,
-    ProxyHopProtocolConfig, ProxyProfileConfig, ProxyResult, ProxyTarget, TransportConfig,
+    ProxyHopProtocolConfig, ProxyProfileConfig, ProxyResult, ProxyTarget, StreamTransport,
+    TlsClientTransport, TransportConfig,
     protocol::{
+        ss_aead::SsAeadCipher,
         ss2022::{Ss2022Cipher, Ss2022Connector},
         vless::VlessConnector,
     },
 };
 use percent_encoding::percent_decode_str;
+use rand::Rng as _;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use url::Url;
 use uuid::Uuid;
 
@@ -44,6 +47,9 @@ const PROXY_STREAM_MAX_PACKET_SIZE: usize = 4096;
 const DEFAULT_PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const ZONE_PROXY_PER_PROFILE_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_ZONE_PROXY_PROFILE_COOLDOWN: Duration = Duration::from_secs(30);
+const ZONE_PROXY_RTT_EWMA_ALPHA: f64 = 0.3;
+/// Consecutive failed probe rounds double the delay at most this many times (8x).
+const ZONE_PROXY_PROBE_MAX_BACKOFF_DOUBLINGS: u32 = 3;
 
 /// [`BaseDialer`] backed by EasyTier's native TCP socket creation path so that
 /// first-hop proxy connections inherit `SocketContext` (`socket_mark`, `netns`),
@@ -74,9 +80,9 @@ impl EasyTierBaseDialer {
             bind_options = bind_options.with_bind_device(Some(dev.clone()));
         }
 
-        let socket = create_tcp_socket(addr, &bind_options)
-            .await
-            .map_err(|e| ProxyError::Protocol(format!("failed to create protected TCP socket: {e}")))?;
+        let socket = create_tcp_socket(addr, &bind_options).await.map_err(|e| {
+            ProxyError::Protocol(format!("failed to create protected TCP socket: {e}"))
+        })?;
 
         let stream = tokio::time::timeout(self.connect_timeout, socket.connect(addr))
             .await
@@ -107,7 +113,9 @@ impl BaseDialer for EasyTierBaseDialer {
                     }
                 }
                 Err(last_err.unwrap_or_else(|| {
-                    ProxyError::InvalidTarget(format!("DNS resolved no addresses for {host}:{port}"))
+                    ProxyError::InvalidTarget(format!(
+                        "DNS resolved no addresses for {host}:{port}"
+                    ))
                 }))
             }
         }
@@ -154,6 +162,15 @@ pub(crate) fn parse_ss2022_cipher(cipher: &str) -> anyhow::Result<Ss2022Cipher> 
         "2022-blake3-aes-256-gcm" => Ok(Ss2022Cipher::Aes256Gcm),
         "2022-blake3-chacha20-poly1305" => Ok(Ss2022Cipher::ChaCha20Poly1305),
         other => bail!("unsupported Shadowsocks-2022 cipher: {other}"),
+    }
+}
+
+pub(crate) fn parse_ss_aead_cipher(cipher: &str) -> anyhow::Result<SsAeadCipher> {
+    match cipher {
+        "aes-256-gcm" => Ok(SsAeadCipher::Aes256Gcm),
+        "aes-128-gcm" => Ok(SsAeadCipher::Aes128Gcm),
+        "chacha20-ietf-poly1305" => Ok(SsAeadCipher::ChaCha20Poly1305),
+        other => bail!("unsupported Shadowsocks AEAD cipher: {other}"),
     }
 }
 
@@ -240,8 +257,13 @@ fn convert_hop_config(hop: &CoreProxyHopConfig) -> anyhow::Result<ProxyHopConfig
             cipher: parse_ss2022_cipher(cipher)?,
             psk: psk.clone(),
         },
+        CoreProxyHopProtocolConfig::Ss { cipher, password } => ProxyHopProtocolConfig::Ss {
+            cipher: parse_ss_aead_cipher(cipher)?,
+            password: password.clone(),
+        },
         CoreProxyHopProtocolConfig::Vless { uuid } => ProxyHopProtocolConfig::Vless {
-            uuid: Uuid::parse_str(uuid.trim()).context("invalid UUID in proxy_profile vless hop")?,
+            uuid: Uuid::parse_str(uuid.trim())
+                .context("invalid UUID in proxy_profile vless hop")?,
         },
     };
     Ok(ProxyHopConfig {
@@ -276,32 +298,40 @@ pub(crate) fn resolve_zone_proxy_profiles(
     zone_proxies: &[CoreZoneProxyConfig],
     target_zone: &str,
 ) -> Vec<String> {
-    let Some(norm_target) = normalize_zone(target_zone) else {
+    zone_pool_profiles(&zone_pool_entries(zone_proxies, target_zone))
+}
+
+fn zone_pool_entries<'a>(
+    zone_proxies: &'a [CoreZoneProxyConfig],
+    target_zone: &str,
+) -> Vec<&'a CoreZoneProxyConfig> {
+    let Some(zone) = normalize_zone(target_zone) else {
         return Vec::new();
     };
-
-    let collect_for = |key: &str| -> Vec<String> {
-        let mut out = Vec::new();
-        for entry in zone_proxies {
-            if normalize_zone(&entry.target_zone).as_deref() == Some(key) {
-                for profile in &entry.profiles {
-                    let trimmed = profile.trim();
-                    if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
-                        out.push(trimmed.to_owned());
-                    }
-                }
-            }
-        }
-        out
-    };
-
-    for candidate_key in [norm_target.as_str(), "*", "default", "overseas"] {
-        let profiles = collect_for(candidate_key);
-        if !profiles.is_empty() {
-            return profiles;
+    for key in [zone.as_str(), "*", "default", "overseas"] {
+        let entries: Vec<_> = zone_proxies
+            .iter()
+            .filter(|entry| normalize_zone(&entry.target_zone).as_deref() == Some(key))
+            .collect();
+        if entries
+            .iter()
+            .any(|entry| entry.profiles.iter().any(|p| !p.trim().is_empty()))
+        {
+            return entries;
         }
     }
     Vec::new()
+}
+
+fn zone_pool_profiles(entries: &[&CoreZoneProxyConfig]) -> Vec<String> {
+    let mut profiles = Vec::new();
+    for name in entries.iter().flat_map(|entry| &entry.profiles) {
+        let name = name.trim();
+        if !name.is_empty() && !profiles.iter().any(|p| p == name) {
+            profiles.push(name.to_owned());
+        }
+    }
+    profiles
 }
 
 /// Resolves the target number of concurrent outbound proxy connections
@@ -311,42 +341,53 @@ pub(crate) fn resolve_zone_proxy_target_parallel(
     zone_proxies: &[CoreZoneProxyConfig],
     target_zone: &str,
 ) -> usize {
-    let Some(norm_target) = normalize_zone(target_zone) else {
-        return 0;
-    };
+    let entries = zone_pool_entries(zone_proxies, target_zone);
+    let profiles = zone_pool_profiles(&entries).len();
+    let per_profile = entries
+        .iter()
+        .map(|entry| entry.parallel_conns_per_profile)
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let active = entries
+        .iter()
+        .map(|entry| entry.max_active_profiles)
+        .max()
+        .unwrap_or(1)
+        .max(1)
+        .min(profiles);
+    per_profile.saturating_mul(active)
+}
 
-    for candidate_key in [norm_target.as_str(), "*", "default", "overseas"] {
-        let mut profiles = Vec::new();
-        let mut max_per_profile = 1usize;
-        let mut max_active = 1usize;
-        for entry in zone_proxies {
-            if normalize_zone(&entry.target_zone).as_deref() == Some(candidate_key) {
-                max_per_profile = max_per_profile.max(entry.parallel_conns_per_profile.max(1));
-                max_active = max_active.max(entry.max_active_profiles.max(1));
-                for profile in &entry.profiles {
-                    let trimmed = profile.trim();
-                    if !trimmed.is_empty() && !profiles.iter().any(|existing| existing == trimmed) {
-                        profiles.push(trimmed.to_owned());
-                    }
-                }
-            }
-        }
-        if !profiles.is_empty() {
-            let active_profiles = max_active.min(profiles.len()).max(1);
-            return max_per_profile.saturating_mul(active_profiles).max(1);
-        }
-    }
-    0
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ProbeHealth {
+    Healthy(Duration),
+    Unknown,
+    Unhealthy,
 }
 
 #[derive(Default)]
 struct ZoneProxyPoolState {
     failed_at: HashMap<String, Instant>,
     cursors: HashMap<String, usize>,
+    probes: HashMap<String, HashMap<String, ProbeHealth>>,
 }
 
-/// Tracks per-profile failure cooldowns and round-robin cursors for
-/// `[[zone_proxy]]` failover pools.
+impl ZoneProxyPoolState {
+    fn probe_health(&self, entries: &[&CoreZoneProxyConfig], profile: &str) -> ProbeHealth {
+        entries
+            .iter()
+            .filter(|entry| {
+                entry.probe_interval_secs > 0 && entry.profiles.iter().any(|p| p.trim() == profile)
+            })
+            .filter_map(|entry| self.probes.get(&entry.probe_url)?.get(profile).copied())
+            .min()
+            .unwrap_or(ProbeHealth::Unknown)
+    }
+}
+
+/// Tracks per-profile probe results, failure cooldowns and round-robin cursors
+/// for `[[zone_proxy]]` failover pools.
 pub(crate) struct ZoneProxyPool {
     cooldown: Duration,
     state: Mutex<ZoneProxyPoolState>,
@@ -364,16 +405,16 @@ impl ZoneProxyPool {
         Self::new(DEFAULT_ZONE_PROXY_PROFILE_COOLDOWN)
     }
 
-    /// Returns candidate profiles for `target_zone`, ordered with healthy profiles
-    /// first (rotated by a per-zone round-robin cursor so a newly-blackholed
-    /// primary cannot starve backups), followed by profiles currently in cooldown
-    /// (oldest failure first) as a last-resort fallback.
+    /// Orders candidates by probe health and latency. Connections rotate across
+    /// the `max_active_profiles` fastest healthy profiles, or across every
+    /// unmeasured one before samples arrive. Cooling profiles come last.
     pub(crate) fn ordered_profiles(
         &self,
         zone_proxies: &[CoreZoneProxyConfig],
         target_zone: &str,
     ) -> Vec<String> {
-        let profiles = resolve_zone_proxy_profiles(zone_proxies, target_zone);
+        let entries = zone_pool_entries(zone_proxies, target_zone);
+        let profiles = zone_pool_profiles(&entries);
         if profiles.len() <= 1 {
             return profiles;
         }
@@ -395,9 +436,23 @@ impl ZoneProxyPool {
         }
         if healthy.len() > 1 {
             let zone_key = normalize_zone(target_zone).unwrap_or_default();
+            healthy.sort_by_key(|profile| state.probe_health(&entries, profile));
+            let measured = healthy
+                .iter()
+                .take_while(|p| matches!(state.probe_health(&entries, p), ProbeHealth::Healthy(_)))
+                .count();
+            let window = if measured > 0 {
+                let active = entries.iter().map(|e| e.max_active_profiles).max();
+                measured.min(active.unwrap_or(1).max(1))
+            } else {
+                let best = state.probe_health(&entries, &healthy[0]);
+                healthy
+                    .iter()
+                    .take_while(|p| state.probe_health(&entries, p) == best)
+                    .count()
+            };
             let cursor = state.cursors.entry(zone_key).or_insert(0);
-            let start = *cursor % healthy.len();
-            healthy.rotate_left(start);
+            healthy[..window].rotate_left(*cursor % window);
             *cursor = cursor.wrapping_add(1);
         }
         cooling.sort_by_key(|(ts, _)| *ts);
@@ -411,6 +466,24 @@ impl ZoneProxyPool {
             .unwrap_or_else(|e| e.into_inner())
             .failed_at
             .insert(profile_name.to_owned(), Instant::now());
+    }
+
+    fn record_probe(&self, url: &str, profile: &str, sample: Option<Duration>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let health = state
+            .probes
+            .entry(url.to_owned())
+            .or_default()
+            .entry(profile.to_owned())
+            .or_insert(ProbeHealth::Unknown);
+        *health = match (sample, *health) {
+            (Some(rtt), ProbeHealth::Healthy(previous)) => ProbeHealth::Healthy(
+                rtt.mul_f64(ZONE_PROXY_RTT_EWMA_ALPHA)
+                    + previous.mul_f64(1.0 - ZONE_PROXY_RTT_EWMA_ALPHA),
+            ),
+            (Some(rtt), _) => ProbeHealth::Healthy(rtt),
+            (None, _) => ProbeHealth::Unhealthy,
+        };
     }
 
     pub(crate) fn mark_healthy(&self, profile_name: &str) {
@@ -464,21 +537,223 @@ impl Drop for AttemptCooldownGuard<'_> {
     }
 }
 
+fn profile_chain(
+    global_ctx: &ArcGlobalCtx,
+    profile_name: &str,
+    dialer: Arc<dyn BaseDialer>,
+) -> anyhow::Result<ProxyChain> {
+    let profiles = global_ctx.config.get_proxy_profiles();
+    let profile = profiles
+        .iter()
+        .find(|p| p.name == profile_name)
+        .with_context(|| format!("unknown proxy profile: {profile_name}"))?;
+    Ok(ProxyChain::from_config(
+        &convert_profile_config(profile)?,
+        dialer,
+    )?)
+}
+
+struct HttpProbe {
+    target: ProxyTarget,
+    tls: Option<TlsClientTransport>,
+    request: String,
+}
+
+impl HttpProbe {
+    fn new(url: &str) -> anyhow::Result<Self> {
+        let url = Url::parse(url).context("invalid zone proxy probe URL")?;
+        let port = match url.scheme() {
+            "http" => 80,
+            "https" => 443,
+            _ => bail!("zone proxy probe URL must use HTTP or HTTPS"),
+        };
+        let target = url_to_proxy_target(&url, port)?;
+        let tls = if url.scheme() == "https" {
+            Some(TlsClientTransport::new(
+                target.host(),
+                vec![],
+                vec![],
+                false,
+            )?)
+        } else {
+            None
+        };
+        let host = &url[url::Position::BeforeHost..url::Position::AfterPort];
+        let path = &url[url::Position::BeforePath..url::Position::AfterQuery];
+        let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        Ok(Self {
+            target,
+            tls,
+            request,
+        })
+    }
+
+    async fn measure(&self, chain: ProxyChain) -> anyhow::Result<Duration> {
+        let start = Instant::now();
+        let mut stream = chain.connect(&self.target).await?;
+        if let Some(tls) = &self.tls {
+            stream = tls.wrap(stream).await?;
+        }
+        stream.write_all(self.request.as_bytes()).await?;
+        stream.flush().await?;
+
+        let mut status = [0; 13];
+        stream.read_exact(&mut status).await?;
+        if !matches!(&status[..9], b"HTTP/1.0 " | b"HTTP/1.1 ")
+            || status[9] != b'2'
+            || !status[10..12].iter().all(u8::is_ascii_digit)
+            || status[12] != b' '
+        {
+            bail!("zone proxy probe received no successful HTTP status");
+        }
+        Ok(start.elapsed())
+    }
+}
+
+/// Keyed by profile so that each profile has exactly one probe loop.
+type ZoneProbeSchedule = HashMap<String, ProfileProbe>;
+
+#[derive(Clone, PartialEq, Eq)]
+struct ProfileProbe {
+    urls: BTreeSet<String>,
+    interval: Duration,
+    timeout: Duration,
+}
+
+fn zone_probe_schedule(entries: &[CoreZoneProxyConfig]) -> ZoneProbeSchedule {
+    let mut schedule = ZoneProbeSchedule::new();
+    for entry in entries.iter().filter(|e| e.probe_interval_secs > 0) {
+        let interval = Duration::from_secs(entry.probe_interval_secs);
+        let timeout = Duration::from_millis(entry.probe_timeout_ms);
+        for profile in zone_pool_profiles(&[entry]) {
+            let probe = schedule.entry(profile).or_insert_with(|| ProfileProbe {
+                urls: BTreeSet::new(),
+                interval,
+                timeout,
+            });
+            probe.urls.insert(entry.probe_url.clone());
+            probe.interval = probe.interval.min(interval);
+            probe.timeout = probe.timeout.min(timeout);
+        }
+    }
+    schedule
+}
+
+/// Delay before the next probe round: exponential backoff on consecutive
+/// failures, then +/-20% jitter so that nodes do not probe in lockstep.
+fn zone_probe_delay(interval: Duration, failures: u32) -> Duration {
+    let doublings = failures.min(ZONE_PROXY_PROBE_MAX_BACKOFF_DOUBLINGS);
+    let base = interval.saturating_mul(1 << doublings);
+    let spread = base / 5;
+    (base - spread)
+        .saturating_add(rand::thread_rng().gen_range(Duration::ZERO..=spread.saturating_mul(2)))
+}
+
+struct ZoneProbeTask {
+    schedule: ZoneProbeSchedule,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ZoneProbeTask {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
 /// Outbound connector handling `?proxy=<profile>`, `?proxy=zone:<zone>`,
 /// `ss2022://`, and `vless://` URLs before EasyTier's local DNS resolution path.
 pub(crate) struct ProxyTunnelConnector {
     global_ctx: ArcGlobalCtx,
     socket_context: SocketContext,
-    zone_pool: ZoneProxyPool,
+    zone_pool: Arc<ZoneProxyPool>,
+    probe_task: Mutex<Option<ZoneProbeTask>>,
 }
 
 impl ProxyTunnelConnector {
     pub(crate) fn new(global_ctx: ArcGlobalCtx, socket_context: SocketContext) -> Self {
-        Self {
+        let connector = Self {
             global_ctx,
             socket_context,
-            zone_pool: ZoneProxyPool::default_pool(),
+            zone_pool: Arc::new(ZoneProxyPool::default_pool()),
+            probe_task: Mutex::new(None),
+        };
+        connector.ensure_probe_task(&connector.global_ctx.config.get_zone_proxies());
+        connector
+    }
+
+    fn ensure_probe_task(&self, zone_proxies: &[CoreZoneProxyConfig]) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let schedule = zone_probe_schedule(zone_proxies);
+        let mut task = self.probe_task.lock().unwrap_or_else(|e| e.into_inner());
+        if task.as_ref().is_some_and(|task| task.schedule == schedule) {
+            return;
         }
+        *task = None;
+        if schedule.is_empty() {
+            return;
+        }
+        let pool = self.zone_pool.clone();
+        let global_ctx = self.global_ctx.clone();
+        let dialer = self.base_dialer();
+        let running_schedule = schedule.clone();
+        let handle = runtime.spawn(async move {
+            futures::future::join_all(running_schedule.into_iter().map(|(profile, schedule)| {
+                let (pool, global_ctx, dialer) = (&pool, &global_ctx, &dialer);
+                async move {
+                    let probes: Vec<_> = schedule
+                        .urls
+                        .iter()
+                        .filter_map(|url| match HttpProbe::new(url) {
+                            Ok(probe) => Some((url, probe)),
+                            Err(err) => {
+                                tracing::warn!(?err, "invalid zone proxy probe configuration");
+                                None
+                            }
+                        })
+                        .collect();
+                    if probes.is_empty() {
+                        return;
+                    }
+                    // Spread the first round over a full interval.
+                    let first = rand::thread_rng().gen_range(Duration::ZERO..schedule.interval);
+                    tokio::time::sleep(first).await;
+                    let mut failures = 0u32;
+                    loop {
+                        let mut reachable = false;
+                        for (url, probe) in &probes {
+                            let result = tokio::time::timeout(schedule.timeout, async {
+                                let chain = profile_chain(global_ctx, &profile, dialer.clone())?;
+                                probe.measure(chain).await
+                            })
+                            .await;
+                            let sample = match result {
+                                Ok(Ok(rtt)) => Some(rtt),
+                                Ok(Err(err)) => {
+                                    tracing::debug!(%profile, ?err, "zone proxy probe failed");
+                                    None
+                                }
+                                Err(_) => {
+                                    tracing::debug!(%profile, "zone proxy probe timed out");
+                                    None
+                                }
+                            };
+                            reachable |= sample.is_some();
+                            pool.record_probe(url, &profile, sample);
+                        }
+                        failures = if reachable {
+                            0
+                        } else {
+                            failures.saturating_add(1)
+                        };
+                        tokio::time::sleep(zone_probe_delay(schedule.interval, failures)).await;
+                    }
+                }
+            }))
+            .await;
+        });
+        *task = Some(ZoneProbeTask { schedule, handle });
     }
 
     pub(crate) fn has_zone_proxy_for(&self, target_zone: &str) -> bool {
@@ -524,6 +799,7 @@ impl ProxyTunnelConnector {
         target_zone: &str,
     ) -> anyhow::Result<Box<dyn Tunnel>> {
         let zone_proxies = self.global_ctx.config.get_zone_proxies();
+        self.ensure_probe_task(&zone_proxies);
         let candidates = self.zone_pool.ordered_profiles(&zone_proxies, target_zone);
         if candidates.is_empty() {
             bail!("no [[zone_proxy]] configured for target zone '{target_zone}'");
@@ -548,11 +824,9 @@ impl ProxyTunnelConnector {
             };
 
             let guard = AttemptCooldownGuard::new(&self.zone_pool, profile_name);
-            let attempt = tokio::time::timeout(
-                attempt_budget,
-                self.connect_via_profile(url, profile_name),
-            )
-            .await;
+            let attempt =
+                tokio::time::timeout(attempt_budget, self.connect_via_profile(url, profile_name))
+                    .await;
 
             match attempt {
                 Ok(Ok(tunnel)) => {
@@ -605,13 +879,7 @@ impl ProxyTunnelConnector {
         url: &Url,
         profile_name: &str,
     ) -> anyhow::Result<Box<dyn Tunnel>> {
-        let profiles = self.global_ctx.config.get_proxy_profiles();
-        let core_profile = profiles
-            .iter()
-            .find(|p| p.name == profile_name)
-            .ok_or_else(|| anyhow::anyhow!("unknown proxy profile: {profile_name}"))?;
-        let proxy_profile = convert_profile_config(core_profile)?;
-        let chain = ProxyChain::from_config(&proxy_profile, self.base_dialer())?;
+        let chain = profile_chain(&self.global_ctx, profile_name, self.base_dialer())?;
 
         let default_port = protocol_default_port(url.scheme()).unwrap_or(11010);
         // Preserve raw domain name so DNS resolves remotely at the proxy exit.
@@ -707,10 +975,7 @@ mod tests {
 
     use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
     use easytier_core::{
-        connectivity::{
-            manual::ManualConnectorHost as _,
-            protocol::ServerProtocolUpgrade,
-        },
+        connectivity::{manual::ManualConnectorHost as _, protocol::ServerProtocolUpgrade},
         listener::{
             ExternalListenerFactory as _, ExternalListenerRequest, transport::AcceptedTransport,
         },
@@ -718,7 +983,6 @@ mod tests {
         socket::SocketContext,
     };
     use futures::{SinkExt as _, StreamExt as _};
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     use crate::{
         common::{config::TomlConfig, global_ctx::GlobalCtx},
@@ -752,7 +1016,10 @@ mod tests {
         assert_eq!(req[0], 0x05);
         assert_eq!(req[1], 0x01);
         // Must be DOMAIN (0x03) — proves NO local DNS resolution occurred!
-        assert_eq!(req[3], 0x03, "SOCKS5 client must pass unresolved domain (ATYP=0x03)");
+        assert_eq!(
+            req[3], 0x03,
+            "SOCKS5 client must pass unresolved domain (ATYP=0x03)"
+        );
         let mut len_buf = [0u8; 1];
         client.read_exact(&mut len_buf).await.unwrap();
         let mut domain_buf = vec![0u8; len_buf[0] as usize];
@@ -773,7 +1040,7 @@ mod tests {
 
     #[tokio::test]
     async fn e2e_connect_external_tunnel_via_socks5h_profile_preserves_remote_dns_and_exchanges_packets()
-    {
+     {
         // 1. Start an EasyTier framed TCP echo server (the remote EasyTier peer).
         let peer_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
@@ -910,7 +1177,11 @@ protocol = "socks5"
             let (mut sock, _) = web_listener.accept().await.unwrap();
             let mut req_buf = [0u8; 128];
             let n = sock.read(&mut req_buf).await.unwrap();
-            assert!(std::str::from_utf8(&req_buf[..n]).unwrap().starts_with("GET / "));
+            assert!(
+                std::str::from_utf8(&req_buf[..n])
+                    .unwrap()
+                    .starts_with("GET / ")
+            );
             sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
                 .await
                 .unwrap();
@@ -1013,12 +1284,18 @@ protocol = "socks5"
                 profiles: vec!["jp_ss2022_1".to_owned(), "jp_vless_1".to_owned()],
                 parallel_conns_per_profile: 2,
                 max_active_profiles: 2,
+                probe_interval_secs: 60,
+                probe_timeout_ms: 3000,
+                probe_url: String::new(),
             },
             CoreZoneProxyConfig {
                 target_zone: "*".to_owned(),
                 profiles: vec!["intl_mixed".to_owned()],
                 parallel_conns_per_profile: 1,
                 max_active_profiles: 1,
+                probe_interval_secs: 60,
+                probe_timeout_ms: 3000,
+                probe_url: String::new(),
             },
         ];
         assert_eq!(resolve_zone_proxy_target_parallel(&zone_proxies, "jp"), 4);
@@ -1044,6 +1321,9 @@ protocol = "socks5"
             profiles: vec!["overseas_vless".to_owned()],
             parallel_conns_per_profile: 1,
             max_active_profiles: 1,
+            probe_interval_secs: 60,
+            probe_timeout_ms: 3000,
+            probe_url: String::new(),
         }];
         assert_eq!(
             resolve_zone_proxy_profiles(&overseas_only, "sg"),
@@ -1105,9 +1385,7 @@ protocol = "socks5"
         let vless_task = tokio::spawn(async move {
             let (sock, _) = vless_listener.accept().await.unwrap();
             let VlessAcceptOutcome::Proxy {
-                target,
-                mut stream,
-                ..
+                target, mut stream, ..
             } = vless_server.accept(Box::new(sock)).await.unwrap()
             else {
                 panic!("expected authenticated VLESS proxy request");
@@ -1154,15 +1432,319 @@ profiles = ["dead_ss2022", "live_vless"]
             .expect("host must handle ?proxy=zone:jp via connect_external_tunnel");
 
         let (mut recv, mut send) = tunnel.split();
-        send.send(ZCPacket::new_with_payload(b"hello over zone proxy failover"))
-            .await
-            .unwrap();
+        send.send(ZCPacket::new_with_payload(
+            b"hello over zone proxy failover",
+        ))
+        .await
+        .unwrap();
         let reply = recv.next().await.unwrap().unwrap();
-        assert_eq!(reply.payload(), b"hello over zone proxy failover".as_slice());
+        assert_eq!(
+            reply.payload(),
+            b"hello over zone proxy failover".as_slice()
+        );
 
         send.close().await.unwrap();
         peer_task.await.unwrap();
         vless_task.await.unwrap();
+    }
+
+    async fn accept_test_socks5(mut stream: BoxStream) -> ProxyResult<(ProxyTarget, BoxStream)> {
+        let mut greeting = [0; 3];
+        stream.read_exact(&mut greeting).await?;
+        assert_eq!(greeting, [5, 1, 0]);
+        stream.write_all(&[5, 0]).await?;
+        let mut request = [0; 10];
+        stream.read_exact(&mut request).await?;
+        assert_eq!(request[..4], [5, 1, 0, 1]);
+        let (target, _) = ProxyTarget::read_socks_addr_slice(&request[3..])?;
+        stream.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).await?;
+        Ok((target, stream))
+    }
+
+    async fn spawn_zone_test_proxy<A, F>(
+        probe_addr: SocketAddr,
+        delay_ms: u64,
+        peer_paths: tokio::sync::mpsc::UnboundedSender<&'static str>,
+        name: &'static str,
+        accept: A,
+    ) -> (
+        SocketAddr,
+        Arc<std::sync::atomic::AtomicBool>,
+        tokio::task::JoinHandle<()>,
+    )
+    where
+        A: Fn(BoxStream) -> F + Send + 'static,
+        F: std::future::Future<Output = ProxyResult<(ProxyTarget, BoxStream)>> + Send + 'static,
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let blackhole = Arc::new(AtomicBool::new(false));
+        let fail_new_connections = blackhole.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                if fail_new_connections.load(Ordering::Relaxed) {
+                    tokio::spawn(async move {
+                        let mut tcp = tcp;
+                        let _ = tokio::io::copy(&mut tcp, &mut tokio::io::sink()).await;
+                    });
+                    continue;
+                }
+                let accept = accept(Box::new(tcp));
+                let peer_paths = peer_paths.clone();
+                tokio::spawn(async move {
+                    let (target, mut client) = accept.await.unwrap();
+                    let ProxyTarget::SocketAddr(target) = target else {
+                        panic!("expected loopback test target");
+                    };
+                    if target == probe_addr {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    } else {
+                        peer_paths.send(name).unwrap();
+                    }
+                    let mut upstream = tokio::net::TcpStream::connect(target).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                });
+            }
+        });
+        (addr, blackhole, task)
+    }
+
+    #[tokio::test]
+    async fn zone_proxy_probes_rank_mixed_profiles_and_fail_over() {
+        use easytier_proxy::protocol::{
+            ss_aead::SsAeadServer,
+            ss2022::Ss2022Server,
+            vless::{VlessAcceptOutcome, VlessServer},
+        };
+
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let probe_addr = probe.local_addr().unwrap();
+        let probe_task = tokio::spawn(async move {
+            let request = format!(
+                "GET /generate_204?test=1 HTTP/1.1\r\nHost: {probe_addr}\r\nConnection: close\r\n\r\n"
+            );
+            while let Ok((mut tcp, _)) = probe.accept().await {
+                let request = request.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0; request.len()];
+                    tcp.read_exact(&mut buf).await.unwrap();
+                    assert_eq!(buf, request.as_bytes());
+                    tcp.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                        .await
+                        .unwrap();
+                });
+            }
+        });
+
+        let peer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        let peer_task = tokio::spawn(async move {
+            while let Ok((tcp, _)) = peer.accept().await {
+                let tunnel = wrap_box_stream_as_tunnel(
+                    Box::new(tcp),
+                    "tcp".to_owned(),
+                    None,
+                    format!("tcp://{peer_addr}").parse().unwrap(),
+                );
+                tokio::spawn(crate::tunnel::common::tests::_tunnel_echo_server(
+                    tunnel, false,
+                ));
+            }
+        });
+
+        let (paths, mut used_path) = tokio::sync::mpsc::unbounded_channel();
+        let ss = SsAeadServer::new(SsAeadCipher::Aes128Gcm, "probe-test-password");
+        let (ss_addr, blackhole_ss, ss_task) =
+            spawn_zone_test_proxy(probe_addr, 0, paths.clone(), "ss", move |stream| {
+                let ss = ss.clone();
+                async move { ss.accept(stream).await }
+            })
+            .await;
+        let key = [0x11; 32];
+        let ss2022 = Ss2022Server::new(Ss2022Cipher::Aes256Gcm, key);
+        let (ss2022_addr, _, ss2022_task) =
+            spawn_zone_test_proxy(probe_addr, 80, paths.clone(), "ss2022", move |stream| {
+                let ss2022 = ss2022.clone();
+                async move { ss2022.accept(stream).await }
+            })
+            .await;
+        let (socks_addr, _, socks_task) =
+            spawn_zone_test_proxy(probe_addr, 160, paths.clone(), "socks5", accept_test_socks5)
+                .await;
+        let uuid = Uuid::new_v4();
+        let vless = Arc::new(VlessServer::new([uuid]));
+        let (vless_addr, _, vless_task) =
+            spawn_zone_test_proxy(probe_addr, 240, paths, "vless", move |stream| {
+                let vless = vless.clone();
+                async move {
+                    match vless.accept(stream).await? {
+                        VlessAcceptOutcome::Proxy { target, stream, .. } => Ok((target, stream)),
+                        _ => panic!("expected authenticated VLESS proxy request"),
+                    }
+                }
+            })
+            .await;
+
+        let psk = BASE64_STANDARD.encode(key);
+        let cfg = TomlConfig::new_from_str(&format!(
+            r#"
+[[proxy_profile]]
+name = "ss"
+[[proxy_profile.hops]]
+server = "{ss_addr}"
+protocol = "shadowsocks"
+cipher = "aes-128-gcm"
+password = "probe-test-password"
+
+[[proxy_profile]]
+name = "ss2022"
+[[proxy_profile.hops]]
+server = "{ss2022_addr}"
+protocol = "ss2022"
+cipher = "2022-blake3-aes-256-gcm"
+psk = "{psk}"
+
+[[proxy_profile]]
+name = "socks5"
+[[proxy_profile.hops]]
+server = "{socks_addr}"
+protocol = "socks5"
+
+[[proxy_profile]]
+name = "vless"
+[[proxy_profile.hops]]
+server = "{vless_addr}"
+protocol = "vless"
+uuid = "{uuid}"
+
+[[zone_proxy]]
+target_zone = "jp"
+profiles = ["vless", "socks5", "ss2022", "ss"]
+probe_interval_secs = 1
+probe_timeout_ms = 650
+probe_url = "http://{probe_addr}/generate_204?test=1"
+"#
+        ))
+        .unwrap();
+        let global_ctx = Arc::new(GlobalCtx::new(cfg));
+        let zones = global_ctx.config.get_zone_proxies();
+        let connector = ProxyTunnelConnector::new(global_ctx, SocketContext::default());
+        let pool = &connector.zone_pool;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let all_healthy = pool
+                    .state
+                    .lock()
+                    .unwrap()
+                    .probes
+                    .get(&zones[0].probe_url)
+                    .is_some_and(|profiles| {
+                        profiles.len() == 4
+                            && profiles
+                                .values()
+                                .all(|health| matches!(health, ProbeHealth::Healthy(_)))
+                    });
+                if all_healthy {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("all four proxies should complete their probes");
+        assert_eq!(
+            pool.ordered_profiles(&zones, "jp"),
+            ["ss", "ss2022", "socks5", "vless"]
+        );
+
+        let url = format!("tcp://{peer_addr}?proxy=zone:jp").parse().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let primary = connector.connect(&url).await.unwrap();
+            assert_eq!(used_path.recv().await, Some("ss"));
+            blackhole_ss.store(true, std::sync::atomic::Ordering::Relaxed);
+            let failed_over = ["ss2022", "socks5", "vless", "ss"];
+            while pool.ordered_profiles(&zones, "jp") != failed_over {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let backup = connector.connect(&url).await.unwrap();
+            assert_eq!(used_path.recv().await, Some("ss2022"));
+
+            for tunnel in [primary, backup] {
+                let (mut recv, mut send) = tunnel.split();
+                send.send(ZCPacket::new_with_payload(b"hello after probe failover"))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    recv.next().await.unwrap().unwrap().payload(),
+                    b"hello after probe failover"
+                );
+                send.close().await.unwrap();
+            }
+        })
+        .await
+        .expect("probes should fail over while established tunnels remain usable");
+
+        for task in [
+            ss_task,
+            ss2022_task,
+            socks_task,
+            vless_task,
+            peer_task,
+            probe_task,
+        ] {
+            task.abort();
+        }
+    }
+
+    fn probed_zone(profiles: &[&str], max_active: usize, url: &str) -> CoreZoneProxyConfig {
+        CoreZoneProxyConfig {
+            target_zone: "jp".to_owned(),
+            profiles: profiles.iter().map(|p| (*p).to_owned()).collect(),
+            parallel_conns_per_profile: 1,
+            max_active_profiles: max_active,
+            probe_interval_secs: 60,
+            probe_timeout_ms: 3000,
+            probe_url: url.to_owned(),
+        }
+    }
+
+    #[test]
+    fn zone_proxy_pool_spreads_across_the_fastest_active_profiles() {
+        let zones = [probed_zone(&["slow", "fast", "mid"], 2, "http://probe/")];
+        let pool = ZoneProxyPool::default_pool();
+        for (profile, ms) in [("slow", 300), ("fast", 10), ("mid", 20)] {
+            pool.record_probe("http://probe/", profile, Some(Duration::from_millis(ms)));
+        }
+        assert_eq!(pool.ordered_profiles(&zones, "jp"), ["fast", "mid", "slow"]);
+        assert_eq!(pool.ordered_profiles(&zones, "jp"), ["mid", "fast", "slow"]);
+        assert_eq!(pool.ordered_profiles(&zones, "jp"), ["fast", "mid", "slow"]);
+    }
+
+    #[test]
+    fn zone_proxy_probe_schedule_is_one_loop_per_profile() {
+        let mut fast = probed_zone(&["a"], 1, "http://two/");
+        fast.probe_interval_secs = 10;
+        let mut disabled = probed_zone(&["off"], 1, "http://one/");
+        disabled.probe_interval_secs = 0;
+        let schedule =
+            zone_probe_schedule(&[probed_zone(&["a", "b"], 1, "http://one/"), fast, disabled]);
+        assert_eq!(schedule.len(), 2);
+        assert_eq!(schedule["a"].urls.len(), 2);
+        assert_eq!(schedule["a"].interval, Duration::from_secs(10));
+        assert_eq!(schedule["b"].interval, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn zone_proxy_probe_delay_is_jittered_and_backs_off_to_a_cap() {
+        for (failures, base) in [(0, 60), (1, 120), (2, 240), (3, 480), (u32::MAX, 480)] {
+            let samples: Vec<_> = (0..64)
+                .map(|_| zone_probe_delay(Duration::from_secs(60), failures))
+                .collect();
+            let range = Duration::from_secs(base * 4 / 5)..=Duration::from_secs(base * 6 / 5);
+            assert!(samples.iter().all(|d| range.contains(d)), "{samples:?}");
+            assert!(samples.iter().any(|d| *d != samples[0]));
+        }
     }
 
     #[test]
@@ -1176,6 +1758,9 @@ profiles = ["dead_ss2022", "live_vless"]
             ],
             parallel_conns_per_profile: 1,
             max_active_profiles: 3,
+            probe_interval_secs: 60,
+            probe_timeout_ms: 3000,
+            probe_url: String::new(),
         }];
         assert_eq!(resolve_zone_proxy_target_parallel(&zone_proxies, "jp"), 3);
         let pool = ZoneProxyPool::new(Duration::from_secs(30));
@@ -1235,9 +1820,7 @@ profiles = ["dead_ss2022", "live_vless"]
         let vless_task = tokio::spawn(async move {
             let (sock, _) = vless_listener.accept().await.unwrap();
             let VlessAcceptOutcome::Proxy {
-                target,
-                mut stream,
-                ..
+                target, mut stream, ..
             } = vless_server.accept(Box::new(sock)).await.unwrap()
             else {
                 panic!("expected authenticated VLESS proxy request");
@@ -1289,9 +1872,7 @@ profiles = ["dead_blackhole_ss2022", "live_vless"]
             "outer timeout must cancel the hanging blackhole dial"
         );
         assert!(
-            connector
-                .zone_pool
-                .is_cooling_down("dead_blackhole_ss2022"),
+            connector.zone_pool.is_cooling_down("dead_blackhole_ss2022"),
             "AttemptCooldownGuard must mark cancelled blackhole profile unhealthy on Drop"
         );
         assert!(!connector.zone_pool.is_cooling_down("live_vless"));
