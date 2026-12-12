@@ -361,21 +361,18 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     fn sample_ipv4_packet() -> Bytes {
-        let mut pkt = vec![0u8; 28];
-        pkt[0] = 0x45; // IPv4, IHL=5
-        pkt[2..4].copy_from_slice(&(28u16).to_be_bytes());
-        pkt[9] = 17; // UDP
-        pkt[12..16].copy_from_slice(&[100, 64, 0, 1]);
-        pkt[16..20].copy_from_slice(&[10, 126, 126, 2]);
-        Bytes::from(pkt)
+        Bytes::from_static(&[
+            0x45, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0x8e, 0x9a, 192, 0, 2, 1, 198, 51, 100, 2, 0x1f,
+            0x90, 0x1f, 0x91, 0, 8, 0, 0,
+        ])
     }
 
     fn sample_ipv6_packet() -> Bytes {
-        let mut pkt = vec![0u8; 48];
-        pkt[0] = 0x60; // IPv6
-        pkt[4..6].copy_from_slice(&(8u16).to_be_bytes());
-        pkt[6] = 17; // UDP
-        Bytes::from(pkt)
+        Bytes::from_static(&[
+            0x60, 0, 0, 0, 0, 8, 17, 64, 0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+            0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0x1f, 0x90, 0x1f, 0x91, 0, 8,
+            0x65, 0x48,
+        ])
     }
 
     #[test]
@@ -383,13 +380,13 @@ mod tests {
         let codec = FabricCodec::default();
         let peers = vec![
             FabricPeerMetadata {
-                ip: IpAddr::V4(Ipv4Addr::new(100, 64, 1, 10)),
+                ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
                 hostname: "laptop".to_owned(),
                 tags: vec!["tag:dev".to_owned(), "tag:ssh".to_owned()],
-                user: Some("alice@example.com".to_owned()),
+                user: Some("subject-1".to_owned()),
             },
             FabricPeerMetadata {
-                ip: IpAddr::V6(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 1)),
+                ip: IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)),
                 hostname: "server".to_owned(),
                 tags: vec![],
                 user: None,
@@ -399,7 +396,7 @@ mod tests {
         let frames = vec![
             FabricFrame::data_v4(sample_ipv4_packet()),
             FabricFrame::data_v6(sample_ipv6_packet()),
-            FabricFrame::control_peer_sync(peers.clone(), Some("tailnet.ts.net".to_owned()))
+            FabricFrame::control_peer_sync(peers.clone(), Some("tailnet.example".to_owned()))
                 .unwrap(),
             FabricFrame::heartbeat(),
         ];
@@ -429,7 +426,7 @@ mod tests {
         );
         let sync = decoded[2].decode_peer_sync().unwrap();
         assert_eq!(sync.peers, peers);
-        assert_eq!(sync.dns_suffix.as_deref(), Some("tailnet.ts.net"));
+        assert_eq!(sync.dns_suffix.as_deref(), Some("tailnet.example"));
         assert_eq!(decoded[3].frame_kind().unwrap(), FabricFrameKind::Heartbeat);
     }
 
@@ -441,7 +438,10 @@ mod tests {
         let huge = FabricFrame::data_v4(vec![0u8; FABRIC_MAX_MTU + 1]);
         assert!(matches!(
             codec.encode_to_bytes(&huge),
-            Err(FabricError::FrameTooLarge { len: 65536, max: 65535 })
+            Err(FabricError::FrameTooLarge {
+                len: 65536,
+                max: 65535
+            })
         ));
 
         // Oversized length header on decode
@@ -451,7 +451,10 @@ mod tests {
         oversized_hdr.put_u32((FABRIC_MAX_MTU + 1) as u32);
         assert!(matches!(
             codec.decode(&mut oversized_hdr),
-            Err(FabricError::FrameTooLarge { len: 65536, max: 65535 })
+            Err(FabricError::FrameTooLarge {
+                len: 65536,
+                max: 65535
+            })
         ));
 
         // Unsupported version
@@ -492,15 +495,15 @@ mod tests {
         let v4 = sample_ipv4_packet();
         let v6 = sample_ipv6_packet();
         let peer = FabricPeerMetadata {
-            ip: IpAddr::V4(Ipv4Addr::new(100, 100, 0, 7)),
+            ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)),
             hostname: "ts-exit".to_owned(),
             tags: vec!["tag:gateway".to_owned()],
-            user: Some("ops@example.com".to_owned()),
+            user: Some("subject-2".to_owned()),
         };
 
         tx.send_ip_packet(v4.clone()).await.unwrap();
         tx.send_ip_packet(v6.clone()).await.unwrap();
-        tx.send_peer_sync(vec![peer.clone()], Some("ts.net".to_owned()))
+        tx.send_peer_sync(vec![peer.clone()], Some("tailnet.example".to_owned()))
             .await
             .unwrap();
         tx.send_heartbeat().await.unwrap();
@@ -517,7 +520,7 @@ mod tests {
         let f3 = rx.recv_frame().await.unwrap().unwrap();
         let sync = f3.decode_peer_sync().unwrap();
         assert_eq!(sync.peers, vec![peer]);
-        assert_eq!(sync.dns_suffix.as_deref(), Some("ts.net"));
+        assert_eq!(sync.dns_suffix.as_deref(), Some("tailnet.example"));
 
         let f4 = rx.recv_frame().await.unwrap().unwrap();
         assert_eq!(f4.frame_kind().unwrap(), FabricFrameKind::Heartbeat);
@@ -529,14 +532,72 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn fabric_bridge_channel_unix_socket_round_trip() {
-        let (left, right) = tokio::net::UnixStream::pair().unwrap();
-        let mut client = FabricBridgeChannel::new(left);
-        let mut server = FabricBridgeChannel::new(right);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (socket, mut peer) = tokio::net::UnixStream::pair().unwrap();
+            let mut bridge = FabricBridgeChannel::new(socket);
 
-        let pkt = sample_ipv4_packet();
-        client.send_ip_packet(pkt.clone()).await.unwrap();
-        let received = server.recv_frame().await.unwrap().unwrap();
-        assert_eq!(received.frame_kind().unwrap(), FabricFrameKind::DataV4);
-        assert_eq!(received.payload, pkt);
+            // A framed control payload can fail JSON decoding without losing the next frame.
+            peer.write_all(&[1, 3, 0, 0, 0, 1, b'{']).await.unwrap();
+            let malformed = bridge.recv_frame().await.unwrap().unwrap();
+            assert!(matches!(
+                malformed.decode_peer_sync(),
+                Err(FabricError::InvalidControlPayload(_))
+            ));
+
+            // Match the literal wire vectors in easytier-tsnet/main_test.go.
+            for (header, packet) in [
+                ([1, 1, 0, 0, 0, 28], sample_ipv4_packet()),
+                ([1, 2, 0, 0, 0, 48], sample_ipv6_packet()),
+            ] {
+                let mut wire = header.to_vec();
+                wire.extend_from_slice(&packet);
+                peer.write_all(&wire).await.unwrap();
+
+                let received = bridge.recv_frame().await.unwrap().unwrap();
+                assert_eq!(received.version, header[0]);
+                assert_eq!(received.kind, header[1]);
+                assert_eq!(received.payload, packet);
+
+                bridge.send_ip_packet(packet).await.unwrap();
+                let mut reply = vec![0; wire.len()];
+                peer.read_exact(&mut reply).await.unwrap();
+                assert_eq!(reply, wire);
+            }
+
+            peer.shutdown().await.unwrap();
+            assert!(bridge.recv_frame().await.unwrap().is_none());
+            bridge.into_inner().shutdown().await.unwrap();
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+        })
+        .await
+        .expect("Unix socket packet exchange timed out");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fabric_bridge_channel_unix_socket_rejects_malformed_framing() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (socket, mut peer) = tokio::net::UnixStream::pair().unwrap();
+            let mut bridge = FabricBridgeChannel::new(socket);
+            peer.write_all(&[1, 1, 0, 1, 0, 0]).await.unwrap();
+            assert!(matches!(
+                bridge.recv_frame().await,
+                Err(FabricError::FrameTooLarge {
+                    len: 65536,
+                    max: 65535
+                })
+            ));
+
+            let (socket, mut peer) = tokio::net::UnixStream::pair().unwrap();
+            let mut bridge = FabricBridgeChannel::new(socket);
+            peer.write_all(&[1, 1, 0, 0, 0, 28, 0x45]).await.unwrap();
+            peer.shutdown().await.unwrap();
+            assert!(matches!(
+                bridge.recv_frame().await,
+                Err(FabricError::UnexpectedEof)
+            ));
+        })
+        .await
+        .expect("malformed Unix socket frame was not rejected");
     }
 }

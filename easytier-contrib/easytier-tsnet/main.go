@@ -102,6 +102,9 @@ func readFabricFrame(r io.Reader) (FabricFrame, error) {
 	payload := make([]byte, length)
 	if length > 0 {
 		if _, err := io.ReadFull(r, payload); err != nil {
+			if errors.Is(err, io.EOF) {
+				err = io.ErrUnexpectedEOF
+			}
 			return FabricFrame{}, err
 		}
 	}
@@ -124,6 +127,8 @@ type fabricTun struct {
 	once    sync.Once
 }
 
+var _ tun.Device = (*fabricTun)(nil)
+
 func newFabricTun(conn net.Conn, mtu int) *fabricTun {
 	if mtu <= 0 || mtu > fabricMaxMTU {
 		mtu = defaultTunMTU
@@ -142,6 +147,7 @@ func newFabricTun(conn net.Conn, mtu int) *fabricTun {
 
 func (f *fabricTun) readLoop() {
 	defer f.Close()
+	defer close(f.inCh)
 	for {
 		frame, err := readFabricFrame(f.conn)
 		if err != nil {
@@ -171,21 +177,18 @@ func (f *fabricTun) readLoop() {
 
 func (f *fabricTun) File() *os.File { return nil }
 
-func (f *fabricTun) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
-	select {
-	case pkt, ok := <-f.inCh:
-		if !ok {
-			return 0, os.ErrClosed
-		}
-		if len(bufs) == 0 || offset >= len(bufs[0]) {
-			return 0, io.ErrShortBuffer
-		}
-		n := copy(bufs[0][offset:], pkt)
-		sizes[0] = n
-		return 1, nil
-	case <-f.closed:
+func (f *fabricTun) Read(slab []byte, packets []tun.ReadPacket) (int, error) {
+	packet, ok := <-f.inCh
+	if !ok {
 		return 0, os.ErrClosed
 	}
+	const offset = tun.ReadPacketSpacing
+	if len(packets) == 0 || len(packet) > len(slab)-2*offset {
+		return 0, tun.ErrTooManySegments
+	}
+	copy(slab[offset:], packet)
+	packets[0] = tun.ReadPacket{Offset: offset, Size: len(packet)}
+	return 1, nil
 }
 
 func (f *fabricTun) Write(bufs [][]byte, offset int) (int, error) {
@@ -226,6 +229,9 @@ func (f *fabricTun) Events() <-chan tun.Event { return f.events }
 func (f *fabricTun) BatchSize() int           { return 1 }
 
 func (f *fabricTun) SendPeerSync(payload PeerSyncPayload) error {
+	if payload.Peers == nil {
+		payload.Peers = []PeerMetadata{}
+	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return err
@@ -325,6 +331,42 @@ func runPeerSyncLoop(ctx context.Context, srv *tsnet.Server, ft *fabricTun, inte
 	}
 }
 
+func runFabricConnection(ctx context.Context, conn net.Conn, mtu int, serve func(context.Context, *fabricTun) error) error {
+	ft := newFabricTun(conn, mtu)
+	defer ft.Close()
+	sessionCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-ft.closed:
+			cancel()
+		case <-sessionCtx.Done():
+			ft.Close()
+		}
+	}()
+
+	return serve(sessionCtx, ft)
+}
+
+func runFabric(ctx context.Context, socketPath string, mtu int, serve func(context.Context, *fabricTun) error) error {
+	dialer := net.Dialer{Timeout: 5 * time.Second}
+	for ctx.Err() == nil {
+		conn, err := dialer.DialContext(ctx, "unix", socketPath)
+		if err != nil {
+			if ctx.Err() == nil {
+				log.Printf("fabric socket dial failed: %v", err)
+			}
+		} else if err := runFabricConnection(ctx, conn, mtu, serve); err != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Second):
+		}
+	}
+	return ctx.Err()
+}
+
 func main() {
 	socketPath := flag.String("socket", "/run/easytier/fabric.sock", "Path to easytier-fabric Unix domain socket")
 	hostname := flag.String("hostname", "easytier-bridge", "Tailscale node hostname")
@@ -341,32 +383,27 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	conn, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "unix", *socketPath)
-	if err != nil {
-		log.Fatalf("failed to connect to easytier-fabric socket %s: %v", *socketPath, err)
+	log.Printf("starting easytier-tsnet bridge (hostname=%s, socket=%s)", *hostname, *socketPath)
+	if err := runFabric(ctx, *socketPath, *mtu, func(sessionCtx context.Context, ft *fabricTun) error {
+		srv := &tsnet.Server{
+			Hostname:   *hostname,
+			Dir:        *stateDir,
+			AuthKey:    *authKey,
+			ControlURL: *controlURL,
+			Tun:        ft,
+		}
+		defer srv.Close()
+		if _, err := srv.Up(sessionCtx); err != nil {
+			if sessionCtx.Err() != nil {
+				return nil
+			}
+			return fmt.Errorf("tsnet.Server.Up failed: %w", err)
+		}
+		log.Printf("tsnet connected; streaming peer metadata & heartbeats every %s", *syncInterval)
+		runPeerSyncLoop(sessionCtx, srv, ft, *syncInterval)
+		return nil
+	}); err != nil && ctx.Err() == nil {
+		log.Fatal(err)
 	}
-	ft := newFabricTun(conn, *mtu)
-	defer ft.Close()
-
-	srv := &tsnet.Server{
-		Hostname:   *hostname,
-		Dir:        *stateDir,
-		AuthKey:    *authKey,
-		ControlURL: *controlURL,
-	}
-	defer srv.Close()
-
-	// Ensure our fabricTun satisfies wireguard-go tun.Device at compile time.
-	var _ tun.Device = ft
-
-	log.Printf("starting easytier-tsnet bridge (hostname=%s, socket=%s, proxy=%q)", *hostname, *socketPath, os.Getenv("ALL_PROXY"))
-	if _, err := srv.Up(ctx); err != nil {
-		log.Fatalf("tsnet.Server.Up failed: %v", err)
-	}
-	log.Printf("tsnet connected; streaming peer metadata & heartbeats every %s", *syncInterval)
-
-	go runPeerSyncLoop(ctx, srv, ft, *syncInterval)
-
-	<-ctx.Done()
 	log.Printf("shutting down easytier-tsnet bridge")
 }
