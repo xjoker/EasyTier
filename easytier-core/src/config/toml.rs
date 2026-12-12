@@ -160,6 +160,11 @@ pub trait ConfigLoader: Send + Sync {
     }
     fn set_managed_credentials(&self, _credentials: Vec<ManagedCredentialConfig>) {}
 
+    fn get_proxy_profiles(&self) -> Vec<ProxyProfileConfig> {
+        Vec::new()
+    }
+    fn set_proxy_profiles(&self, _profiles: Vec<ProxyProfileConfig>) {}
+
     fn get_network_config_source(&self) -> ConfigSource {
         ConfigSource::User
     }
@@ -410,6 +415,95 @@ impl std::fmt::Debug for ManagedCredentialConfig {
     }
 }
 
+/// Optional stream transport configuration for a proxy hop (TLS, WebSocket, or WSS).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ProxyTransportConfig {
+    #[serde(default)]
+    pub tls: bool,
+    #[serde(default)]
+    pub sni: Option<String>,
+    #[serde(default)]
+    pub alpn: Vec<String>,
+    #[serde(default)]
+    pub insecure_skip_verify: bool,
+    #[serde(default)]
+    pub ws: bool,
+    #[serde(default)]
+    pub ws_path: Option<String>,
+    #[serde(default)]
+    pub ws_host: Option<String>,
+}
+
+/// Protocol-specific configuration for a single proxy hop.
+/// Credentials (`password`, `psk`, `uuid`) are always redacted in `Debug`.
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "protocol", rename_all = "snake_case")]
+pub enum ProxyHopProtocolConfig {
+    Socks5 {
+        #[serde(default)]
+        username: Option<String>,
+        #[serde(default)]
+        password: Option<String>,
+    },
+    HttpConnect {
+        #[serde(default)]
+        username: Option<String>,
+        #[serde(default)]
+        password: Option<String>,
+    },
+    Ss2022 {
+        cipher: String,
+        /// Base64-encoded 32-byte PSK.
+        psk: String,
+    },
+    Vless {
+        uuid: String,
+    },
+}
+
+impl std::fmt::Debug for ProxyHopProtocolConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Socks5 { username, password } => formatter
+                .debug_struct("Socks5")
+                .field("username", username)
+                .field("password", &password.as_ref().map(|_| "<redacted>"))
+                .finish(),
+            Self::HttpConnect { username, password } => formatter
+                .debug_struct("HttpConnect")
+                .field("username", username)
+                .field("password", &password.as_ref().map(|_| "<redacted>"))
+                .finish(),
+            Self::Ss2022 { cipher, .. } => formatter
+                .debug_struct("Ss2022")
+                .field("cipher", cipher)
+                .field("psk", &"<redacted>")
+                .finish(),
+            Self::Vless { .. } => formatter
+                .debug_struct("Vless")
+                .field("uuid", &"<redacted>")
+                .finish(),
+        }
+    }
+}
+
+/// Single hop definition inside a `[[proxy_profile]]` entry.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ProxyHopConfig {
+    pub server: String,
+    #[serde(flatten)]
+    pub protocol: ProxyHopProtocolConfig,
+    #[serde(default)]
+    pub transport: ProxyTransportConfig,
+}
+
+/// Named outbound proxy chain profile configured via `[[proxy_profile]]`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ProxyProfileConfig {
+    pub name: String,
+    pub hops: Vec<ProxyHopConfig>,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[cfg_attr(feature = "config-write", derive(Serialize))]
 struct Config {
@@ -457,6 +551,8 @@ struct Config {
     credential_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     managed_credentials: Vec<ManagedCredentialConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    proxy_profile: Vec<ProxyProfileConfig>,
     source: Option<ConfigSourceConfig>,
 }
 
@@ -571,6 +667,30 @@ impl TomlConfig {
         for credential in &mut config.managed_credentials {
             if !credential.credential_secret.is_empty() {
                 credential.credential_secret = REDACTED.to_owned();
+            }
+        }
+        for profile in &mut config.proxy_profile {
+            for hop in &mut profile.hops {
+                match &mut hop.protocol {
+                    ProxyHopProtocolConfig::Socks5 { password, .. }
+                    | ProxyHopProtocolConfig::HttpConnect { password, .. } => {
+                        if let Some(pwd) = password.as_mut()
+                            && !pwd.is_empty()
+                        {
+                            *pwd = REDACTED.to_owned();
+                        }
+                    }
+                    ProxyHopProtocolConfig::Ss2022 { psk, .. } => {
+                        if !psk.is_empty() {
+                            *psk = REDACTED.to_owned();
+                        }
+                    }
+                    ProxyHopProtocolConfig::Vless { uuid } => {
+                        if !uuid.is_empty() {
+                            *uuid = REDACTED.to_owned();
+                        }
+                    }
+                }
             }
         }
     }
@@ -1060,6 +1180,14 @@ impl ConfigLoader for TomlConfig {
 
     fn set_managed_credentials(&self, credentials: Vec<ManagedCredentialConfig>) {
         self.config.lock().unwrap().managed_credentials = credentials;
+    }
+
+    fn get_proxy_profiles(&self) -> Vec<ProxyProfileConfig> {
+        self.config.lock().unwrap().proxy_profile.clone()
+    }
+
+    fn set_proxy_profiles(&self, profiles: Vec<ProxyProfileConfig>) {
+        self.config.lock().unwrap().proxy_profile = profiles;
     }
 
     fn get_network_config_source(&self) -> ConfigSource {
@@ -2067,5 +2195,59 @@ mod diagnostic_compatibility_tests {
                 .chain()
                 .any(|cause| cause.downcast_ref::<toml::de::Error>().is_some())
         );
+    }
+
+    #[test]
+    fn proxy_profile_toml_parses_and_redacts_secrets_in_debug() {
+        let raw = r#"
+[[proxy_profile]]
+name = "edge-chain"
+
+[[proxy_profile.hops]]
+server = "127.0.0.1:1080"
+protocol = "socks5"
+username = "alice"
+password = "super-secret-socks-password"
+
+[[proxy_profile.hops]]
+server = "ss.example.com:8388"
+protocol = "ss2022"
+cipher = "2022-blake3-aes-256-gcm"
+psk = "c3VwZXItc2VjcmV0LTMyLWJ5dGUtcHNrLWtleS0xMjM0"
+
+[[proxy_profile.hops]]
+server = "vless.example.com:443"
+protocol = "vless"
+uuid = "550e8400-e29b-41d4-a716-446655440000"
+[proxy_profile.hops.transport]
+tls = true
+sni = "cdn.example.com"
+ws = true
+ws_path = "/ws"
+"#;
+        let cfg = TomlConfig::new_from_str(raw).unwrap();
+        let profiles = cfg.get_proxy_profiles();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].name, "edge-chain");
+        assert_eq!(profiles[0].hops.len(), 3);
+        assert!(profiles[0].hops[2].transport.tls);
+        assert_eq!(
+            profiles[0].hops[2].transport.ws_path.as_deref(),
+            Some("/ws")
+        );
+
+        let debug_str = format!("{:?}", profiles);
+        assert!(!debug_str.contains("super-secret-socks-password"));
+        assert!(!debug_str.contains("c3VwZXItc2VjcmV0LTMyLWJ5dGUtcHNrLWtleS0xMjM0"));
+        assert!(!debug_str.contains("550e8400-e29b-41d4-a716-446655440000"));
+        assert!(debug_str.contains("<redacted>"));
+
+        #[cfg(feature = "config-write")]
+        {
+            let redacted = cfg.dump_redacted();
+            assert!(!redacted.contains("super-secret-socks-password"));
+            assert!(!redacted.contains("c3VwZXItc2VjcmV0LTMyLWJ5dGUtcHNrLWtleS0xMjM0"));
+            assert!(!redacted.contains("550e8400-e29b-41d4-a716-446655440000"));
+        }
     }
 }

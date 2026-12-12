@@ -37,6 +37,7 @@ harness = false
 [dependencies]
 easytier-core.workspace = true
 easytier-proto = { workspace = true, features = ["api", "core"] }
+easytier-proxy = { path = "../easytier-proxy" }
 git-version = "0.3.9"
 
 tracing.workspace = true
