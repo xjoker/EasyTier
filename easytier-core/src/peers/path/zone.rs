@@ -93,6 +93,11 @@ impl ZonePolicy {
         self.zone.is_some()
     }
 
+    /// Returns the normalized local node zone if configured.
+    pub fn local_zone(&self) -> Option<&str> {
+        self.zone.as_deref()
+    }
+
     /// Returns `true` if `zone` represents a border gateway zone (e.g. `border-hk`, `border-jp`).
     pub fn is_border_zone(zone: &str) -> bool {
         let Some(norm) = normalize_zone(zone) else {

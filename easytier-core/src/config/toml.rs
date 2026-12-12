@@ -693,6 +693,24 @@ impl TomlConfig {
                 }
             }
         }
+        if let Some(listeners) = config.listeners.as_mut() {
+            for url in listeners {
+                *url = crate::config::redact_url_userinfo(url);
+            }
+        }
+        if let Some(mapped_listeners) = config.mapped_listeners.as_mut() {
+            for url in mapped_listeners {
+                *url = crate::config::redact_url_userinfo(url);
+            }
+        }
+        if let Some(peers) = config.peer.as_mut() {
+            for peer in peers {
+                peer.uri = crate::config::redact_url_userinfo(&peer.uri);
+            }
+        }
+        if let Some(socks5_proxy) = config.socks5_proxy.as_mut() {
+            *socks5_proxy = crate::config::redact_url_userinfo(socks5_proxy);
+        }
     }
 
     pub fn new_from_str(config_str: &str) -> Result<Self, anyhow::Error> {

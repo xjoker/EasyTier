@@ -44,6 +44,9 @@ impl UdpHolePunchPeerSource for PeerManagerCore {
             .await
             .into_iter()
             .filter_map(|route| {
+                if !self.can_auto_p2p_with_peer(route.peer_id, Some(&route.hostname)) {
+                    return None;
+                }
                 let udp_nat_type = route
                     .stun_info
                     .as_ref()
@@ -144,6 +147,7 @@ impl TcpHolePunchPeerSource for PeerManagerCore {
         self.list_route_snapshots()
             .await
             .into_iter()
+            .filter(|route| self.can_auto_p2p_with_peer(route.peer_id, Some(&route.hostname)))
             .map(|route| TcpPunchCandidate {
                 peer_id: route.peer_id,
                 tcp_nat_type: route

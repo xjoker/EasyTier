@@ -212,7 +212,25 @@ impl RelayPeerMap {
         pkt.mut_peer_manager_header()
             .unwrap()
             .set_latency_first(matches!(&policy, NextHopPolicy::LeastCost));
-        let chunks = chunk_handshake_packet(pkt, DEFAULT_HANDSHAKE_CHUNK_PAYLOAD);
+        let should_chunk = if pkt.payload().len() > 1100 {
+            let local_strict = PqcPolicy::parse(&self.context.flags().pqc_policy).is_strict();
+            if local_strict {
+                true
+            } else {
+                self.route_transport
+                    .get_route_peer_info(dst_peer_id)
+                    .await
+                    .and_then(|info| info.feature_flag)
+                    .is_some_and(|ff| ff.support_pqc_mlkem768)
+            }
+        } else {
+            false
+        };
+        let chunks = if should_chunk {
+            chunk_handshake_packet(pkt, DEFAULT_HANDSHAKE_CHUNK_PAYLOAD)
+        } else {
+            vec![pkt]
+        };
         for chunk in chunks {
             let pkt_len = chunk.buf_len() as u64;
             self.send_via_next_hop(chunk, dst_peer_id, policy.clone())

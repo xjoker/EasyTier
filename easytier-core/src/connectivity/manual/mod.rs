@@ -220,6 +220,13 @@ where
             ));
         }
 
+        if is_external_proxy_url(&endpoint.url) {
+            anyhow::bail!(
+                "host did not provide external tunnel for {}",
+                crate::config::redact_url_for_log(&endpoint.url)
+            );
+        }
+
         if !self.protocol.supports_scheme(endpoint.url.scheme()) {
             anyhow::bail!(
                 "unsupported client protocol upgrader: {}",
@@ -428,7 +435,8 @@ impl ReconnectReservation {
             Err(error) => {
                 let previous = retries.get(&self.url);
                 if previous.is_none() {
-                    tracing::warn!(target: "CORE::INSTANCE::CONNECTION", url = %self.url, error = %format_args!("{error:#}"), "manual connection failed; retrying");
+                    let safe_url = crate::config::redact_url_for_log(&self.url);
+                    tracing::warn!(target: "CORE::INSTANCE::CONNECTION", url = %safe_url, error = %format_args!("{error:#}"), "manual connection failed; retrying");
                 }
                 let next = RetryBackoff::after_failure(previous, interval);
                 retries.insert(self.url.clone(), next);
@@ -445,7 +453,8 @@ impl Drop for ReconnectReservation {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if finish_reconnect_attempt(&self.state, &self.url) {
-            tracing::warn!(url = %self.url, "manual connector removed after reconnect");
+            let safe_url = crate::config::redact_url_for_log(&self.url);
+            tracing::warn!(url = %safe_url, "manual connector removed after reconnect");
         }
     }
 }
@@ -524,7 +533,8 @@ where
         let mut retries = self.data.state.state_lock.lock().unwrap();
         retries.remove(url);
         if self.data.state.connectors.remove(url).is_some() {
-            tracing::warn!(%url, "manual connector removed");
+            let safe_url = crate::config::redact_url_for_log(url);
+            tracing::warn!(url = %safe_url, "manual connector removed");
             return true;
         }
         if self.data.state.reconnecting.contains(url) {
@@ -683,14 +693,17 @@ async fn resolve_manual_endpoint(
         if !visited.insert(url.clone()) {
             anyhow::bail!("manual endpoint resolution cycle detected at {url}");
         }
-        if ManualTransport::from_url(&url).is_ok() {
+        if ManualTransport::from_url(&url).is_ok() || is_external_proxy_url(&url) {
             return Ok(ResolvedManualEndpoint {
                 url,
                 tunnel_prefixes,
             });
         }
         if !is_manual_endpoint_scheme(url.scheme()) {
-            anyhow::bail!("unsupported resolved manual connector URL: {url}");
+            anyhow::bail!(
+                "unsupported resolved manual connector URL: {}",
+                crate::config::redact_url_for_log(&url)
+            );
         }
         if tunnel_prefixes.len() >= MAX_MANUAL_ENDPOINT_HOPS {
             anyhow::bail!("manual endpoint resolution exceeded {MAX_MANUAL_ENDPOINT_HOPS} hops");
@@ -738,10 +751,12 @@ async fn resolve_reconnect_ip_versions(
     context: SocketContext,
     dns: &dyn DnsResolver,
 ) -> anyhow::Result<Vec<IpVersion>> {
-    if matches!(
-        ManualTransport::from_url(url),
-        Ok(ManualTransport::ByteStream)
-    ) {
+    if is_external_proxy_url(url)
+        || matches!(
+            ManualTransport::from_url(url),
+            Ok(ManualTransport::ByteStream)
+        )
+    {
         return Ok(vec![IpVersion::Both]);
     }
     if matches!(url.scheme(), "txt" | "srv") {
@@ -778,7 +793,7 @@ where
 {
     validate_manual_url(&url)?;
     let connect_timeout = data.options.connect_timeout(&url, data.protocol.as_ref());
-    tracing::debug!(%url, "manual reconnect start");
+    tracing::debug!(url = %crate::config::redact_url_for_log(&url), "manual reconnect start");
     let normalized_url = match convert_idn_to_ascii(url.clone()) {
         Ok(url) => url,
         Err(error) => {
@@ -786,7 +801,9 @@ where
             return Err(error);
         }
     };
-    let ip_versions = match if data.host.supports_external_tunnel(normalized_url.scheme()) {
+    let ip_versions = match if data.host.supports_external_tunnel(normalized_url.scheme())
+        || is_external_proxy_url(&normalized_url)
+    {
         Ok(vec![IpVersion::Both])
     } else {
         resolve_reconnect_ip_versions(
@@ -850,8 +867,7 @@ where
     )
     .await?;
     let uses_external_tunnel = data.host.supports_external_tunnel(endpoint.url.scheme())
-        || (is_external_proxy_url(&endpoint.url)
-            && data.host.supports_external_tunnel("proxy"));
+        || is_external_proxy_url(&endpoint.url);
     if endpoint.url.scheme() != "ring"
         && !uses_external_tunnel
         && !data.protocol.supports_scheme(endpoint.url.scheme())
@@ -914,7 +930,10 @@ where
                 .connect_external_tunnel(&endpoint.url)
                 .await?
                 .ok_or_else(|| {
-                    anyhow::anyhow!("host did not provide external tunnel for {}", endpoint.url)
+                    anyhow::anyhow!(
+                        "host did not provide external tunnel for {}",
+                        crate::config::redact_url_for_log(&endpoint.url)
+                    )
                 });
         }
         let transport = transport.expect("non-Ring endpoint should have a transport");
@@ -961,7 +980,7 @@ where
                 .map_err(anyhow::Error::from)
         })
         .await?;
-    tracing::info!(peer_id, %conn_id, %requested_url, "manual reconnect succeeded");
+    tracing::info!(peer_id, %conn_id, url = %crate::config::redact_url_for_log(&requested_url), "manual reconnect succeeded");
     Ok(())
 }
 
@@ -1672,5 +1691,136 @@ mod tests {
         assert!(!state.connectors.contains(&url));
         assert!(!state.reconnecting.contains(&url));
         assert!(!state.removed.contains(&url));
+    }
+
+    #[tokio::test]
+    async fn proxy_and_stealth_urls_bypass_local_dns_and_reach_external_tunnel() {
+        struct RecordingProxyHost {
+            received_urls: Mutex<Vec<Url>>,
+        }
+
+        #[async_trait]
+        impl VirtualTcpSocketFactory for RecordingProxyHost {
+            type Socket = crate::host::testkit::TestTcpSocket;
+
+            async fn connect_tcp(
+                &self,
+                _options: crate::socket::tcp::TcpConnectOptions,
+            ) -> anyhow::Result<Self::Socket> {
+                panic!("local TCP connect must not be called for external proxy/stealth URL");
+            }
+        }
+
+        #[async_trait]
+        impl VirtualUdpSocketFactory for RecordingProxyHost {
+            type Socket = crate::host::testkit::TestUdpSocket;
+
+            async fn bind_udp(&self, _options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
+                panic!("local UDP bind must not be called for external proxy/stealth URL");
+            }
+        }
+
+        #[async_trait]
+        impl ManualConnectorHost for RecordingProxyHost {
+            fn supports_external_tunnel(&self, scheme: &str) -> bool {
+                matches!(scheme, "ss2022" | "vless" | "proxy")
+            }
+
+            async fn connect_external_tunnel(
+                &self,
+                url: &Url,
+            ) -> anyhow::Result<Option<Box<dyn Tunnel>>> {
+                self.received_urls.lock().unwrap().push(url.clone());
+                let (client_tunnel, _server_tunnel) =
+                    crate::tunnel::ring::create_ring_tunnel_pair();
+                Ok(Some(client_tunnel))
+            }
+
+            async fn local_addr_for_remote(
+                &self,
+                _remote_addr: SocketAddr,
+                _context: SocketContext,
+            ) -> anyhow::Result<SocketAddr> {
+                unreachable!()
+            }
+
+            async fn interface_addrs(&self) -> anyhow::Result<ManualInterfaceAddrs> {
+                unreachable!()
+            }
+        }
+
+        struct PanicDnsResolver;
+
+        #[async_trait]
+        impl DnsResolver for PanicDnsResolver {
+            async fn resolve(&self, query: DnsQuery) -> anyhow::Result<Vec<IpAddr>> {
+                panic!("local DNS lookup must NOT be invoked for proxy/stealth URL: {query:?}");
+            }
+        }
+
+        struct UnusedProtocol;
+
+        #[async_trait]
+        impl ClientProtocolUpgrader<crate::host::testkit::TestTcpSocket> for UnusedProtocol {
+            fn supports_scheme(&self, _scheme: &str) -> bool {
+                false
+            }
+
+            async fn upgrade_client(
+                &self,
+                _connected: ConnectedTransport<crate::host::testkit::TestTcpSocket>,
+                _requested_url: Url,
+            ) -> anyhow::Result<Box<dyn Tunnel>> {
+                unreachable!()
+            }
+        }
+
+        let host = Arc::new(RecordingProxyHost {
+            received_urls: Mutex::new(Vec::new()),
+        });
+        let dns: Arc<dyn DnsResolver> = Arc::new(PanicDnsResolver);
+        let connector = ManualTunnelConnector::new(
+            host.clone(),
+            dns.clone(),
+            Arc::new(CyclingEndpointResolver),
+            Arc::new(UnusedProtocol),
+            ManualConnectorOptions::default(),
+        );
+
+        let urls = [
+            "tcp://nonexistent.invalid:11010?proxy=hk_socks",
+            "ss2022://2022-blake3-aes-256-gcm:MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY%3D@nonexistent.invalid:8388",
+            "vless://550e8400-e29b-41d4-a716-446655440000@nonexistent.invalid:8443",
+        ];
+
+        for raw in urls {
+            let url: Url = raw.parse().unwrap();
+            // 1. Preflight IP version resolution must bypass local DNS completely.
+            let versions = resolve_reconnect_ip_versions(
+                &url,
+                Duration::from_secs(1),
+                SocketContext::default(),
+                dns.as_ref(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(versions, [IpVersion::Both]);
+
+            // 2. ManualTunnelConnector::connect must reach connect_external_tunnel
+            // with the raw unresolved URL and zero DNS lookups.
+            connector
+                .connect(url.clone(), IpVersion::Both)
+                .await
+                .unwrap_or_else(|e| panic!("failed to connect {raw}: {e:#}"));
+        }
+
+        let received = host.received_urls.lock().unwrap();
+        assert_eq!(received.len(), 3);
+        assert_eq!(
+            received[0].as_str(),
+            "tcp://nonexistent.invalid:11010?proxy=hk_socks"
+        );
+        assert_eq!(received[1].scheme(), "ss2022");
+        assert_eq!(received[2].scheme(), "vless");
     }
 }

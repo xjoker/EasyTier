@@ -62,6 +62,33 @@ pub type PeerId = u32;
 
 pub type NetworkSecretDigest = [u8; 32];
 
+/// Returns a copy of `url` with sensitive userinfo (`ss2022://` PSK, `vless://` UUID,
+/// or any password field) replaced by a placeholder so secrets cannot leak in dumps.
+pub fn redact_url_userinfo(url: &Url) -> Url {
+    let mut sanitized = url.clone();
+    if matches!(sanitized.scheme(), "ss2022" | "vless") {
+        let _ = sanitized.set_username("redacted");
+        let _ = sanitized.set_password(None);
+    } else if sanitized.password().is_some() {
+        let _ = sanitized.set_password(Some("redacted"));
+    }
+    sanitized
+}
+
+/// Formats `url` for logs and error messages with sensitive userinfo replaced by `<redacted>`.
+pub fn redact_url_for_log(url: &Url) -> String {
+    let mut sanitized = url.clone();
+    if matches!(sanitized.scheme(), "ss2022" | "vless") {
+        let _ = sanitized.set_username("<redacted>");
+        let _ = sanitized.set_password(None);
+    } else if sanitized.password().is_some() {
+        let _ = sanitized.set_password(Some("<redacted>"));
+    }
+    sanitized
+        .to_string()
+        .replace("%3Credacted%3E", "<redacted>")
+}
+
 /// Host capabilities used by the portable mapped-listener validation rule.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MappedListenerPolicy {
