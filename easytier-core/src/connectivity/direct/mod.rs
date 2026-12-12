@@ -103,6 +103,13 @@ pub trait DirectConnectorHost: ManualConnectorHost {
     fn has_zone_proxy_for(&self, _remote_zone: &str) -> bool {
         false
     }
+
+    /// Returns the target number of concurrent outbound proxy connections for
+    /// `remote_zone` (`parallel_conns_per_profile * max_active_profiles`), or `0`
+    /// when no `[[zone_proxy]]` pool is configured for `remote_zone`.
+    fn zone_proxy_target_parallel(&self, remote_zone: &str) -> usize {
+        usize::from(self.has_zone_proxy_for(remote_zone))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -382,9 +389,18 @@ where
                         policy.disable_p2p,
                         policy.need_p2p,
                     ) && data.peer_manager.has_recent_traffic(route.peer_id, now)));
+                let target_conns = if zone_proxy_allowed {
+                    remote_zone
+                        .as_deref()
+                        .map(|z| data.host.zone_proxy_target_parallel(z))
+                        .unwrap_or(1)
+                        .max(1)
+                } else {
+                    1
+                };
                 route.peer_id != my_peer_id
                     && (static_allowed || dynamic_allowed || zone_proxy_allowed)
-                    && !data.peer_manager.has_directly_connected_conn(route.peer_id)
+                    && data.peer_manager.direct_conn_count(route.peer_id) < target_conns
                     && !data.peer_blacklist.contains(&route.peer_id)
             })
             .map(|route| route.peer_id)
@@ -452,12 +468,17 @@ where
                 Err(error) => return Err(error.into()),
             };
 
-            tracing::info!(?ip_list, dst_peer_id, ?proxy_zone, "got direct-connect IP list");
+            let target_conns = proxy_zone
+                .as_deref()
+                .map(|z| self.host.zone_proxy_target_parallel(z))
+                .unwrap_or(1)
+                .max(1);
+            tracing::info!(?ip_list, dst_peer_id, ?proxy_zone, target_conns, "got direct-connect IP list");
             let result = self
                 .try_direct_connect_with_ip_list_for_zone(dst_peer_id, ip_list, proxy_zone.as_deref())
                 .await;
             tracing::info!(?result, dst_peer_id, "direct-connect attempt returned");
-            if self.peer_manager.has_directly_connected_conn(dst_peer_id) {
+            if self.peer_manager.direct_conn_count(dst_peer_id) >= target_conns {
                 return Ok(());
             }
         }
@@ -517,8 +538,13 @@ where
             .map(Ipv4Addr::from)
             .collect();
 
+        let target_conns = proxy_zone
+            .map(|z| self.host.zone_proxy_target_parallel(z))
+            .unwrap_or(1)
+            .max(1);
+
         while !available_listeners.is_empty() {
-            if self.peer_manager.has_directly_connected_conn(dst_peer_id) {
+            if self.peer_manager.direct_conn_count(dst_peer_id) >= target_conns {
                 return Ok(());
             }
 
@@ -559,13 +585,14 @@ where
                 candidates,
                 &interface_ipv4s,
                 fallback_at,
+                target_conns,
                 &mut tasks,
             );
             // Slow DNS must not hold numeric candidates outside the window.
             // Domains are fallback candidates because their eventual dial can
             // resolve to a different address than this observation.
             for listener in domain_listeners {
-                if self.peer_manager.has_directly_connected_conn(dst_peer_id) {
+                if self.peer_manager.direct_conn_count(dst_peer_id) >= target_conns {
                     break;
                 }
                 let mut candidates = Vec::new();
@@ -581,11 +608,12 @@ where
                     candidates,
                     &interface_ipv4s,
                     fallback_at,
+                    target_conns,
                     &mut tasks,
                 );
             }
             let _ = tasks.join_all().await;
-            if self.peer_manager.has_directly_connected_conn(dst_peer_id) {
+            if self.peer_manager.direct_conn_count(dst_peer_id) >= target_conns {
                 return Ok(());
             }
         }
@@ -598,20 +626,38 @@ where
         candidates: Vec<Url>,
         interface_ipv4s: &HashSet<Ipv4Addr>,
         fallback_at: Option<crate::foundation::time::Instant>,
+        target_conns: usize,
         tasks: &mut JoinSet<anyhow::Result<()>>,
     ) {
+        let missing = target_conns
+            .saturating_sub(self.peer_manager.direct_conn_count(dst_peer_id))
+            .max(1);
         for url in candidates {
             let delay_until =
                 fallback_at.filter(|_| !is_interface_candidate(&url, interface_ipv4s));
-            let data = self.clone();
-            tasks.spawn(async move {
-                if let Some(deadline) = delay_until {
-                    crate::foundation::time::sleep_until(deadline).await;
-                }
-                // The existing URL guard skips dialing if another candidate
-                // authenticated during the interface candidate's head start.
-                data.try_connect_to_url(dst_peer_id, url.to_string()).await
-            });
+            // When maintaining a multi-connection zone-proxy pool (`target_conns > 1`),
+            // spawn up to `missing` parallel dial slots so each slot selects a distinct
+            // healthy profile round-robin across the pool.
+            let slots = if target_conns > 1
+                && url.query_pairs().any(|(k, v)| k == "proxy" && !v.is_empty())
+            {
+                missing
+            } else {
+                1
+            };
+            for _ in 0..slots {
+                let data = self.clone();
+                let url_str = url.to_string();
+                tasks.spawn(async move {
+                    if let Some(deadline) = delay_until {
+                        crate::foundation::time::sleep_until(deadline).await;
+                    }
+                    // The existing URL guard skips dialing if another candidate
+                    // authenticated during the interface candidate's head start.
+                    data.try_connect_to_url_with_target(dst_peer_id, url_str, target_conns)
+                        .await
+                });
+            }
         }
     }
 
@@ -709,10 +755,11 @@ where
         }
     }
 
-    async fn try_connect_to_url(
+    async fn try_connect_to_url_with_target(
         self: Arc<Self>,
         dst_peer_id: PeerId,
         url: String,
+        target_conns: usize,
     ) -> anyhow::Result<()> {
         self.listener_blacklist.cleanup();
         let key = ListenerBlacklistKey(dst_peer_id, url.clone());
@@ -722,11 +769,11 @@ where
 
         let backoffs_ms = [1000i64, 2000, 4000];
         for attempt in 0..=backoffs_ms.len() {
-            if self.peer_manager.has_directly_connected_conn(dst_peer_id) {
+            if self.peer_manager.direct_conn_count(dst_peer_id) >= target_conns {
                 return Ok(());
             }
             let result = self.connect_to_url_once(dst_peer_id, &url).await;
-            if result.is_ok() || self.peer_manager.has_directly_connected_conn(dst_peer_id) {
+            if result.is_ok() || self.peer_manager.direct_conn_count(dst_peer_id) >= target_conns {
                 return Ok(());
             }
             if attempt == backoffs_ms.len() {

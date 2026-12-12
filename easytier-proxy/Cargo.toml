@@ -9,17 +9,16 @@ rust-version.workspace = true
 license-file = "../LICENSE"
 
 [dependencies]
-aes-gcm = "0.10.3"
 anyhow.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 bytes.workspace = true
-chacha20poly1305 = "0.10.1"
 futures = { workspace = true, features = ["std", "async-await"] }
 http = { version = "1", default-features = false, features = ["std"] }
 lru = "0.7.8"
 parking_lot.workspace = true
 rand.workspace = true
+ring = "0.17"
 rustls = { workspace = true, features = ["ring", "std", "tls12"] }
 serde = { workspace = true, features = ["derive"] }
 socket2 = { version = "0.6.5", features = ["all"] }

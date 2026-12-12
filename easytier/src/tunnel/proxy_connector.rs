@@ -304,6 +304,41 @@ pub(crate) fn resolve_zone_proxy_profiles(
     Vec::new()
 }
 
+/// Resolves the target number of concurrent outbound proxy connections
+/// (`parallel_conns_per_profile * max_active_profiles`) for `target_zone`,
+/// or `0` if no `[[zone_proxy]]` pool matches `target_zone`.
+pub(crate) fn resolve_zone_proxy_target_parallel(
+    zone_proxies: &[CoreZoneProxyConfig],
+    target_zone: &str,
+) -> usize {
+    let Some(norm_target) = normalize_zone(target_zone) else {
+        return 0;
+    };
+
+    for candidate_key in [norm_target.as_str(), "*", "default", "overseas"] {
+        let mut profiles = Vec::new();
+        let mut max_per_profile = 1usize;
+        let mut max_active = 1usize;
+        for entry in zone_proxies {
+            if normalize_zone(&entry.target_zone).as_deref() == Some(candidate_key) {
+                max_per_profile = max_per_profile.max(entry.parallel_conns_per_profile.max(1));
+                max_active = max_active.max(entry.max_active_profiles.max(1));
+                for profile in &entry.profiles {
+                    let trimmed = profile.trim();
+                    if !trimmed.is_empty() && !profiles.iter().any(|existing| existing == trimmed) {
+                        profiles.push(trimmed.to_owned());
+                    }
+                }
+            }
+        }
+        if !profiles.is_empty() {
+            let active_profiles = max_active.min(profiles.len()).max(1);
+            return max_per_profile.saturating_mul(active_profiles).max(1);
+        }
+    }
+    0
+}
+
 #[derive(Default)]
 struct ZoneProxyPoolState {
     failed_at: HashMap<String, Instant>,
@@ -449,6 +484,11 @@ impl ProxyTunnelConnector {
     pub(crate) fn has_zone_proxy_for(&self, target_zone: &str) -> bool {
         let zone_proxies = self.global_ctx.config.get_zone_proxies();
         !resolve_zone_proxy_profiles(&zone_proxies, target_zone).is_empty()
+    }
+
+    pub(crate) fn zone_proxy_target_parallel(&self, target_zone: &str) -> usize {
+        let zone_proxies = self.global_ctx.config.get_zone_proxies();
+        resolve_zone_proxy_target_parallel(&zone_proxies, target_zone)
     }
 
     pub(crate) fn supports_scheme(scheme: &str) -> bool {
@@ -971,12 +1011,18 @@ protocol = "socks5"
             CoreZoneProxyConfig {
                 target_zone: "jp".to_owned(),
                 profiles: vec!["jp_ss2022_1".to_owned(), "jp_vless_1".to_owned()],
+                parallel_conns_per_profile: 2,
+                max_active_profiles: 2,
             },
             CoreZoneProxyConfig {
                 target_zone: "*".to_owned(),
                 profiles: vec!["intl_mixed".to_owned()],
+                parallel_conns_per_profile: 1,
+                max_active_profiles: 1,
             },
         ];
+        assert_eq!(resolve_zone_proxy_target_parallel(&zone_proxies, "jp"), 4);
+        assert_eq!(resolve_zone_proxy_target_parallel(&zone_proxies, "us"), 1);
 
         assert_eq!(
             resolve_zone_proxy_profiles(&zone_proxies, "jp"),
@@ -996,6 +1042,8 @@ protocol = "socks5"
         let overseas_only = vec![CoreZoneProxyConfig {
             target_zone: "overseas".to_owned(),
             profiles: vec!["overseas_vless".to_owned()],
+            parallel_conns_per_profile: 1,
+            max_active_profiles: 1,
         }];
         assert_eq!(
             resolve_zone_proxy_profiles(&overseas_only, "sg"),
@@ -1126,7 +1174,10 @@ profiles = ["dead_ss2022", "live_vless"]
                 "jp_vless_1".to_owned(),
                 "jp_vless_2".to_owned(),
             ],
+            parallel_conns_per_profile: 1,
+            max_active_profiles: 3,
         }];
+        assert_eq!(resolve_zone_proxy_target_parallel(&zone_proxies, "jp"), 3);
         let pool = ZoneProxyPool::new(Duration::from_secs(30));
 
         assert_eq!(

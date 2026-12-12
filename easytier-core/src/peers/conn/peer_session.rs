@@ -644,6 +644,18 @@ impl PeerSession {
         self.is_pqc.store(true, Ordering::Release);
     }
 
+    pub fn is_multipath_seq_enabled(&self) -> bool {
+        self.datagram.is_multipath_seq_enabled()
+    }
+
+    pub fn set_multipath_seq(&self, enabled: bool) {
+        self.datagram.set_multipath_seq(enabled);
+    }
+
+    pub fn allocate_subflow_id(&self) -> u16 {
+        self.datagram.allocate_subflow_id()
+    }
+
     pub fn peer_id(&self) -> PeerId {
         self.peer_id
     }
@@ -732,11 +744,24 @@ impl PeerSession {
         receiver_peer_id: PeerId,
         pkt: &mut ZCPacket,
     ) -> Result<(), anyhow::Error> {
+        self.encrypt_payload_for_subflow(sender_peer_id, receiver_peer_id, 0, pkt)
+    }
+
+    pub fn encrypt_payload_for_subflow(
+        &self,
+        sender_peer_id: PeerId,
+        receiver_peer_id: PeerId,
+        subflow_id: u16,
+        pkt: &mut ZCPacket,
+    ) -> Result<(), anyhow::Error> {
         if !self.is_valid() {
             return Err(anyhow!("session invalidated"));
         }
-        self.datagram
-            .encrypt_payload(Self::dir_for_sender(sender_peer_id, receiver_peer_id), pkt)
+        self.datagram.encrypt_payload_for_subflow(
+            Self::dir_for_sender(sender_peer_id, receiver_peer_id),
+            subflow_id,
+            pkt,
+        )
     }
 
     pub fn decrypt_payload(

@@ -1,20 +1,18 @@
 use std::fmt;
-use std::io;
+use std::io::{self, IoSlice};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use aes_gcm::aead::{AeadInPlace, KeyInit};
-use aes_gcm::{Aes256Gcm, Nonce as AesNonce};
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::{Buf, BufMut, BytesMut};
-use chacha20poly1305::{ChaCha20Poly1305, Nonce as ChaChaNonce};
 use lru::LruCache;
 use parking_lot::Mutex;
 use rand::Rng;
+use ring::aead::{AES_256_GCM, Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
@@ -107,64 +105,78 @@ fn check_timestamp(peer_ts: u64, now_ts: u64) -> ProxyResult<()> {
 }
 
 // ---------------------------------------------------------------------------
-// AEAD wrapper with SIP022 12-byte little-endian nonce counter
+// Hardware-accelerated ring AEAD wrapper with SIP022 12-byte LE nonce counter
 // ---------------------------------------------------------------------------
 
-enum AeadCipher {
-    Aes(Box<Aes256Gcm>),
-    ChaCha(Box<ChaCha20Poly1305>),
-}
-
 struct SessionCipher {
-    cipher: AeadCipher,
+    key: LessSafeKey,
+    kind: Ss2022Cipher,
     nonce_counter: u64,
 }
 
 impl SessionCipher {
     fn new(kind: Ss2022Cipher, subkey: &[u8; KEY_LEN]) -> Self {
-        let cipher = match kind {
-            Ss2022Cipher::Aes256Gcm => {
-                AeadCipher::Aes(Box::new(Aes256Gcm::new_from_slice(subkey).expect("32B key")))
-            }
-            Ss2022Cipher::ChaCha20Poly1305 => AeadCipher::ChaCha(Box::new(
-                ChaCha20Poly1305::new_from_slice(subkey).expect("32B key"),
-            )),
+        let algo = match kind {
+            Ss2022Cipher::Aes256Gcm => &AES_256_GCM,
+            Ss2022Cipher::ChaCha20Poly1305 => &CHACHA20_POLY1305,
         };
+        let unbound = UnboundKey::new(algo, subkey).expect("32B key");
         Self {
-            cipher,
+            key: LessSafeKey::new(unbound),
+            kind,
             nonce_counter: 0,
         }
     }
 
-    fn next_nonce(&mut self) -> [u8; NONCE_LEN] {
+    #[inline]
+    fn next_nonce(&mut self) -> Nonce {
         let mut nonce = [0u8; NONCE_LEN];
         nonce[..8].copy_from_slice(&self.nonce_counter.to_le_bytes());
         self.nonce_counter = self.nonce_counter.wrapping_add(1);
-        nonce
+        Nonce::assume_unique_for_key(nonce)
+    }
+
+    #[inline]
+    fn seal_in_place_separate_tag(&mut self, in_out: &mut [u8]) -> ProxyResult<[u8; TAG_LEN]> {
+        let nonce = self.next_nonce();
+        let tag = self
+            .key
+            .seal_in_place_separate_tag(nonce, Aad::empty(), in_out)
+            .map_err(|_| ProxyError::Crypto(format!("{} encryption failed", self.kind)))?;
+        let mut out = [0u8; TAG_LEN];
+        out.copy_from_slice(tag.as_ref());
+        Ok(out)
+    }
+
+    /// Encrypts `buf[start..]` in-place and appends the 16-byte AEAD tag directly
+    /// onto `buf`, avoiding any temporary heap allocation.
+    #[inline]
+    fn seal_tail_in_place(&mut self, buf: &mut BytesMut, start: usize) -> ProxyResult<()> {
+        let tag = self.seal_in_place_separate_tag(&mut buf[start..])?;
+        buf.extend_from_slice(&tag);
+        Ok(())
     }
 
     fn encrypt_in_place(&mut self, buf: &mut Vec<u8>) -> ProxyResult<()> {
+        let tag = self.seal_in_place_separate_tag(buf.as_mut_slice())?;
+        buf.extend_from_slice(&tag);
+        Ok(())
+    }
+
+    #[inline]
+    fn decrypt_in_place_slice<'a>(&mut self, in_out: &'a mut [u8]) -> ProxyResult<&'a [u8]> {
         let nonce = self.next_nonce();
-        match &self.cipher {
-            AeadCipher::Aes(c) => c
-                .encrypt_in_place(AesNonce::from_slice(&nonce), b"", buf)
-                .map_err(|_| ProxyError::Crypto("AES-256-GCM encryption failed".into())),
-            AeadCipher::ChaCha(c) => c
-                .encrypt_in_place(ChaChaNonce::from_slice(&nonce), b"", buf)
-                .map_err(|_| ProxyError::Crypto("ChaCha20-Poly1305 encryption failed".into())),
-        }
+        let plain = self
+            .key
+            .open_in_place(nonce, Aad::empty(), in_out)
+            .map_err(|_| ProxyError::Crypto(format!("{} authentication failed", self.kind)))?;
+        Ok(&*plain)
     }
 
     fn decrypt_in_place(&mut self, buf: &mut Vec<u8>) -> ProxyResult<()> {
-        let nonce = self.next_nonce();
-        match &self.cipher {
-            AeadCipher::Aes(c) => c
-                .decrypt_in_place(AesNonce::from_slice(&nonce), b"", buf)
-                .map_err(|_| ProxyError::Crypto("AES-256-GCM authentication failed".into())),
-            AeadCipher::ChaCha(c) => c
-                .decrypt_in_place(ChaChaNonce::from_slice(&nonce), b"", buf)
-                .map_err(|_| ProxyError::Crypto("ChaCha20-Poly1305 authentication failed".into())),
-        }
+        let plain_len = self.decrypt_in_place_slice(buf.as_mut_slice())?.len();
+        buf.truncate(plain_len);
+        Ok(())
     }
 }
 
@@ -438,14 +450,14 @@ async fn drain_silently(stream: &mut BoxStream, timeout: Duration) {
 enum ReadState {
     /// Client waiting for `[server_salt(32) | enc_fixed_resp_hdr(59)]`.
     AwaitingServerHeader {
-        buf: Vec<u8>,
+        buf: [u8; SALT_LEN + SERVER_FIXED_HEADER_LEN + TAG_LEN],
         filled: usize,
         expected_client_salt: [u8; SALT_LEN],
     },
     /// Reading `[enc_chunk_len(2 + 16)]`.
     ReadingChunkLen { buf: [u8; 2 + TAG_LEN], filled: usize },
-    /// Reading `[enc_chunk(chunk_len + 16)]`.
-    ReadingChunkBody { buf: Vec<u8>, filled: usize },
+    /// Reading `[enc_chunk(chunk_len + 16)]` directly into `Ss2022Stream::read_scratch`.
+    ReadingChunkBody { target_len: usize, filled: usize },
     /// EOF reached cleanly.
     Eof,
 }
@@ -465,6 +477,7 @@ struct Ss2022Stream {
     read_cipher: Option<SessionCipher>,
     write_cipher: Option<SessionCipher>,
     read_state: ReadState,
+    read_scratch: BytesMut,
     plain_read_buf: BytesMut,
     write_init: ServerWriteInit,
     enc_write_buf: BytesMut,
@@ -485,13 +498,14 @@ impl Ss2022Stream {
             read_cipher: None,
             write_cipher: Some(write_cipher),
             read_state: ReadState::AwaitingServerHeader {
-                buf: vec![0u8; SALT_LEN + SERVER_FIXED_HEADER_LEN + TAG_LEN],
+                buf: [0u8; SALT_LEN + SERVER_FIXED_HEADER_LEN + TAG_LEN],
                 filled: 0,
                 expected_client_salt: client_salt,
             },
+            read_scratch: BytesMut::with_capacity(MAX_CHUNK_LEN + TAG_LEN),
             plain_read_buf: BytesMut::new(),
             write_init: ServerWriteInit::Ready,
-            enc_write_buf: BytesMut::new(),
+            enc_write_buf: BytesMut::with_capacity(MAX_CHUNK_LEN + 2 + 2 * TAG_LEN),
         }
     }
 
@@ -515,9 +529,10 @@ impl Ss2022Stream {
                 buf: [0u8; 2 + TAG_LEN],
                 filled: 0,
             },
+            read_scratch: BytesMut::with_capacity(MAX_CHUNK_LEN + TAG_LEN),
             plain_read_buf,
             write_init: ServerWriteInit::PendingResponseHeader { client_salt },
-            enc_write_buf: BytesMut::new(),
+            enc_write_buf: BytesMut::with_capacity(MAX_CHUNK_LEN + 2 + 2 * TAG_LEN),
         }
     }
 
@@ -538,6 +553,102 @@ impl Ss2022Stream {
             }
         }
         Poll::Ready(Ok(()))
+    }
+
+    /// Coalesces up to `MAX_CHUNK_LEN` bytes from `bufs` into a single SIP022
+    /// AEAD chunk encrypted in-place inside `self.enc_write_buf` (zero per-write heap alloc).
+    fn poll_write_slices(
+        &mut self,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        if let Poll::Pending = self.flush_enc_write_buf(cx)? {
+            return Poll::Pending;
+        }
+
+        let mut chunk_len = 0usize;
+        for slice in bufs {
+            if chunk_len >= MAX_CHUNK_LEN {
+                break;
+            }
+            let take = slice.len().min(MAX_CHUNK_LEN - chunk_len);
+            chunk_len += take;
+        }
+        if chunk_len == 0 {
+            return Poll::Ready(Ok(0));
+        }
+
+        // Reuse enc_write_buf storage in-place (now empty after flush).
+        self.enc_write_buf.clear();
+
+        match self.write_init {
+            ServerWriteInit::PendingResponseHeader { client_salt } => {
+                let server_salt: [u8; SALT_LEN] = rand::thread_rng().r#gen();
+                let subkey = derive_session_subkey(&self.psk, &server_salt);
+                let mut wc = SessionCipher::new(self.cipher_kind, &subkey);
+
+                self.enc_write_buf
+                    .reserve(SALT_LEN + SERVER_FIXED_HEADER_LEN + TAG_LEN + chunk_len + TAG_LEN);
+                self.enc_write_buf.extend_from_slice(&server_salt);
+
+                let hdr_start = self.enc_write_buf.len();
+                self.enc_write_buf.put_u8(STREAM_TYPE_SERVER);
+                self.enc_write_buf
+                    .extend_from_slice(&unix_timestamp_secs().to_be_bytes());
+                self.enc_write_buf.extend_from_slice(&client_salt);
+                self.enc_write_buf
+                    .extend_from_slice(&(chunk_len as u16).to_be_bytes());
+                wc.seal_tail_in_place(&mut self.enc_write_buf, hdr_start)
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+
+                let body_start = self.enc_write_buf.len();
+                let mut rem = chunk_len;
+                for slice in bufs {
+                    if rem == 0 {
+                        break;
+                    }
+                    let take = slice.len().min(rem);
+                    if take > 0 {
+                        self.enc_write_buf.extend_from_slice(&slice[..take]);
+                        rem -= take;
+                    }
+                }
+                wc.seal_tail_in_place(&mut self.enc_write_buf, body_start)
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+
+                self.write_cipher = Some(wc);
+                self.write_init = ServerWriteInit::Ready;
+            }
+            ServerWriteInit::Ready => {
+                let wc = self.write_cipher.as_mut().expect("write cipher initialized");
+                self.enc_write_buf.reserve(2 + TAG_LEN + chunk_len + TAG_LEN);
+
+                let len_start = self.enc_write_buf.len();
+                self.enc_write_buf
+                    .extend_from_slice(&(chunk_len as u16).to_be_bytes());
+                wc.seal_tail_in_place(&mut self.enc_write_buf, len_start)
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+
+                let body_start = self.enc_write_buf.len();
+                let mut rem = chunk_len;
+                for slice in bufs {
+                    if rem == 0 {
+                        break;
+                    }
+                    let take = slice.len().min(rem);
+                    if take > 0 {
+                        self.enc_write_buf.extend_from_slice(&slice[..take]);
+                        rem -= take;
+                    }
+                }
+                wc.seal_tail_in_place(&mut self.enc_write_buf, body_start)
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+            }
+        }
+
+        // Best-effort push immediately; remaining bytes will be flushed on next write/flush.
+        let _ = self.flush_enc_write_buf(cx)?;
+        Poll::Ready(Ok(chunk_len))
     }
 }
 
@@ -591,8 +702,8 @@ impl AsyncRead for Ss2022Stream {
                     let subkey = derive_session_subkey(&this.psk, &server_salt);
                     let mut rc = SessionCipher::new(this.cipher_kind, &subkey);
 
-                    let mut enc_hdr = buf[SALT_LEN..].to_vec();
-                    rc.decrypt_in_place(&mut enc_hdr)
+                    let enc_hdr = rc
+                        .decrypt_in_place_slice(&mut buf[SALT_LEN..])
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
                     if enc_hdr.len() != SERVER_FIXED_HEADER_LEN || enc_hdr[0] != STREAM_TYPE_SERVER
@@ -623,8 +734,11 @@ impl AsyncRead for Ss2022Stream {
                             filled: 0,
                         };
                     } else {
+                        let target_len = first_chunk_len + TAG_LEN;
+                        this.read_scratch.clear();
+                        this.read_scratch.resize(target_len, 0);
                         this.read_state = ReadState::ReadingChunkBody {
-                            buf: vec![0u8; first_chunk_len + TAG_LEN],
+                            target_len,
                             filled: 0,
                         };
                     }
@@ -653,27 +767,31 @@ impl AsyncRead for Ss2022Stream {
                         }
                     }
 
-                    let mut len_vec = buf.to_vec();
                     let rc = this.read_cipher.as_mut().expect("read cipher initialized");
-                    rc.decrypt_in_place(&mut len_vec)
+                    let len_plain = rc
+                        .decrypt_in_place_slice(buf)
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                    let chunk_len = u16::from_be_bytes([len_vec[0], len_vec[1]]) as usize;
+                    let chunk_len = u16::from_be_bytes([len_plain[0], len_plain[1]]) as usize;
                     if chunk_len == 0 {
                         this.read_state = ReadState::ReadingChunkLen {
                             buf: [0u8; 2 + TAG_LEN],
                             filled: 0,
                         };
                     } else {
+                        let target_len = chunk_len + TAG_LEN;
+                        this.read_scratch.clear();
+                        this.read_scratch.resize(target_len, 0);
                         this.read_state = ReadState::ReadingChunkBody {
-                            buf: vec![0u8; chunk_len + TAG_LEN],
+                            target_len,
                             filled: 0,
                         };
                     }
                 }
 
-                ReadState::ReadingChunkBody { buf, filled } => {
-                    while *filled < buf.len() {
-                        let mut rb = ReadBuf::new(&mut buf[*filled..]);
+                ReadState::ReadingChunkBody { target_len, filled } => {
+                    let target = *target_len;
+                    while *filled < target {
+                        let mut rb = ReadBuf::new(&mut this.read_scratch[*filled..target]);
                         match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
                             Poll::Pending => return Poll::Pending,
                             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -690,11 +808,14 @@ impl AsyncRead for Ss2022Stream {
                         }
                     }
 
-                    let mut body = std::mem::take(buf);
                     let rc = this.read_cipher.as_mut().expect("read cipher initialized");
-                    rc.decrypt_in_place(&mut body)
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                    this.plain_read_buf.extend_from_slice(&body);
+                    let plain_len = rc
+                        .decrypt_in_place_slice(&mut this.read_scratch[..target])
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+                        .len();
+                    this.read_scratch.truncate(plain_len);
+                    // plain_read_buf is guaranteed empty here; swap avoids copying the decrypted payload.
+                    std::mem::swap(&mut this.plain_read_buf, &mut this.read_scratch);
                     this.read_state = ReadState::ReadingChunkLen {
                         buf: [0u8; 2 + TAG_LEN],
                         filled: 0,
@@ -711,62 +832,19 @@ impl AsyncWrite for Ss2022Stream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let this = &mut *self;
-        if let Poll::Pending = this.flush_enc_write_buf(cx)? {
-            return Poll::Pending;
-        }
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
+        self.poll_write_slices(cx, &[IoSlice::new(buf)])
+    }
 
-        let chunk_len = buf.len().min(MAX_CHUNK_LEN);
-        let chunk_slice = &buf[..chunk_len];
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.poll_write_slices(cx, bufs)
+    }
 
-        match this.write_init {
-            ServerWriteInit::PendingResponseHeader { client_salt } => {
-                let server_salt: [u8; SALT_LEN] = rand::thread_rng().r#gen();
-                let subkey = derive_session_subkey(&this.psk, &server_salt);
-                let mut wc = SessionCipher::new(this.cipher_kind, &subkey);
-
-                let mut resp_hdr = Vec::with_capacity(SERVER_FIXED_HEADER_LEN + TAG_LEN);
-                resp_hdr.push(STREAM_TYPE_SERVER);
-                resp_hdr.extend_from_slice(&unix_timestamp_secs().to_be_bytes());
-                resp_hdr.extend_from_slice(&client_salt);
-                resp_hdr.extend_from_slice(&(chunk_len as u16).to_be_bytes());
-                wc.encrypt_in_place(&mut resp_hdr)
-                    .map_err(|e| io::Error::other(e.to_string()))?;
-
-                let mut first_chunk = Vec::with_capacity(chunk_len + TAG_LEN);
-                first_chunk.extend_from_slice(chunk_slice);
-                wc.encrypt_in_place(&mut first_chunk)
-                    .map_err(|e| io::Error::other(e.to_string()))?;
-
-                this.enc_write_buf.extend_from_slice(&server_salt);
-                this.enc_write_buf.extend_from_slice(&resp_hdr);
-                this.enc_write_buf.extend_from_slice(&first_chunk);
-                this.write_cipher = Some(wc);
-                this.write_init = ServerWriteInit::Ready;
-            }
-            ServerWriteInit::Ready => {
-                let wc = this.write_cipher.as_mut().expect("write cipher initialized");
-                let mut enc_len = Vec::with_capacity(2 + TAG_LEN);
-                enc_len.extend_from_slice(&(chunk_len as u16).to_be_bytes());
-                wc.encrypt_in_place(&mut enc_len)
-                    .map_err(|e| io::Error::other(e.to_string()))?;
-
-                let mut enc_body = Vec::with_capacity(chunk_len + TAG_LEN);
-                enc_body.extend_from_slice(chunk_slice);
-                wc.encrypt_in_place(&mut enc_body)
-                    .map_err(|e| io::Error::other(e.to_string()))?;
-
-                this.enc_write_buf.extend_from_slice(&enc_len);
-                this.enc_write_buf.extend_from_slice(&enc_body);
-            }
-        }
-
-        // Best-effort push immediately; remaining bytes will be flushed on next write/flush.
-        let _ = this.flush_enc_write_buf(cx)?;
-        Poll::Ready(Ok(chunk_len))
+    fn is_write_vectored(&self) -> bool {
+        true
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

@@ -1,13 +1,16 @@
 use std::{
+    collections::HashMap,
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::anyhow;
+use arc_swap::ArcSwap;
 use atomic_shim::AtomicU64;
+use dashmap::DashMap;
 use hmac::{Hmac, Mac as _};
 use rand::RngCore as _;
 use sha2::Sha256;
@@ -17,6 +20,10 @@ use crate::{
     packet::{StandardAeadTail, ZCPacket},
     tunnel::encrypt::{Encryptor, create_encryptor},
 };
+
+/// Feature advertised in `PeerConnNoiseMsg1Pb.features` / `PeerConnNoiseMsg2Pb.features`
+/// to negotiate per-subflow AEAD nonce partitioning (`[epoch_u16 | subflow_id_u16 | seq_u64]`).
+pub const MULTIPATH_SEQ_FEATURE: &str = "pqc-multipath-seq-v1";
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -64,49 +71,62 @@ impl EpochKeySlot {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-struct ReplayWindow256 {
+#[derive(Debug, Clone, Copy)]
+struct ReplayWindow4096 {
     max_seq: u64,
-    bitmap: [u8; 32],
+    words: [u64; 64],
     valid: bool,
 }
 
-impl ReplayWindow256 {
+impl Default for ReplayWindow4096 {
+    fn default() -> Self {
+        Self {
+            max_seq: 0,
+            words: [0u64; 64],
+            valid: false,
+        }
+    }
+}
+
+impl ReplayWindow4096 {
+    const WINDOW_BITS: usize = 4096;
+
     fn clear(&mut self) {
         self.max_seq = 0;
-        self.bitmap.fill(0);
+        self.words.fill(0);
         self.valid = false;
     }
 
+    #[inline]
     fn test_bit(&self, idx: usize) -> bool {
-        let byte = idx / 8;
-        let bit = idx % 8;
-        (self.bitmap[byte] >> bit) & 1 == 1
+        let word = idx / 64;
+        let bit = idx % 64;
+        (self.words[word] >> bit) & 1 == 1
     }
 
+    #[inline]
     fn set_bit(&mut self, idx: usize) {
-        let byte = idx / 8;
-        let bit = idx % 8;
-        self.bitmap[byte] |= 1u8 << bit;
+        let word = idx / 64;
+        let bit = idx % 64;
+        self.words[word] |= 1u64 << bit;
     }
 
     fn shift_right(&mut self, shift: usize) {
         if shift == 0 {
             return;
         }
-        let total_bits = 256usize;
-        if shift >= total_bits {
-            self.bitmap.fill(0);
+        if shift >= Self::WINDOW_BITS {
+            self.words.fill(0);
             return;
         }
 
-        let byte_shift = shift / 8;
-        let bit_shift = shift % 8;
+        let word_shift = shift / 64;
+        let bit_shift = shift % 64;
 
-        if byte_shift > 0 {
-            for i in (0..self.bitmap.len()).rev() {
-                self.bitmap[i] = if i >= byte_shift {
-                    self.bitmap[i - byte_shift]
+        if word_shift > 0 {
+            for i in (0..self.words.len()).rev() {
+                self.words[i] = if i >= word_shift {
+                    self.words[i - word_shift]
                 } else {
                     0
                 };
@@ -114,10 +134,10 @@ impl ReplayWindow256 {
         }
 
         if bit_shift > 0 {
-            let mut carry = 0u8;
-            for b in self.bitmap.iter_mut() {
-                let new_carry = *b >> (8 - bit_shift);
-                *b = (*b << bit_shift) | carry;
+            let mut carry = 0u64;
+            for w in self.words.iter_mut() {
+                let new_carry = *w >> (64 - bit_shift);
+                *w = (*w << bit_shift) | carry;
                 carry = new_carry;
             }
         }
@@ -140,7 +160,7 @@ impl ReplayWindow256 {
         }
 
         let delta = (self.max_seq - seq) as usize;
-        if delta >= 256 {
+        if delta >= Self::WINDOW_BITS {
             return false;
         }
         if self.test_bit(delta) {
@@ -156,14 +176,14 @@ impl ReplayWindow256 {
         }
 
         let delta = (self.max_seq - seq) as usize;
-        delta < 256 && !self.test_bit(delta)
+        delta < Self::WINDOW_BITS && !self.test_bit(delta)
     }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 struct EpochRxSlot {
     epoch: u32,
-    window: ReplayWindow256,
+    window: ReplayWindow4096,
     last_rx_ms: u64,
     valid: bool,
 }
@@ -177,9 +197,123 @@ impl EpochRxSlot {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct RxReplayState {
+    default_slots: [[EpochRxSlot; 2]; 2],
+    subflow_slots: HashMap<(u8, u16), [EpochRxSlot; 2]>,
+}
+
+impl RxReplayState {
+    const MAX_ACTIVE_SUBFLOWS: usize = 64;
+
+    fn clear(&mut self) {
+        for dir in 0..2 {
+            self.default_slots[dir][0].clear();
+            self.default_slots[dir][1].clear();
+        }
+        self.subflow_slots.clear();
+    }
+
+    fn get_slots(&self, dir_idx: usize, subflow_id: u16) -> Option<&[EpochRxSlot; 2]> {
+        if subflow_id == 0 {
+            Some(&self.default_slots[dir_idx])
+        } else {
+            self.subflow_slots.get(&(dir_idx as u8, subflow_id))
+        }
+    }
+
+    fn get_or_insert_slots_mut(&mut self, dir_idx: usize, subflow_id: u16) -> &mut [EpochRxSlot; 2] {
+        if subflow_id == 0 {
+            return &mut self.default_slots[dir_idx];
+        }
+        let key = (dir_idx as u8, subflow_id);
+        if !self.subflow_slots.contains_key(&key)
+            && self.subflow_slots.len() >= Self::MAX_ACTIVE_SUBFLOWS
+        {
+            if let Some(oldest_key) = self
+                .subflow_slots
+                .iter()
+                .min_by_key(|(_, slots)| slots[0].last_rx_ms.max(slots[1].last_rx_ms))
+                .map(|(k, _)| *k)
+            {
+                self.subflow_slots.remove(&oldest_key);
+            }
+        }
+        self.subflow_slots
+            .entry(key)
+            .or_insert_with(|| [EpochRxSlot::default(), EpochRxSlot::default()])
+    }
+
+    fn get_slots_mut(&mut self, dir_idx: usize, subflow_id: u16) -> Option<&mut [EpochRxSlot; 2]> {
+        if subflow_id == 0 {
+            Some(&mut self.default_slots[dir_idx])
+        } else {
+            self.subflow_slots.get_mut(&(dir_idx as u8, subflow_id))
+        }
+    }
+
+    fn evict_old(&mut self, now_ms: u64, evict_idle_after_ms: u64) {
+        for dir_slots in self.default_slots.iter_mut() {
+            for slot in dir_slots.iter_mut() {
+                if !slot.valid {
+                    continue;
+                }
+                let last = slot.last_rx_ms;
+                if last != 0 && now_ms.saturating_sub(last) > evict_idle_after_ms {
+                    slot.clear();
+                }
+            }
+        }
+        self.subflow_slots.retain(|_, slots| {
+            for slot in slots.iter_mut() {
+                if !slot.valid {
+                    continue;
+                }
+                let last = slot.last_rx_ms;
+                if last != 0 && now_ms.saturating_sub(last) > evict_idle_after_ms {
+                    slot.clear();
+                }
+            }
+            slots[0].valid || slots[1].valid
+        });
+    }
+
+    fn max_epoch(&self, mut max_epoch: u32) -> u32 {
+        for dir in 0..2 {
+            for slot in &self.default_slots[dir] {
+                if slot.valid {
+                    max_epoch = max_epoch.max(slot.epoch);
+                }
+            }
+        }
+        for slots in self.subflow_slots.values() {
+            for slot in slots {
+                if slot.valid {
+                    max_epoch = max_epoch.max(slot.epoch);
+                }
+            }
+        }
+        max_epoch
+    }
+
+    fn epoch_in_dir(&self, dir_idx: usize, epoch: u32) -> bool {
+        let default = &self.default_slots[dir_idx];
+        if (default[0].valid && default[0].epoch == epoch)
+            || (default[1].valid && default[1].epoch == epoch)
+        {
+            return true;
+        }
+        self.subflow_slots.iter().any(|(&(d, _), slots)| {
+            d as usize == dir_idx
+                && ((slots[0].valid && slots[0].epoch == epoch)
+                    || (slots[1].valid && slots[1].epoch == epoch))
+        })
+    }
+}
+
 #[derive(Clone, Default)]
 struct SyncRxGrace {
-    slots: [[EpochRxSlot; 2]; 2],
+    rx_state: RxReplayState,
     root_key: [u8; 32],
     generation: u32,
     key_cache: [[EpochKeySlot; 2]; 2],
@@ -190,7 +324,7 @@ struct SyncRxGrace {
 impl std::fmt::Debug for SyncRxGrace {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SyncRxGrace")
-            .field("slots", &self.slots)
+            .field("rx_state", &self.rx_state)
             .field("root_key", &"[REDACTED]")
             .field("generation", &self.generation)
             .field("key_cache", &self.key_cache)
@@ -202,7 +336,7 @@ impl std::fmt::Debug for SyncRxGrace {
 
 impl SyncRxGrace {
     fn clear(&mut self) {
-        self.slots = [[EpochRxSlot::default(), EpochRxSlot::default()]; 2];
+        self.rx_state.clear();
         self.root_key.fill(0);
         self.generation = 0;
         self.key_cache = [
@@ -215,13 +349,13 @@ impl SyncRxGrace {
 
     fn refresh(
         &mut self,
-        slots: [[EpochRxSlot; 2]; 2],
+        rx_state: RxReplayState,
         root_key: [u8; 32],
         generation: u32,
         key_cache: [[EpochKeySlot; 2]; 2],
         expires_at_ms: u64,
     ) {
-        self.slots = slots;
+        self.rx_state = rx_state;
         self.root_key = root_key;
         self.generation = generation;
         self.key_cache = key_cache;
@@ -250,11 +384,16 @@ pub struct SecureDatagramSession {
 
     send_epoch: AtomicU32,
     send_seq: [AtomicU64; 2],
+    subflow_send_seq: DashMap<(u8, u16), AtomicU64>,
     send_epoch_started_ms: AtomicU64,
     send_packets_since_epoch: AtomicU64,
 
-    rx_slots: Mutex<[[EpochRxSlot; 2]; 2]>,
-    key_cache: Mutex<[[EpochKeySlot; 2]; 2]>,
+    multipath_seq: AtomicBool,
+    next_subflow_id: AtomicU16,
+
+    rx_slots: Mutex<RxReplayState>,
+    key_cache: ArcSwap<[[EpochKeySlot; 2]; 2]>,
+    key_cache_write_lock: Mutex<()>,
     sync_rx_grace: Mutex<SyncRxGrace>,
     sync_rx_grace_expires_at_ms: AtomicU64,
 
@@ -274,8 +413,9 @@ impl std::fmt::Debug for SecureDatagramSession {
             .field("send_seq", &self.send_seq)
             .field("send_epoch_started_ms", &self.send_epoch_started_ms)
             .field("send_packets_since_epoch", &self.send_packets_since_epoch)
+            .field("multipath_seq", &self.multipath_seq.load(Ordering::Relaxed))
             .field("rx_slots", &self.rx_slots)
-            .field("key_cache", &self.key_cache)
+            .field("key_cache", &self.key_cache.load())
             .field("sync_rx_grace", &self.sync_rx_grace)
             .field(
                 "sync_rx_grace_expires_at_ms",
@@ -302,10 +442,6 @@ impl SecureDatagramSession {
         send_cipher_algorithm: String,
         recv_cipher_algorithm: String,
     ) -> Self {
-        let rx_slots = [
-            [EpochRxSlot::default(), EpochRxSlot::default()],
-            [EpochRxSlot::default(), EpochRxSlot::default()],
-        ];
         let key_cache = [
             [EpochKeySlot::default(), EpochKeySlot::default()],
             [EpochKeySlot::default(), EpochKeySlot::default()],
@@ -316,16 +452,39 @@ impl SecureDatagramSession {
             session_generation: AtomicU32::new(session_generation),
             send_epoch: AtomicU32::new(initial_epoch),
             send_seq: [AtomicU64::new(0), AtomicU64::new(0)],
+            subflow_send_seq: DashMap::new(),
             send_epoch_started_ms: AtomicU64::new(now_ms),
             send_packets_since_epoch: AtomicU64::new(0),
-            rx_slots: Mutex::new(rx_slots),
-            key_cache: Mutex::new(key_cache),
+            multipath_seq: AtomicBool::new(false),
+            next_subflow_id: AtomicU16::new(1),
+            rx_slots: Mutex::new(RxReplayState::default()),
+            key_cache: ArcSwap::from_pointee(key_cache),
+            key_cache_write_lock: Mutex::new(()),
             sync_rx_grace: Mutex::new(SyncRxGrace::default()),
             sync_rx_grace_expires_at_ms: AtomicU64::new(0),
             send_cipher_algorithm,
             recv_cipher_algorithm,
             invalidated: AtomicBool::new(false),
             decrypt_fail_count: AtomicU32::new(0),
+        }
+    }
+
+    pub fn is_multipath_seq_enabled(&self) -> bool {
+        self.multipath_seq.load(Ordering::Acquire)
+    }
+
+    pub fn set_multipath_seq(&self, enabled: bool) {
+        self.multipath_seq.store(enabled, Ordering::Release);
+    }
+
+    /// Monotonically allocates a non-zero `subflow_id` (1..=65535) for a `PeerConn`.
+    /// `subflow_id = 0` is reserved for classical / `RelayPeerMap` traffic.
+    pub fn allocate_subflow_id(&self) -> u16 {
+        loop {
+            let cur = self.next_subflow_id.fetch_add(1, Ordering::Relaxed);
+            if cur != 0 {
+                return cur;
+            }
         }
     }
 
@@ -354,17 +513,7 @@ impl SecureDatagramSession {
     pub fn next_sync_epoch(&self) -> u32 {
         let send_epoch = self.send_epoch.load(Ordering::Relaxed);
         let rx = self.rx_slots.lock().unwrap();
-        let mut max_epoch = send_epoch;
-        for dir in 0..2 {
-            let cur = rx[dir][0];
-            if cur.valid {
-                max_epoch = max_epoch.max(cur.epoch);
-            }
-            let prev = rx[dir][1];
-            if prev.valid {
-                max_epoch = max_epoch.max(prev.epoch);
-            }
-        }
+        let max_epoch = rx.max_epoch(send_epoch);
         max_epoch.wrapping_add(1)
     }
 
@@ -400,6 +549,7 @@ impl SecureDatagramSession {
         self.send_epoch.store(initial_epoch, Ordering::Relaxed);
         self.send_seq[0].store(0, Ordering::Relaxed);
         self.send_seq[1].store(0, Ordering::Relaxed);
+        self.subflow_send_seq.clear();
         self.send_epoch_started_ms
             .store(now_ms(), Ordering::Relaxed);
         self.send_packets_since_epoch.store(0, Ordering::Relaxed);
@@ -407,14 +557,15 @@ impl SecureDatagramSession {
         {
             let mut rx = self.rx_slots.lock().unwrap();
             let mut sync_rx_grace = self.sync_rx_grace.lock().unwrap();
-            let mut key_cache = self.key_cache.lock().unwrap();
+            let _kc_guard = self.key_cache_write_lock.lock().unwrap();
+            let current_kc = (**self.key_cache.load()).clone();
             if preserve_rx_grace {
                 let expires_at_ms = now_ms().saturating_add(Self::SYNC_RX_GRACE_AFTER_MS);
                 sync_rx_grace.refresh(
-                    *rx,
+                    rx.clone(),
                     old_root_key,
                     old_generation,
-                    key_cache.clone(),
+                    current_kc,
                     expires_at_ms,
                 );
                 self.sync_rx_grace_expires_at_ms
@@ -423,11 +574,11 @@ impl SecureDatagramSession {
                 sync_rx_grace.clear();
                 self.sync_rx_grace_expires_at_ms.store(0, Ordering::Relaxed);
             }
-            for dir in 0..2 {
-                rx[dir][0].clear();
-                rx[dir][1].clear();
-            }
-            key_cache.fill([EpochKeySlot::default(), EpochKeySlot::default()]);
+            rx.clear();
+            self.key_cache.store(Arc::new([
+                [EpochKeySlot::default(), EpochKeySlot::default()],
+                [EpochKeySlot::default(), EpochKeySlot::default()],
+            ]));
         }
     }
 
@@ -509,8 +660,18 @@ impl SecureDatagramSession {
         is_send: bool,
     ) -> Arc<dyn Encryptor> {
         let dir_idx = dir.idx();
-        let mut guard = self.key_cache.lock().unwrap();
-        for slot in guard[dir_idx].iter_mut() {
+        // Lock-free hot-path lookup via ArcSwap.
+        let cached = self.key_cache.load();
+        for slot in cached[dir_idx].iter() {
+            if slot.valid && slot.epoch == epoch && slot.generation == generation {
+                return slot.get_encryptor(is_send);
+            }
+        }
+        drop(cached);
+
+        let _write_guard = self.key_cache_write_lock.lock().unwrap();
+        let mut next_cache = (**self.key_cache.load()).clone();
+        for slot in next_cache[dir_idx].iter() {
             if slot.valid && slot.epoch == epoch && slot.generation == generation {
                 return slot.get_encryptor(is_send);
             }
@@ -529,11 +690,12 @@ impl SecureDatagramSession {
         };
         let ret = slot.get_encryptor(is_send);
 
-        if !guard[dir_idx][0].valid || guard[dir_idx][0].epoch == epoch {
-            guard[dir_idx][0] = slot;
+        if !next_cache[dir_idx][0].valid || next_cache[dir_idx][0].epoch == epoch {
+            next_cache[dir_idx][0] = slot;
         } else {
-            guard[dir_idx][1] = slot;
+            next_cache[dir_idx][1] = slot;
         }
+        self.key_cache.store(Arc::new(next_cache));
 
         ret
     }
@@ -562,13 +724,36 @@ impl SecureDatagramSession {
         }
     }
 
-    fn next_nonce(&self, dir: SecureDatagramDirection) -> (u32, u64, [u8; 12]) {
+    fn next_nonce(&self, dir: SecureDatagramDirection, subflow_id: u16) -> (u32, u64, [u8; 12]) {
         let now_ms = now_ms();
         self.maybe_rotate_epoch(now_ms);
-        let epoch = self.send_epoch.load(Ordering::Relaxed);
-        let seq = self.send_seq[dir.idx()].fetch_add(1, Ordering::Relaxed);
+        let raw_epoch = self.send_epoch.load(Ordering::Relaxed);
+        let multipath = self.is_multipath_seq_enabled();
+        let effective_subflow = if multipath { subflow_id } else { 0 };
+        let seq = if effective_subflow == 0 {
+            self.send_seq[dir.idx()].fetch_add(1, Ordering::Relaxed)
+        } else {
+            let key = (dir.idx() as u8, effective_subflow);
+            if let Some(counter) = self.subflow_send_seq.get(&key) {
+                counter.fetch_add(1, Ordering::Relaxed)
+            } else {
+                let entry = self
+                    .subflow_send_seq
+                    .entry(key)
+                    .or_insert_with(|| AtomicU64::new(0));
+                entry.fetch_add(1, Ordering::Relaxed)
+            }
+        };
         let mut nonce = [0u8; 12];
-        nonce[..4].copy_from_slice(&epoch.to_be_bytes());
+        let epoch = if multipath {
+            let epoch_u16 = (raw_epoch & 0xFFFF) as u16;
+            nonce[..2].copy_from_slice(&epoch_u16.to_be_bytes());
+            nonce[2..4].copy_from_slice(&effective_subflow.to_be_bytes());
+            u32::from(epoch_u16)
+        } else {
+            nonce[..4].copy_from_slice(&raw_epoch.to_be_bytes());
+            raw_epoch
+        };
         nonce[4..].copy_from_slice(&seq.to_be_bytes());
         (epoch, seq, nonce)
     }
@@ -576,24 +761,6 @@ impl SecureDatagramSession {
     fn parse_tail(payload: &[u8]) -> Option<[u8; 12]> {
         let tail = StandardAeadTail::ref_from_suffix(payload)?;
         Some(tail.nonce)
-    }
-
-    fn evict_old_rx_slots(rx: &mut [[EpochRxSlot; 2]; 2], now_ms: u64) {
-        for dir_slots in rx.iter_mut() {
-            for slot in dir_slots.iter_mut() {
-                if !slot.valid {
-                    continue;
-                }
-                let last = slot.last_rx_ms;
-                if last != 0 && now_ms.saturating_sub(last) > Self::EVICT_IDLE_AFTER_MS {
-                    slot.clear();
-                }
-            }
-        }
-    }
-
-    fn epoch_in_slots(slots: &[EpochRxSlot; 2], epoch: u32) -> bool {
-        slots[0].valid && slots[0].epoch == epoch || slots[1].valid && slots[1].epoch == epoch
     }
 
     fn sync_rx_grace_active(&self, now_ms: u64) -> bool {
@@ -608,52 +775,92 @@ impl SecureDatagramSession {
         false
     }
 
-    fn prune_key_cache(&self, rx: &[[EpochRxSlot; 2]; 2], sync_rx_grace: Option<&SyncRxGrace>) {
+    fn prune_key_cache(&self, rx: &RxReplayState, sync_rx_grace: Option<&SyncRxGrace>) {
         let send_epoch = self.send_epoch.load(Ordering::Relaxed);
-        let mut key_cache = self.key_cache.lock().unwrap();
+        let send_epoch_key = if self.is_multipath_seq_enabled() {
+            send_epoch & 0xFFFF
+        } else {
+            send_epoch
+        };
+        // Fast check without taking write lock if nothing needs pruning.
+        let current = self.key_cache.load();
+        let mut needs_prune = false;
         for d in 0..2 {
             for s in 0..2 {
-                if !key_cache[d][s].valid {
+                if !current[d][s].valid {
                     continue;
                 }
-                let e = key_cache[d][s].epoch;
-                let allowed = e == send_epoch
-                    || rx[d][0].valid && rx[d][0].epoch == e
-                    || rx[d][1].valid && rx[d][1].epoch == e
-                    || sync_rx_grace.is_some_and(|g| Self::epoch_in_slots(&g.slots[d], e));
+                let e = current[d][s].epoch;
+                let allowed = e == send_epoch_key
+                    || rx.epoch_in_dir(d, e)
+                    || sync_rx_grace.is_some_and(|g| g.rx_state.epoch_in_dir(d, e));
                 if !allowed {
-                    key_cache[d][s].valid = false;
+                    needs_prune = true;
+                    break;
                 }
             }
+            if needs_prune {
+                break;
+            }
+        }
+        if !needs_prune {
+            return;
+        }
+        drop(current);
+
+        let _write_guard = self.key_cache_write_lock.lock().unwrap();
+        let mut next_cache = (**self.key_cache.load()).clone();
+        let mut changed = false;
+        for d in 0..2 {
+            for s in 0..2 {
+                if !next_cache[d][s].valid {
+                    continue;
+                }
+                let e = next_cache[d][s].epoch;
+                let allowed = e == send_epoch_key
+                    || rx.epoch_in_dir(d, e)
+                    || sync_rx_grace.is_some_and(|g| g.rx_state.epoch_in_dir(d, e));
+                if !allowed {
+                    next_cache[d][s].valid = false;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.key_cache.store(Arc::new(next_cache));
         }
     }
 
     fn precheck_current_rx(
         &self,
-        rx: &[[EpochRxSlot; 2]; 2],
+        rx: &RxReplayState,
         epoch: u32,
+        subflow_id: u16,
         seq: u64,
         dir_idx: usize,
     ) -> bool {
-        if !rx[dir_idx][0].valid {
+        let Some(slots) = rx.get_slots(dir_idx, subflow_id) else {
+            return true;
+        };
+        if !slots[0].valid {
             return true;
         }
 
-        if rx[dir_idx][0].valid && epoch == rx[dir_idx][0].epoch {
-            return rx[dir_idx][0].window.can_accept(seq);
+        if slots[0].valid && epoch == slots[0].epoch {
+            return slots[0].window.can_accept(seq);
         }
 
-        if rx[dir_idx][1].valid && epoch == rx[dir_idx][1].epoch {
-            return rx[dir_idx][1].window.can_accept(seq);
+        if slots[1].valid && epoch == slots[1].epoch {
+            return slots[1].window.can_accept(seq);
         }
 
-        if rx[dir_idx][0].valid && epoch > rx[dir_idx][0].epoch {
+        if slots[0].valid && epoch > slots[0].epoch {
             let mut baseline_epoch = self.send_epoch.load(Ordering::Relaxed);
-            if rx[dir_idx][0].valid {
-                baseline_epoch = baseline_epoch.max(rx[dir_idx][0].epoch);
+            if slots[0].valid {
+                baseline_epoch = baseline_epoch.max(slots[0].epoch);
             }
-            if rx[dir_idx][1].valid {
-                baseline_epoch = baseline_epoch.max(rx[dir_idx][1].epoch);
+            if slots[1].valid {
+                baseline_epoch = baseline_epoch.max(slots[1].epoch);
             }
             let max_allowed_epoch =
                 baseline_epoch.saturating_add(Self::MAX_ACCEPTED_RX_EPOCH_AHEAD);
@@ -670,18 +877,21 @@ impl SecureDatagramSession {
     fn precheck_replay(
         &self,
         epoch: u32,
+        subflow_id: u16,
         seq: u64,
         dir: SecureDatagramDirection,
         now_ms: u64,
     ) -> ReplayCheck {
         let dir_idx = dir.idx();
         let mut rx = self.rx_slots.lock().unwrap();
-        Self::evict_old_rx_slots(&mut rx, now_ms);
+        rx.evict_old(now_ms, Self::EVICT_IDLE_AFTER_MS);
         let sync_rx_grace = if self.sync_rx_grace_active(now_ms) {
             let mut sync_rx_grace = self.sync_rx_grace.lock().unwrap();
             sync_rx_grace.maybe_expire(now_ms);
             if sync_rx_grace.valid {
-                Self::evict_old_rx_slots(&mut sync_rx_grace.slots, now_ms);
+                sync_rx_grace
+                    .rx_state
+                    .evict_old(now_ms, Self::EVICT_IDLE_AFTER_MS);
                 Some(sync_rx_grace)
             } else {
                 self.sync_rx_grace_expires_at_ms.store(0, Ordering::Relaxed);
@@ -693,14 +903,11 @@ impl SecureDatagramSession {
 
         let grace_can_accept = sync_rx_grace
             .as_ref()
-            .and_then(|g| {
-                g.slots[dir_idx]
-                    .iter()
-                    .find(|slot| slot.valid && slot.epoch == epoch)
-            })
+            .and_then(|g| g.rx_state.get_slots(dir_idx, subflow_id))
+            .and_then(|slots| slots.iter().find(|slot| slot.valid && slot.epoch == epoch))
             .is_some_and(|slot| slot.window.can_accept(seq));
 
-        let current_can_accept = self.precheck_current_rx(&rx, epoch, seq, dir_idx);
+        let current_can_accept = self.precheck_current_rx(&rx, epoch, subflow_id, seq, dir_idx);
 
         match (current_can_accept, grace_can_accept) {
             (true, true) => ReplayCheck::CurrentOrGrace,
@@ -713,6 +920,7 @@ impl SecureDatagramSession {
     fn commit_replay(
         &self,
         epoch: u32,
+        subflow_id: u16,
         seq: u64,
         dir: SecureDatagramDirection,
         now_ms: u64,
@@ -720,12 +928,14 @@ impl SecureDatagramSession {
     ) -> bool {
         let dir_idx = dir.idx();
         let mut rx = self.rx_slots.lock().unwrap();
-        Self::evict_old_rx_slots(&mut rx, now_ms);
+        rx.evict_old(now_ms, Self::EVICT_IDLE_AFTER_MS);
         let mut sync_rx_grace = if self.sync_rx_grace_active(now_ms) {
             let mut sync_rx_grace = self.sync_rx_grace.lock().unwrap();
             sync_rx_grace.maybe_expire(now_ms);
             if sync_rx_grace.valid {
-                Self::evict_old_rx_slots(&mut sync_rx_grace.slots, now_ms);
+                sync_rx_grace
+                    .rx_state
+                    .evict_old(now_ms, Self::EVICT_IDLE_AFTER_MS);
                 Some(sync_rx_grace)
             } else {
                 self.sync_rx_grace_expires_at_ms.store(0, Ordering::Relaxed);
@@ -738,11 +948,13 @@ impl SecureDatagramSession {
         let accepted = if use_grace {
             if let Some(grace) = sync_rx_grace.as_mut() {
                 let mut accepted = false;
-                for slot in grace.slots[dir_idx].iter_mut() {
-                    if slot.valid && slot.epoch == epoch {
-                        slot.last_rx_ms = now_ms;
-                        accepted = slot.window.accept(seq);
-                        break;
+                if let Some(slots) = grace.rx_state.get_slots_mut(dir_idx, subflow_id) {
+                    for slot in slots.iter_mut() {
+                        if slot.valid && slot.epoch == epoch {
+                            slot.last_rx_ms = now_ms;
+                            accepted = slot.window.accept(seq);
+                            break;
+                        }
                     }
                 }
                 accepted
@@ -750,42 +962,43 @@ impl SecureDatagramSession {
                 false
             }
         } else {
-            if !rx[dir_idx][0].valid {
-                rx[dir_idx][0] = EpochRxSlot {
+            let slots = rx.get_or_insert_slots_mut(dir_idx, subflow_id);
+            if !slots[0].valid {
+                slots[0] = EpochRxSlot {
                     epoch,
-                    window: ReplayWindow256::default(),
+                    window: ReplayWindow4096::default(),
                     last_rx_ms: now_ms,
                     valid: true,
                 };
             }
 
-            if rx[dir_idx][0].valid && epoch == rx[dir_idx][0].epoch {
-                rx[dir_idx][0].last_rx_ms = now_ms;
-                rx[dir_idx][0].window.accept(seq)
-            } else if rx[dir_idx][1].valid && epoch == rx[dir_idx][1].epoch {
-                rx[dir_idx][1].last_rx_ms = now_ms;
-                rx[dir_idx][1].window.accept(seq)
-            } else if rx[dir_idx][0].valid && epoch > rx[dir_idx][0].epoch {
+            if slots[0].valid && epoch == slots[0].epoch {
+                slots[0].last_rx_ms = now_ms;
+                slots[0].window.accept(seq)
+            } else if slots[1].valid && epoch == slots[1].epoch {
+                slots[1].last_rx_ms = now_ms;
+                slots[1].window.accept(seq)
+            } else if slots[0].valid && epoch > slots[0].epoch {
                 let mut baseline_epoch = self.send_epoch.load(Ordering::Relaxed);
-                if rx[dir_idx][0].valid {
-                    baseline_epoch = baseline_epoch.max(rx[dir_idx][0].epoch);
+                if slots[0].valid {
+                    baseline_epoch = baseline_epoch.max(slots[0].epoch);
                 }
-                if rx[dir_idx][1].valid {
-                    baseline_epoch = baseline_epoch.max(rx[dir_idx][1].epoch);
+                if slots[1].valid {
+                    baseline_epoch = baseline_epoch.max(slots[1].epoch);
                 }
                 let max_allowed_epoch =
                     baseline_epoch.saturating_add(Self::MAX_ACCEPTED_RX_EPOCH_AHEAD);
                 if epoch > max_allowed_epoch {
                     false
                 } else {
-                    rx[dir_idx][1] = rx[dir_idx][0];
-                    rx[dir_idx][0] = EpochRxSlot {
+                    slots[1] = slots[0];
+                    slots[0] = EpochRxSlot {
                         epoch,
-                        window: ReplayWindow256::default(),
+                        window: ReplayWindow4096::default(),
                         last_rx_ms: now_ms,
                         valid: true,
                     };
-                    rx[dir_idx][0].window.accept(seq)
+                    slots[0].window.accept(seq)
                 }
             } else {
                 false
@@ -812,10 +1025,19 @@ impl SecureDatagramSession {
         dir: SecureDatagramDirection,
         pkt: &mut ZCPacket,
     ) -> Result<(), anyhow::Error> {
+        self.encrypt_payload_for_subflow(dir, 0, pkt)
+    }
+
+    pub fn encrypt_payload_for_subflow(
+        &self,
+        dir: SecureDatagramDirection,
+        subflow_id: u16,
+        pkt: &mut ZCPacket,
+    ) -> Result<(), anyhow::Error> {
         if !self.is_valid() {
             return Err(anyhow!("session invalidated"));
         }
-        let (epoch, _seq, nonce_bytes) = self.next_nonce(dir);
+        let (epoch, _seq, nonce_bytes) = self.next_nonce(dir, subflow_id);
         let encryptor = self.get_or_create_encryptor(epoch, dir, self.session_generation(), true);
         if let Err(e) = encryptor.encrypt_with_nonce(pkt, Some(nonce_bytes.as_slice())) {
             tracing::warn!(?e, "secure datagram session encrypt failed, invalidating");
@@ -835,11 +1057,21 @@ impl SecureDatagramSession {
         }
         let nonce_bytes =
             Self::parse_tail(ciphertext_with_tail.payload()).ok_or_else(|| anyhow!("no tail"))?;
-        let epoch = u32::from_be_bytes(nonce_bytes[..4].try_into().unwrap());
+        let (epoch, subflow_id) = if self.is_multipath_seq_enabled() {
+            (
+                u32::from(u16::from_be_bytes(nonce_bytes[..2].try_into().unwrap())),
+                u16::from_be_bytes(nonce_bytes[2..4].try_into().unwrap()),
+            )
+        } else {
+            (
+                u32::from_be_bytes(nonce_bytes[..4].try_into().unwrap()),
+                0u16,
+            )
+        };
         let seq = u64::from_be_bytes(nonce_bytes[4..].try_into().unwrap());
 
         let now_ms = now_ms();
-        let replay_check = self.precheck_replay(epoch, seq, dir, now_ms);
+        let replay_check = self.precheck_replay(epoch, subflow_id, seq, dir, now_ms);
         let used_grace = match replay_check {
             ReplayCheck::Rejected => return Err(anyhow!("replay rejected")),
             ReplayCheck::Current => {
@@ -884,7 +1116,7 @@ impl SecureDatagramSession {
         };
         self.decrypt_fail_count.store(0, Ordering::Relaxed);
 
-        if !self.commit_replay(epoch, seq, dir, now_ms, used_grace) {
+        if !self.commit_replay(epoch, subflow_id, seq, dir, now_ms, used_grace) {
             return Err(anyhow!("replay rejected"));
         }
 
@@ -924,11 +1156,11 @@ mod tests {
             dir: SecureDatagramDirection,
             now_ms: u64,
         ) -> bool {
-            match self.precheck_replay(epoch, seq, dir, now_ms) {
+            match self.precheck_replay(epoch, 0, seq, dir, now_ms) {
                 ReplayCheck::Rejected => false,
-                ReplayCheck::Current => self.commit_replay(epoch, seq, dir, now_ms, false),
+                ReplayCheck::Current => self.commit_replay(epoch, 0, seq, dir, now_ms, false),
                 ReplayCheck::Grace | ReplayCheck::CurrentOrGrace => {
-                    self.commit_replay(epoch, seq, dir, now_ms, true)
+                    self.commit_replay(epoch, 0, seq, dir, now_ms, true)
                 }
             }
         }
@@ -1075,7 +1307,7 @@ mod tests {
 
     #[test]
     fn replay_window_shift_preserves_bits() {
-        let mut w = ReplayWindow256::default();
+        let mut w = ReplayWindow4096::default();
         for i in 0..10u64 {
             assert!(w.accept(i), "seq {i} should be accepted");
         }
@@ -1090,7 +1322,7 @@ mod tests {
 
     #[test]
     fn replay_window_out_of_order_within_window() {
-        let mut w = ReplayWindow256::default();
+        let mut w = ReplayWindow4096::default();
         for i in (0..=20u64).step_by(2) {
             assert!(w.accept(i), "seq {i} should be accepted");
         }
@@ -1100,6 +1332,140 @@ mod tests {
         for i in 0..=20u64 {
             assert!(!w.accept(i), "seq {i} should be rejected as replay");
         }
+        // Verify 4096-bit span: accept 4095 ahead, then seq 1..4094 out of order.
+        let mut w2 = ReplayWindow4096::default();
+        assert!(w2.accept(4095));
+        assert!(w2.accept(0));
+        assert!(!w2.accept(0));
+        assert!(w2.accept(4096));
+        assert!(!w2.accept(0), "seq 0 fell outside 4096-bit window");
+        assert!(w2.accept(1), "seq 1 still inside 4096-bit window");
+    }
+
+    #[test]
+    #[cfg(any(
+        feature = "aes-gcm",
+        feature = "openssl-crypto",
+        feature = "ring-crypto"
+    ))]
+    fn multipath_subflow_nonce_zero_replay_rejects_under_50ms_rtt_skew_10k_packets() {
+        use crate::packet::PacketType;
+        use std::collections::VecDeque;
+
+        let root_key = SecureDatagramSession::new_root_key();
+        let sender = SecureDatagramSession::new(
+            root_key,
+            1,
+            0,
+            "aes-256-gcm".to_string(),
+            "aes-256-gcm".to_string(),
+        );
+        let receiver = SecureDatagramSession::new(
+            root_key,
+            1,
+            0,
+            "aes-256-gcm".to_string(),
+            "aes-256-gcm".to_string(),
+        );
+        sender.set_multipath_seq(true);
+        receiver.set_multipath_seq(true);
+
+        let subflow_fast = sender.allocate_subflow_id();
+        let subflow_slow = sender.allocate_subflow_id();
+        assert_ne!(subflow_fast, 0);
+        assert_ne!(subflow_slow, 0);
+        assert_ne!(subflow_fast, subflow_slow);
+
+        // Simulate 10,000 packets split across 2 parallel subflows where subflow_slow
+        // has a 50ms RTT skew (~5,000 packets behind at 100k pps, far exceeding even 4096).
+        const TOTAL_PACKETS: usize = 10_000;
+        const SKEW_PACKETS: usize = 5_000;
+        let mut slow_queue: VecDeque<(Vec<u8>, ZCPacket)> = VecDeque::with_capacity(SKEW_PACKETS);
+        let mut rejects = 0usize;
+
+        for i in 0..TOTAL_PACKETS {
+            let payload = format!("pkt-{i}").into_bytes();
+            let mut pkt = ZCPacket::new_with_payload(&payload);
+            pkt.fill_peer_manager_hdr(10, 20, PacketType::Data as u8);
+
+            if i % 2 == 0 {
+                sender
+                    .encrypt_payload_for_subflow(
+                        SecureDatagramDirection::AToB,
+                        subflow_fast,
+                        &mut pkt,
+                    )
+                    .unwrap();
+                if receiver
+                    .decrypt_payload(SecureDatagramDirection::AToB, &mut pkt)
+                    .is_err()
+                {
+                    rejects += 1;
+                } else {
+                    assert_eq!(pkt.payload(), payload.as_slice());
+                }
+            } else {
+                sender
+                    .encrypt_payload_for_subflow(
+                        SecureDatagramDirection::AToB,
+                        subflow_slow,
+                        &mut pkt,
+                    )
+                    .unwrap();
+                slow_queue.push_back((payload, pkt));
+            }
+
+            if slow_queue.len() >= SKEW_PACKETS / 2 {
+                let (expected, mut delayed) = slow_queue.pop_front().unwrap();
+                if receiver
+                    .decrypt_payload(SecureDatagramDirection::AToB, &mut delayed)
+                    .is_err()
+                {
+                    rejects += 1;
+                } else {
+                    assert_eq!(delayed.payload(), expected.as_slice());
+                }
+            }
+        }
+
+        while let Some((expected, mut delayed)) = slow_queue.pop_front() {
+            if receiver
+                .decrypt_payload(SecureDatagramDirection::AToB, &mut delayed)
+                .is_err()
+            {
+                rejects += 1;
+            } else {
+                assert_eq!(delayed.payload(), expected.as_slice());
+            }
+        }
+
+        assert_eq!(
+            rejects, 0,
+            "per-subflow nonce partitioning must have 0 replay rejections under 50ms RTT skew"
+        );
+    }
+
+    #[test]
+    fn subflow_rx_map_is_bounded_at_64_with_oldest_eviction() {
+        let s = SecureDatagramSession::new(
+            SecureDatagramSession::new_root_key(),
+            1,
+            0,
+            "aes-256-gcm".to_string(),
+            "aes-256-gcm".to_string(),
+        );
+        s.set_multipath_seq(true);
+
+        let base_ms = now_ms();
+        for sf in 1..=80u16 {
+            let t = base_ms + u64::from(sf);
+            assert!(s.commit_replay(0, sf, 1, SecureDatagramDirection::AToB, t, false));
+        }
+        let rx = s.rx_slots.lock().unwrap();
+        assert_eq!(rx.subflow_slots.len(), RxReplayState::MAX_ACTIVE_SUBFLOWS);
+        // Oldest subflows (1..=16) should have been evicted; newest (17..=80) retained.
+        assert!(!rx.subflow_slots.contains_key(&(0, 1)));
+        assert!(rx.subflow_slots.contains_key(&(0, 80)));
     }
 
     #[test]

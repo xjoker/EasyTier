@@ -1641,6 +1641,16 @@ impl PeerManagerCore {
         }
     }
 
+    pub fn direct_conn_count(&self, peer_id: PeerId) -> usize {
+        if let Some(peer) = self.peers.get_peer_by_id(peer_id) {
+            peer.direct_conn_count()
+        } else if self.foreign_network_client.get_peer_map().has_peer(peer_id) {
+            1
+        } else {
+            0
+        }
+    }
+
     pub async fn add_client_tunnel(
         &self,
         tunnel: Box<dyn Tunnel>,
