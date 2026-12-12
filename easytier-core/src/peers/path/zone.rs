@@ -111,6 +111,27 @@ impl ZonePolicy {
         norm == "border" || norm.starts_with("border-") || norm == "ix" || norm.starts_with("ix-")
     }
 
+    /// `true` when this node advertises that border gateways must not auto-dial it.
+    pub fn refuses_border_dials(&self) -> bool {
+        self.is_enabled() && !self.allow_border_gateways
+    }
+
+    /// `true` when a remote that refuses border dials would be refusing ours.
+    /// Gating by the dialer alone is not enough: a border node passes its own
+    /// policy toward any zone and would dial straight into the refusing node.
+    pub fn is_refused_by_remote(
+        &self,
+        remote_zone: Option<&str>,
+        remote_no_border_p2p: bool,
+    ) -> bool {
+        let Some(local) = self.zone.as_deref() else {
+            return false;
+        };
+        remote_no_border_p2p
+            && Self::is_border_zone(local)
+            && remote_zone.and_then(normalize_zone).as_deref() != Some(local)
+    }
+
     /// Evaluates whether auto-P2P / auto-direct-connect is permitted to a remote peer.
     ///
     /// Rules:
@@ -327,6 +348,21 @@ mod tests {
             std::env::remove_var(ENV_ALLOW_BORDER_P2P);
             std::env::remove_var(ENV_NODE_ZONE);
         }
+    }
+
+    #[test]
+    fn border_dialer_honors_remote_refusal() {
+        let ix = ZonePolicy::new(Some("ix-jp"), Vec::<&str>::new(), false);
+        assert!(ix.is_refused_by_remote(Some("cn"), true));
+        assert!(!ix.is_refused_by_remote(Some("cn"), false));
+        assert!(!ix.is_refused_by_remote(Some("ix-jp"), true));
+        let cn = ZonePolicy::new(Some("cn"), Vec::<&str>::new(), false);
+        assert!(!cn.is_refused_by_remote(Some("jp"), true));
+
+        let mut edge = ZonePolicy::new(Some("cn"), Vec::<&str>::new(), true);
+        assert!(!edge.refuses_border_dials());
+        edge.allow_border_gateways = false;
+        assert!(edge.refuses_border_dials());
     }
 
     fn ix_topology(me_allows_border: bool) -> Vec<(&'static str, &'static str, ZonePolicy)> {

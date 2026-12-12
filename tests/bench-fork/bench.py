@@ -13,6 +13,7 @@ Tracks:
   B5  Multi-IX, Multi-Exit & NodeZone (B5a dual-IX failover, B5b multi-exit ext-target, B5c fail_closed)
   B6  PQC Handshake & Handoff (B6a cold TCP & UDP MTU 1280 median of 10, B6b relay->direct handoff)
   B7  Soak (--soak)
+  B8  Real OSPF multi-hop via ix-* relays, NodeZone gating, failover, ET_REQUIRE_PQC (fork-only, asserts)
 """
 
 from __future__ import annotations
@@ -46,7 +47,7 @@ DEFAULT_RESULTS_DIR = SCRIPT_DIR / "results"
 DEFAULT_TARGET = "aarch64-unknown-linux-gnu.2.31"
 DEFAULT_IMAGE = "easytier-e2e:local"
 
-ALL_TRACKS = ["B1", "B2", "B3", "B4", "B5", "B6"]
+ALL_TRACKS = ["B1", "B2", "B3", "B4", "B5", "B6", "B8"]
 
 # ANSI colors for terminal delta scoreboard
 GREEN = "\033[32m"
@@ -602,6 +603,7 @@ class BenchmarkSuite:
         self.iperf_time = iperf_time
         self.soak_duration = soak_duration
         self.results: Dict[str, Any] = {}
+        self.assertion_failures: List[str] = []
 
     def _bin_for(self, variant: str) -> Path:
         return self.fork_bin if variant == "fork" else self.upstream_bin
@@ -1579,6 +1581,451 @@ class BenchmarkSuite:
         )
 
     # ------------------------------------------------------------------
+    # Track B8: Real OSPF multi-hop, NodeZone gating, failover, strict PQC
+    #
+    #   home(cn) -- tencent(cn) -- ix-jp / ix-hk (no_tun) -- jp-node / hk-node
+    #   home also shares a network with ix-jp: only policy may keep it off.
+    # ------------------------------------------------------------------
+
+    # link name -> (subnet octet, end A, end B, one-way netem delay ms).
+    # End A is host .2, end B is host .3.
+    B8_LINKS: Dict[str, Tuple[int, str, str, int]] = {
+        "home-tc": (80, "home", "tencent", 5),
+        "home-ixjp": (81, "home", "ix-jp", 1),
+        "tc-ixjp": (82, "tencent", "ix-jp", 10),
+        "tc-ixhk": (83, "tencent", "ix-hk", 10),
+        "ixjp-jp": (84, "ix-jp", "jp-node", 5),
+        "ixjp-hk": (85, "ix-jp", "hk-node", 40),
+        "ixhk-jp": (86, "ix-hk", "jp-node", 40),
+        "ixhk-hk": (87, "ix-hk", "hk-node", 5),
+    }
+    # name -> (vpn ip, zone, manually dialed [(link, peer end)], extra flags)
+    B8_NODES: Dict[str, Tuple[str, str, List[Tuple[str, str]], Dict[str, Any]]] = {
+        "tencent": ("10.144.0.2", "cn", [("tc-ixjp", "ix-jp"), ("tc-ixhk", "ix-hk")], {}),
+        "ix-jp": ("10.144.0.11", "ix-jp", [], {"no_tun": True}),
+        "ix-hk": ("10.144.0.12", "ix-hk", [], {"no_tun": True}),
+        "jp-node": ("10.144.0.21", "jp", [("ixjp-jp", "ix-jp"), ("ixhk-jp", "ix-hk")], {}),
+        "hk-node": ("10.144.0.22", "hk", [("ixjp-hk", "ix-jp"), ("ixhk-hk", "ix-hk")], {}),
+        "home": ("10.144.0.1", "cn", [("home-tc", "tencent")], {}),
+    }
+    B8_SECURE = "[secure_mode]\nenabled = true"
+    B8_PREFERRED_IX = {"jp-node": "ix-jp", "hk-node": "ix-hk"}
+    B8_CASES: Dict[str, Tuple[str, bool]] = {
+        "B8a_home_reach_jp_hk_rtt": ("ms", False),
+        "B8b_home_ix_underlay_packets": ("pkts", False),
+        "B8c_path_via_expected_ix": ("pass", True),
+        "B8d_ixjp_kill_failover": ("ms", False),
+        "B8e_multihop_throughput": ("Mbps", True),
+        "B8f_require_pqc_rejects_upstream": ("rejected", True),
+    }
+
+    @classmethod
+    def _b8_ip(cls, link: str, node: str) -> str:
+        octet, a, b, _ = cls.B8_LINKS[link]
+        host = {a: 2, b: 3}[node]
+        return f"172.30.{octet}.{host}"
+
+    def _b8_cli(self, container: str, what: str) -> Dict[str, Dict[str, Any]]:
+        """`easytier-cli -o json <what>` rows keyed by hostname."""
+        res = self.env.exec(
+            container, f"/opt/easytier/easytier-cli -o json {what} 2>/dev/null", check=False
+        )
+        try:
+            data = json.loads(res.stdout)
+        except ValueError:
+            return {}
+        if not isinstance(data, list):
+            return {}
+        return {r["hostname"]: r for r in data if isinstance(r, dict) and "hostname" in r}
+
+    def _b8_hops(
+        self, c: Dict[str, str], targets: Sequence[str]
+    ) -> Dict[str, Dict[str, str]]:
+        destinations = {"home": targets, "tencent": targets,
+                        **{target: ("home",) for target in targets}}
+        hops = {}
+        for src, peers in destinations.items():
+            routes = self._b8_cli(c[src], "route")
+            hops[src] = {dst: routes.get(dst, {}).get("next_hop_hostname", "-") for dst in peers}
+        return hops
+
+    @staticmethod
+    def _b8_expected_hops(ixes: Dict[str, str]) -> Dict[str, Dict[str, str]]:
+        return {
+            "home": dict.fromkeys(ixes, "tencent"),
+            "tencent": ixes,
+            **{target: {"home": ix} for target, ix in ixes.items()},
+        }
+
+    def _b8_wait(self, what: str, probe: Callable[[], bool], timeout_s: float) -> bool:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if probe():
+                return True
+            time.sleep(0.5)
+        print(f"  [b8] timed out after {timeout_s:.0f}s waiting for {what}")
+        return False
+
+    def _b8_uplink_counters(self, tencent: str) -> Dict[Tuple[str, str], int]:
+        paths = {}
+        for ix, link in (("ix-jp", "tc-ixjp"), ("ix-hk", "tc-ixhk")):
+            dev = self.env.get_iface_for_ip(tencent, self._b8_ip(link, "tencent"))
+            for direction in ("tx", "rx"):
+                paths[ix, direction] = f"/sys/class/net/{dev}/statistics/{direction}_bytes"
+        values = self.env.exec(tencent, ["cat", *paths.values()]).stdout.split()
+        return dict(zip(paths, map(int, values), strict=True))
+
+    def _b8_uplink_deltas(
+        self, tencent: str, before: Dict[Tuple[str, str], int]
+    ) -> Dict[str, Dict[str, int]]:
+        after = self._b8_uplink_counters(tencent)
+        return {
+            ix: {d: after[ix, d] - before[ix, d] for d in ("tx", "rx")}
+            for ix in ("ix-jp", "ix-hk")
+        }
+
+    def _b8_packets(self, container: str, chain: str, ip: str) -> int:
+        out = self.env.exec(container, ["iptables-save", "-c", "-t", "filter"]).stdout
+        direction = "-s" if chain == "INPUT" else "-d"
+        rule = re.search(
+            rf"^\[(\d+):\d+\] -A {chain} {direction} {re.escape(ip)}/32(?: |$)",
+            out, re.MULTILINE,
+        )
+        if rule is None:
+            raise RuntimeError(f"Missing packet counter on {container} {chain} {ip}")
+        return int(rule[1])
+
+    def _b8_build(self) -> Dict[str, str]:
+        self.env.reset_topology()
+        nets = {
+            link: self.env.create_network(f"b8-{link}", f"172.30.{spec[0]}.0/24")
+            for link, spec in self.B8_LINKS.items()
+        }
+        c: Dict[str, str] = {}
+        for link, (_octet, a, b, delay) in self.B8_LINKS.items():
+            for node in (a, b):
+                ip = self._b8_ip(link, node)
+                if node not in c:
+                    c[node] = self.env.start_container(node, nets[link], ip, bin_dir=self.fork_bin)
+                else:
+                    self.env.connect_network(c[node], nets[link], ip)
+                dev = self.env.get_iface_for_ip(c[node], ip)
+                self.env.exec(c[node], f"tc qdisc add dev {dev} root netem delay {delay}ms")
+
+        # Some docker hosts (OrbStack) route between bridge networks through the default
+        # gateway. Drop it so only the links above exist.
+        for cont in c.values():
+            self.env.exec(cont, "while ip route del default 2>/dev/null; do :; done")
+
+        # Preconditions: only the links above exist, and home really can reach ix-jp.
+        far = self._b8_ip("ixjp-jp", "jp-node")
+        if self.env.exec(c["home"], f"ping -c 1 -W 1 {far}", check=False).returncode == 0:
+            raise RuntimeError("home reaches jp-node's underlay directly; networks not isolated")
+        ix_direct = self._b8_ip("home-ixjp", "ix-jp")
+        self.env.exec(c["home"], f"ping -c 1 -W 1 {ix_direct}")
+        # Installed before any easytier process starts, so the counters see every packet.
+        self.env.exec(c["home"], f"iptables -A OUTPUT -d {ix_direct}")
+        self.env.exec(c["home"], f"iptables -A INPUT -s {ix_direct}")
+
+        for node, (vpn_ip, zone, dials, flags) in self.B8_NODES.items():
+            env = {"ET_NODE_ZONE": zone}
+            if node == "home":
+                env["ET_ZONE_FAIL_CLOSED"] = "true"
+                env["ET_ALLOW_BORDER_P2P"] = "false"
+            if node in ("home", "tencent"):
+                env["ET_REQUIRE_PQC"] = "true"
+            self.env.start_easytier(
+                c[node],
+                make_base_toml(
+                    hostname=node,
+                    ipv4=vpn_ip,
+                    listeners=["udp://0.0.0.0:11010"],
+                    peers=[f"udp://{self._b8_ip(link, end)}:11010" for link, end in dials],
+                    flags=flags,
+                    extra_sections=self.B8_SECURE,
+                ),
+                env_vars=env,
+            )
+        return c
+
+    def _b8_failover(self, c: Dict[str, str], target_ip: str) -> RunSample:
+        """Measure from the kill request to the first reply to a post-kill probe."""
+        home = c["home"]
+        self.env.exec(
+            home, f"exec stdbuf -oL ping -D -i 0.05 -w 180 {target_ip} >/tmp/failover.log 2>&1",
+            detach=True,
+        )
+
+        def replies() -> List[Tuple[float, float]]:
+            log = self.env.exec(home, "cat /tmp/failover.log", check=False).stdout
+            return [(float(ts), float(rtt)) for ts, rtt in re.findall(
+                r"^\[([0-9.]+)\] .*icmp_seq=\d+ ttl=\d+ time=([0-9.]+) ms$",
+                log, re.MULTILINE,
+            )]
+
+        target = ("jp-node",)
+        before = self._b8_expected_hops({"jp-node": "ix-jp"})
+
+        def _active_jp_path() -> bool:
+            if self._b8_hops(c, target) != before:
+                return False
+            last_replies = replies()
+            now = float(self.env.exec(home, "date +%s.%N").stdout)
+            return bool(last_replies and now - last_replies[-1][0] < 1.0)
+
+        try:
+            if not self._b8_wait("live jp-node path via ix-jp", _active_jp_path, 45.0):
+                return RunSample(0.0, error_count=1, extra={
+                    "next_hops_before": self._b8_hops(c, target),
+                    "error": "preferred path unavailable before kill",
+                })
+
+            t_kill = float(self.env.exec(home, "date +%s.%N").stdout)
+            run_cmd(["docker", "kill", c["ix-jp"]])
+            t_stopped = float(self.env.exec(home, "date +%s.%N").stdout)
+            resumed: List[Tuple[float, float]] = []
+
+            def _resumed() -> bool:
+                # A reply to an in-flight pre-kill request does not prove failover.
+                resumed[:] = [(ts, rtt) for ts, rtt in replies() if ts - rtt / 1000 > t_stopped]
+                return bool(resumed)
+
+            recovered = self._b8_wait("reply to a post-kill probe", _resumed, 120.0)
+            after = self._b8_expected_hops({"jp-node": "ix-hk"})
+            rerouted = self._b8_wait(
+                "jp-node path via ix-hk", lambda: self._b8_hops(c, target) == after, 30.0
+            )
+            ts, rtt = resumed[0] if recovered else (t_kill, 0.0)
+            ok = recovered and rerouted
+            return RunSample((ts - t_kill) * 1000, error_count=int(not ok),
+                             tunnel_tx_rx_verified=ok, extra={
+                "next_hops_before": before,
+                "next_hops_after": self._b8_hops(c, target),
+                "first_reply_rtt_ms": rtt,
+                "probe_interval_ms": 50,
+            })
+        finally:
+            self.env.exec(home, "pkill -x ping", check=False)
+
+    def _b8_topology_run(self, out: Dict[str, RunSample]) -> None:
+        def record(case: str, value: float, ok: bool, **extra: Any) -> None:
+            out[case] = RunSample(
+                value, error_count=int(not ok), tunnel_tx_rx_verified=ok, extra=extra
+            )
+
+        preferred = self.B8_PREFERRED_IX
+        targets = tuple(preferred)
+        c = self._b8_build()
+        vpn = {n: spec[0] for n, spec in self.B8_NODES.items()}
+        # Give the background auto-connect tasks time to try the shared underlay.
+        time.sleep(15.0)
+        expected = self._b8_expected_hops(preferred)
+        converged = self._b8_wait(
+            "preferred routes in both directions", lambda: self._b8_hops(c, targets) == expected, 90.0
+        )
+
+        pings = {n: self.env.run_ping_20hz(c["home"], vpn[n], count=40) for n in targets}
+        record(
+            "B8a_home_reach_jp_hk_rtt",
+            pings["jp-node"]["p50_ms"],
+            all(p["received"] == 40 and p["loss_pct"] == 0 for p in pings.values()),
+            pings=pings,
+        )
+
+        # (c) Route tables and traffic counters confirm both directions of each path.
+        hops = self._b8_hops(c, targets)
+        link_bytes = {}
+        for node in targets:
+            before = self._b8_uplink_counters(c["tencent"])
+            self.env.exec(c["home"], f"ping -q -i 0.01 -c 400 -s 1172 -W 2 {vpn[node]}", check=False)
+            link_bytes[node] = self._b8_uplink_deltas(c["tencent"], before)
+        ok = (
+            converged
+            and hops == expected
+            and all(
+                all(value > 400_000 for value in counts.values()) if ix == preferred[node]
+                else all(value < 100_000 for value in counts.values())
+                for node, uplinks in link_bytes.items()
+                for ix, counts in uplinks.items()
+            )
+        )
+        record(
+            "B8c_path_via_expected_ix", float(ok), ok,
+            next_hops=hops, tencent_link_bytes=link_bytes,
+        )
+
+        routes = self._b8_cli(c["home"], "route")
+        peers = self._b8_cli(c["home"], "peer")
+        seen = {
+            n: {
+                "next_hop": routes.get(n, {}).get("next_hop_hostname", "-"),
+                "next_hop_lat_first": routes.get(n, {}).get("next_hop_hostname_lat_first", "-"),
+                "cost": peers.get(n, {}).get("cost", "-"),
+                "tunnel": peers.get(n, {}).get("tunnel_proto", "-"),
+            }
+            for n in ("ix-jp", "ix-hk", "jp-node", "hk-node")
+        }
+        ix_direct = self._b8_ip("home-ixjp", "ix-jp")
+        underlay = sum(self._b8_packets(c["home"], chain, ix_direct) for chain in ("INPUT", "OUTPUT"))
+        ok = underlay == 0 and all(
+            v["next_hop"] == v["next_hop_lat_first"] == "tencent"
+            and v["cost"].startswith("relay") and not v["tunnel"]
+            for v in seen.values()
+        )
+        record("B8b_home_ix_underlay_packets", float(underlay), ok, home_view=seen)
+
+        out["B8d_ixjp_kill_failover"] = self._b8_failover(c, vpn["jp-node"])
+
+    def _b8_throughput(self) -> RunSample:
+        # Bulk traffic changes link-quality costs. Measure it on a fresh topology so
+        # failover starts on the preferred path.
+        c = self._b8_build()
+        dst = "jp-node"
+        vpn_ip = self.B8_NODES[dst][0]
+        expected = self._b8_expected_hops({dst: "ix-jp"})
+        if not self._b8_wait("throughput path", lambda: self._b8_hops(c, (dst,)) == expected, 90.0):
+            return RunSample(0.0, error_count=1, extra={"next_hops": self._b8_hops(c, (dst,))})
+
+        self.env.start_iperf3_server(c[dst], bind_ip=vpn_ip)
+        before = self._b8_uplink_counters(c["tencent"])
+        sample = self._measure_iperf_over_tunnel(
+            c["home"], vpn_ip, streams=4, duration=self.iperf_time, cpu_container=c["tencent"]
+        )
+        link_bytes = self._b8_uplink_deltas(c["tencent"], before)
+        sent_bytes = sample.value * 1e6 * self.iperf_time / 8
+        via_tencent = sum(link["tx"] for link in link_bytes.values()) > sent_bytes / 2
+        sample.tunnel_tx_rx_verified &= via_tencent
+        if sample.value <= 0 or not sample.tunnel_tx_rx_verified:
+            sample.error_count += 1
+        sample.extra["tencent_link_bytes"] = link_bytes
+        return sample
+
+    def _b8_hub_dial(self, *, strict: bool, hub_secure: bool) -> Tuple[Dict[str, bool], Dict[str, int]]:
+        """Fork and stock upstream nodes dial a fork hub named tencent.
+
+        Record peer visibility and UDP dial packets received by the hub for each dialer.
+        """
+        self.env.reset_topology()
+        net = self.env.create_network("b8-up", "172.30.88.0/24")
+        hub = self.env.start_container("tencent", net, "172.30.88.2", bin_dir=self.fork_bin)
+        dialers = {"up-legacy": (self.upstream_bin, False)}
+        if hub_secure:
+            dialers["fork-peer"] = (self.fork_bin, True)
+            dialers["up-noise"] = (self.upstream_bin, True)
+        ips = {name: f"172.30.88.{3 + i}" for i, name in enumerate(dialers)}
+        conts = {
+            name: self.env.start_container(name, net, ips[name], bin_dir=bdir)
+            for name, (bdir, _) in dialers.items()
+        }
+        for address in ips.values():
+            self.env.exec(hub, f"iptables -A INPUT -s {address} -p udp --dport 11010")
+        self.env.start_easytier(
+            hub,
+            make_base_toml(
+                hostname="tencent", ipv4="10.144.0.2", listeners=["udp://0.0.0.0:11010"],
+                extra_sections=self.B8_SECURE if hub_secure else "",
+            ),
+            env_vars={"ET_REQUIRE_PQC": str(strict).lower()},
+        )
+        for i, (name, (_, secure)) in enumerate(dialers.items()):
+            self.env.start_easytier(
+                conts[name],
+                make_base_toml(
+                    hostname=name, ipv4=f"10.144.0.{31 + i}",
+                    peers=["udp://172.30.88.2:11010"], flags={"disable_p2p": True},
+                    extra_sections=self.B8_SECURE if secure else "",
+                ),
+            )
+
+        def peer_views() -> Dict[str, Dict[str, Dict[str, Any]]]:
+            return {
+                name: self._b8_cli(container, "peer")
+                for name, container in {"tencent": hub, **conts}.items()
+            }
+
+        expected = {"fork-peer"} if hub_secure else set()
+        if not strict:
+            expected.add("up-noise" if hub_secure else "up-legacy")
+
+        def ready() -> bool:
+            views = peer_views()
+            return all(views[n].get(n, {}).get("cost") == "Local" for n in views) and all(
+                n in views["tencent"] and "tencent" in views[n] for n in expected
+            )
+
+        if not self._b8_wait("PQC dialers and expected peers", ready, 30.0):
+            raise RuntimeError(f"PQC peer views did not converge (strict={strict}, secure={hub_secure})")
+        if strict:
+            time.sleep(15.0)
+        views = peer_views()
+        if any(views[n].get(n, {}).get("cost") != "Local" for n in views):
+            raise RuntimeError(f"PQC peer CLI unavailable (strict={strict}, secure={hub_secure})")
+        connected = {
+            name: name in views["tencent"] or "tencent" in views[name] for name in dialers
+        }
+        packets = {name: self._b8_packets(hub, "INPUT", address) for name, address in ips.items()}
+        return connected, packets
+
+    def _b8_pqc_run(self) -> RunSample:
+        # Controls (strict off) prove each upstream config can connect to that hub at all.
+        observations = {
+            f"{'strict' if strict else 'control'}_{'secure' if secure else 'plain'}_hub":
+                self._b8_hub_dial(strict=strict, hub_secure=secure)
+            for secure in (True, False)
+            for strict in (False, True)
+        }
+        want = {
+            "control_secure_hub": {"up-legacy": False, "fork-peer": True, "up-noise": True},
+            "strict_secure_hub": {"up-legacy": False, "fork-peer": True, "up-noise": False},
+            "control_plain_hub": {"up-legacy": True},
+            "strict_plain_hub": {"up-legacy": False},
+        }
+        got = {case: connected for case, (connected, _) in observations.items()}
+        dial_packets = {case: packets for case, (_, packets) in observations.items()}
+        rejected = sum(
+            dial_packets[case][name] > 0 and not got[case][name]
+            for case, name in (("strict_secure_hub", "up-noise"), ("strict_plain_hub", "up-legacy"))
+        )
+        ok = got == want and all(count > 0 for packets in dial_packets.values() for count in packets.values())
+        return RunSample(float(rejected), error_count=int(not ok), tunnel_tx_rx_verified=ok,
+                         extra={**got, "dial_packets": dial_packets})
+
+    def run_b8(self) -> None:
+        collected: Dict[str, List[RunSample]] = {case: [] for case in self.B8_CASES}
+        for run_idx in range(self.runs):
+            print(f"\n=== [B8] run {run_idx + 1}/{self.runs} ===")
+            results: Dict[str, RunSample] = {}
+            try:
+                self._b8_topology_run(results)
+            except Exception as exc:
+                print(f"  topology ERROR ({exc})")
+                if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
+                    print(exc.stderr.strip())
+            try:
+                results["B8e_multihop_throughput"] = self._b8_throughput()
+            except Exception as exc:
+                print(f"  throughput ERROR ({exc})")
+                if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
+                    print(exc.stderr.strip())
+            try:
+                results["B8f_require_pqc_rejects_upstream"] = self._b8_pqc_run()
+            except Exception as exc:
+                print(f"  pqc ERROR ({exc})")
+                if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
+                    print(exc.stderr.strip())
+            for case, (unit, _) in self.B8_CASES.items():
+                sample = results.get(case) or RunSample(0.0, error_count=1, extra={"error": "not run"})
+                collected[case].append(sample)
+                verdict = "FAIL" if sample.error_count else "ok"
+                print(f"  {verdict:<4} {case}: {sample.value:.2f} {unit} {sample.extra}")
+                if sample.error_count:
+                    self.assertion_failures.append(f"{case} run {run_idx + 1}")
+        for case, (unit, higher) in self.B8_CASES.items():
+            self.results[case] = {
+                "fork": aggregate_samples(collected[case], unit=unit, higher_is_better=higher)
+            }
+
+    # ------------------------------------------------------------------
     # Track B7: Soak (--soak)
     # ------------------------------------------------------------------
     def run_b7_soak(self) -> None:
@@ -1706,7 +2153,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument(
         "--tracks",
         default="all",
-        help="Comma-separated tracks from B1,B2,B3,B4,B5,B6 or 'all' (default: all)",
+        help="Comma-separated tracks from B1,B2,B3,B4,B5,B6,B8 or 'all' (default: all)",
     )
     p.add_argument("--soak", action="store_true", help="Also run Track B7 soak test")
     p.add_argument("--soak-duration", type=int, default=300, help="Soak duration in seconds (default: 300)")
@@ -1777,6 +2224,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "B4": suite.run_b4,
             "B5": suite.run_b5,
             "B6": suite.run_b6,
+            "B8": suite.run_b8,
             "B7": suite.run_b7_soak,
         }
         for track in selected_tracks:
@@ -1813,6 +2261,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.compare is not None:
         print_compare_scoreboard(payload, args.compare)
 
+    if suite.assertion_failures:
+        print("\n[FAIL] " + "\n[FAIL] ".join(suite.assertion_failures), file=sys.stderr)
+        return 1
     return 0
 
 

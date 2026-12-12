@@ -1168,8 +1168,7 @@ impl PeerManagerCore {
     }
 
     pub fn set_zone_policy(&self, policy: crate::peers::path::zone::ZonePolicy) {
-        self.context
-            .set_node_zone(policy.local_zone().map(str::to_owned));
+        self.context.set_zone_advertisement(&policy);
         *self.zone_policy.write() = policy;
     }
 
@@ -1195,6 +1194,19 @@ impl PeerManagerCore {
         let policy = self.zone_policy.read();
         let remote_zone = self.peer_zone(peer_id, hostname_hint);
         policy.can_auto_p2p(Some(peer_id), remote_zone.as_deref())
+            && !policy.is_refused_by_remote(
+                remote_zone.as_deref(),
+                self.route.get_peer_no_border_p2p(peer_id),
+            )
+    }
+
+    /// `true` when `peer_id` advertises that it refuses border dials and we are one.
+    pub fn is_auto_p2p_refused_by_peer(&self, peer_id: PeerId) -> bool {
+        let remote_zone = self.peer_zone(peer_id, None);
+        self.zone_policy.read().is_refused_by_remote(
+            remote_zone.as_deref(),
+            self.route.get_peer_no_border_p2p(peer_id),
+        )
     }
 
     pub fn my_peer_id(&self) -> PeerId {

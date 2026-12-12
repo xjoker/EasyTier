@@ -213,7 +213,7 @@ impl RelayPeerMap {
             .unwrap()
             .set_latency_first(matches!(&policy, NextHopPolicy::LeastCost));
         let should_chunk = if pkt.payload().len() > 1100 {
-            let local_strict = PqcPolicy::parse(&self.context.flags().pqc_policy).is_strict();
+            let local_strict = PqcPolicy::effective(&self.context.flags().pqc_policy).is_strict();
             if local_strict {
                 true
             } else {
@@ -461,7 +461,7 @@ impl RelayPeerMap {
             .peer_session_store
             .get(&session_key)
             .map(|s| s.session_generation());
-        let pqc_policy = PqcPolicy::parse(&self.context.flags().pqc_policy);
+        let pqc_policy = PqcPolicy::effective(&self.context.flags().pqc_policy);
         let mlkem_kp = pqc_policy.is_enabled().then(MlKem768Keypair::generate);
 
         let a_conn_id = uuid::Uuid::new_v4();
@@ -753,7 +753,7 @@ impl RelayPeerMap {
             ))));
         }
 
-        let pqc_policy = PqcPolicy::parse(&self.context.flags().pqc_policy);
+        let pqc_policy = PqcPolicy::effective(&self.context.flags().pqc_policy);
         let pqc_encaps = match msg1_pb.mlkem768_ek.as_deref() {
             Some(ek_bytes) if pqc_policy.is_enabled() => {
                 let (ct, ss_pq) = pqc_encapsulate(ek_bytes).map_err(|e| {

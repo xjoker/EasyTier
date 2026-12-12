@@ -174,6 +174,10 @@ pub trait Route {
         None
     }
 
+    fn get_peer_no_border_p2p(&self, _peer_id: PeerId) -> bool {
+        false
+    }
+
     async fn refresh_acl_groups(&self) {}
 
     async fn get_peer_groups_by_ip(&self, ip: &std::net::IpAddr) -> Arc<Vec<String>> {

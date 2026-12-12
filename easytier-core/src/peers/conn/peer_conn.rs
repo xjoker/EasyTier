@@ -445,10 +445,19 @@ impl PeerConn {
     }
 
     fn pqc_policy(&self) -> PqcPolicy {
-        PqcPolicy::parse_with_require(
-            &self.context.flags().pqc_policy,
-            PqcPolicy::require_pqc_from_env(),
-        )
+        PqcPolicy::effective(&self.context.flags().pqc_policy)
+    }
+
+    /// The legacy `HandShake` exchange negotiates no session keys at all, so a
+    /// strict policy has to refuse it rather than only police the Noise path.
+    fn reject_legacy_handshake_if_strict(&self) -> Result<(), Error> {
+        if self.pqc_policy().is_strict() {
+            return Err(Error::WaitRespError(
+                "pqc_policy=strict rejected legacy handshake (requires [secure_mode] on both ends)"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn is_pqc_session(&self) -> bool {
@@ -1449,6 +1458,7 @@ impl PeerConn {
             self.info = Some(handshake_rsp);
             self.is_client = Some(false);
         } else if hdr.packet_type == PacketType::HandShake as u8 {
+            self.reject_legacy_handshake_if_strict()?;
             let rsp = Self::decode_handshake_packet(&first_pkt)?;
             handshake_recved(self, &rsp.network_name)?;
             tracing::info!("handshake request: {:?}", rsp);
@@ -1508,6 +1518,7 @@ impl PeerConn {
             self.info = Some(handshake_rsp);
             self.is_client = Some(true);
         } else {
+            self.reject_legacy_handshake_if_strict()?;
             let network = self.context.network_identity();
             self.send_handshake(true, &network.network_name, None)
                 .await?;

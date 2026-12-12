@@ -91,6 +91,12 @@ impl PqcPolicy {
         }
     }
 
+    /// The policy in force for this process: `raw` escalated by `ET_REQUIRE_PQC`.
+    /// Every handshake path must use this rather than [`Self::parse`].
+    pub fn effective(raw: &str) -> Self {
+        Self::parse_with_require(raw, Self::require_pqc_from_env())
+    }
+
     /// Reads `ET_REQUIRE_PQC` (default `false`).
     pub fn require_pqc_from_env() -> bool {
         std::env::var(ENV_REQUIRE_PQC).is_ok_and(|v| {

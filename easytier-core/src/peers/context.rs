@@ -143,7 +143,7 @@ impl PeerRuntimeSnapshot {
             need_p2p: flags.need_p2p,
             disable_p2p: flags.disable_p2p,
             avoid_relay_data: flags.disable_relay_data,
-            support_pqc_mlkem768: crate::tunnel::pqc::PqcPolicy::parse(&flags.pqc_policy)
+            support_pqc_mlkem768: crate::tunnel::pqc::PqcPolicy::effective(&flags.pqc_policy)
                 .is_enabled(),
             ..Default::default()
         };
@@ -278,6 +278,7 @@ pub(crate) struct CorePeerContext {
     peer_events: tokio::sync::broadcast::Sender<PeerContextEvent>,
     events: Arc<dyn CoreEventSink>,
     node_zone: parking_lot::RwLock<Option<String>>,
+    no_border_p2p: std::sync::atomic::AtomicBool,
 }
 
 impl CorePeerContext {
@@ -318,6 +319,7 @@ impl CorePeerContext {
                 .credential_storage
                 .map_or_else(CredentialManager::new, CredentialManager::from_storage),
         );
+        let zone_policy = crate::peers::path::zone::ZonePolicy::from_env();
         Self {
             config,
             avoid_relay_data_preference,
@@ -330,16 +332,19 @@ impl CorePeerContext {
             send_queue_slots: Arc::new(Semaphore::new(NETWORK_QUEUE_SLOTS)),
             peer_events: tokio::sync::broadcast::channel(PEER_EVENT_CAPACITY).0,
             events: adapters.events,
-            node_zone: parking_lot::RwLock::new(
-                crate::peers::path::zone::ZonePolicy::from_env()
-                    .local_zone()
-                    .map(str::to_owned),
-            ),
+            node_zone: parking_lot::RwLock::new(zone_policy.local_zone().map(str::to_owned)),
+            no_border_p2p: zone_policy.refuses_border_dials().into(),
         }
     }
 
-    pub(crate) fn set_node_zone(&self, zone: Option<String>) {
-        *self.node_zone.write() = zone.and_then(|z| crate::peers::path::zone::normalize_zone(&z));
+    pub(crate) fn set_zone_advertisement(&self, policy: &crate::peers::path::zone::ZonePolicy) {
+        *self.node_zone.write() = policy
+            .local_zone()
+            .and_then(crate::peers::path::zone::normalize_zone);
+        self.no_border_p2p.store(
+            policy.refuses_border_dials(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     fn snapshot(&self) -> Arc<PeerRuntimeSnapshot> {
@@ -635,6 +640,10 @@ pub(crate) trait PeerContext: Send + Sync {
         None
     }
 
+    fn no_border_p2p(&self) -> bool {
+        false
+    }
+
     fn feature_flags(&self) -> PeerFeatureFlag {
         PeerFeatureFlag::default()
     }
@@ -872,6 +881,11 @@ impl PeerContext for CorePeerContext {
 
     fn node_zone(&self) -> Option<String> {
         self.node_zone.read().clone()
+    }
+
+    fn no_border_p2p(&self) -> bool {
+        self.no_border_p2p
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn feature_flags(&self) -> PeerFeatureFlag {

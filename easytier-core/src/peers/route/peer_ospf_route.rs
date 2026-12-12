@@ -804,6 +804,7 @@ fn new_route_peer_info_with_version(easytier_version: String) -> RoutePeerInfo {
         ipv6_public_addr_prefix: None,
         ipv6_public_addr_lease: None,
         node_zone: None,
+        no_border_p2p: false,
     }
 }
 
@@ -860,6 +861,7 @@ pub fn new_updated_self_route_peer_info(
 
         noise_static_pubkey,
         node_zone: context.node_zone(),
+        no_border_p2p: context.no_border_p2p(),
 
         // Only admin nodes (holding network_secret) publish trusted credential pubkeys
         trusted_credential_pubkeys: if let Some(network_secret) =
@@ -4861,6 +4863,13 @@ impl Route for PeerRoute {
             .get_peer_info(peer_id)
             .and_then(|info| info.node_zone)
             .and_then(|z| crate::peers::path::zone::normalize_zone(&z))
+    }
+
+    fn get_peer_no_border_p2p(&self, peer_id: PeerId) -> bool {
+        self.service_impl
+            .route_table
+            .get_peer_info(peer_id)
+            .is_some_and(|info| info.no_border_p2p)
     }
 
     async fn refresh_acl_groups(&self) {
