@@ -3219,6 +3219,7 @@ impl PeerPacketRouter {
         let is_encrypted = header.is_encrypted();
         if packet_type == PacketType::RelayHandshake as u8
             || packet_type == PacketType::RelayHandshakeAck as u8
+            || packet_type == PacketType::HandshakeChunk as u8
         {
             let _ = self.relay_peer_map.handle_handshake_packet(ret).await;
             return;

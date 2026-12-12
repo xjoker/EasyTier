@@ -1476,6 +1476,7 @@ impl ForeignNetworkPacketRouter {
             if is_local_delivery {
                 if packet_type == PacketType::RelayHandshake as u8
                     || packet_type == PacketType::RelayHandshakeAck as u8
+                    || packet_type == PacketType::HandshakeChunk as u8
                 {
                     if !is_locally_originated {
                         traffic_metrics

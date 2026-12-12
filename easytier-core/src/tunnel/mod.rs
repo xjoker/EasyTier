@@ -21,6 +21,7 @@ pub mod filter;
 pub mod framed;
 pub mod host_tunnel;
 pub mod mpsc;
+pub mod pqc;
 pub mod ring;
 pub(crate) mod secure_datagram;
 pub mod stats;

@@ -24,6 +24,10 @@ use crate::{
     },
     proto::peer_rpc::RoutePeerInfo,
     proto::peer_rpc::{PeerConnSessionActionPb, RelayNoiseMsg1Pb, RelayNoiseMsg2Pb},
+    tunnel::pqc::{
+        DEFAULT_HANDSHAKE_CHUNK_PAYLOAD, HandshakeChunkAssembler, MlKem768Keypair, PqcPolicy,
+        chunk_handshake_packet, derive_hybrid_root_key, encapsulate as pqc_encapsulate,
+    },
 };
 
 const RELAY_NOISE_VERSION: u32 = 1;
@@ -60,6 +64,7 @@ pub struct RelayPeerMap {
     pending_handshakes: DashMap<PeerId, oneshot::Sender<ZCPacket>>,
     handshake_locks: DashMap<PeerId, Arc<Mutex<()>>>,
     pub(crate) pending_packets: DashMap<PeerId, Vec<(ZCPacket, NextHopPolicy)>>,
+    chunk_assembler: parking_lot::Mutex<HandshakeChunkAssembler>,
 
     is_secure_mode_enabled: bool,
 }
@@ -151,6 +156,7 @@ impl RelayPeerMap {
             pending_handshakes: DashMap::with_shard_amount(small_map_shard_amount()),
             handshake_locks: DashMap::with_shard_amount(small_map_shard_amount()),
             pending_packets: DashMap::with_shard_amount(small_map_shard_amount()),
+            chunk_assembler: parking_lot::Mutex::new(HandshakeChunkAssembler::new()),
             is_secure_mode_enabled,
         })
     }
@@ -206,10 +212,14 @@ impl RelayPeerMap {
         pkt.mut_peer_manager_header()
             .unwrap()
             .set_latency_first(matches!(&policy, NextHopPolicy::LeastCost));
-        let pkt_len = pkt.buf_len() as u64;
-        self.send_via_next_hop(pkt, dst_peer_id, policy).await?;
-        self.context
-            .record_control_tx(&self.metric_network_name, pkt_len);
+        let chunks = chunk_handshake_packet(pkt, DEFAULT_HANDSHAKE_CHUNK_PAYLOAD);
+        for chunk in chunks {
+            let pkt_len = chunk.buf_len() as u64;
+            self.send_via_next_hop(chunk, dst_peer_id, policy.clone())
+                .await?;
+            self.context
+                .record_control_tx(&self.metric_network_name, pkt_len);
+        }
         Ok(())
     }
 
@@ -406,18 +416,25 @@ impl RelayPeerMap {
             .peer_session_store
             .get(&session_key)
             .map(|s| s.session_generation());
+        let pqc_policy = PqcPolicy::parse(&self.context.flags().pqc_policy);
+        let mlkem_kp = pqc_policy.is_enabled().then(MlKem768Keypair::generate);
+
         let a_conn_id = uuid::Uuid::new_v4();
         let msg1_pb = RelayNoiseMsg1Pb {
             version: RELAY_NOISE_VERSION,
             a_session_generation,
             a_conn_id: Some(a_conn_id.into()),
             client_encryption_algorithm: self.context.flags().encryption_algorithm,
+            mlkem768_ek: mlkem_kp
+                .as_ref()
+                .map(|kp| kp.encapsulation_key_bytes().to_vec()),
         };
         let payload = msg1_pb.encode_to_vec();
         let mut out = vec![0u8; 4096];
         let out_len = hs
             .write_message(&payload, &mut out)
             .map_err(|e| Error::RouteError(Some(format!("noise write msg1 failed: {e:?}"))))?;
+        let handshake_hash_after_msg1 = hs.get_handshake_hash().to_vec();
         let (tx, rx) = oneshot::channel();
         self.pending_handshakes.insert(dst_peer_id, tx);
 
@@ -475,7 +492,7 @@ impl RelayPeerMap {
         } else {
             None
         };
-        let root_key_bytes = msg2_pb
+        let base_root_key_bytes = msg2_pb
             .root_key_32
             .as_deref()
             .filter(|v| v.len() == 32)
@@ -484,10 +501,41 @@ impl RelayPeerMap {
                 key_bytes.copy_from_slice(v);
                 key_bytes
             });
+        let (root_key_bytes, handshake_is_pqc) = match (&mlkem_kp, msg2_pb.mlkem768_ct.as_deref()) {
+            (Some(kp), Some(ct_bytes)) => {
+                let ss_pq = kp.decapsulate(ct_bytes).map_err(|e| {
+                    Error::RouteError(Some(format!("relay mlkem768 decapsulate failed: {e:?}")))
+                })?;
+                let derived = base_root_key_bytes.map(|base_rk| {
+                    derive_hybrid_root_key(
+                        &base_rk,
+                        &ss_pq,
+                        kp.encapsulation_key_bytes(),
+                        ct_bytes,
+                        &handshake_hash_after_msg1,
+                        &[0u8; 32],
+                    )
+                });
+                (derived, true)
+            }
+            (None, Some(_)) => {
+                return Err(Error::RouteError(Some(
+                    "unexpected relay mlkem768_ct when PQC is off".to_string(),
+                )));
+            }
+            (_, None) => {
+                if pqc_policy.is_strict() {
+                    return Err(Error::RouteError(Some(
+                        "pqc_policy=strict rejected classical relay responder".to_string(),
+                    )));
+                }
+                (base_root_key_bytes, false)
+            }
+        };
         let algo = self.context.flags().encryption_algorithm;
         let session = self
             .peer_session_store
-            .apply_initiator_action(
+            .apply_initiator_action_with_pqc(
                 &session_key,
                 session_action,
                 msg2_pb.b_session_generation,
@@ -496,6 +544,7 @@ impl RelayPeerMap {
                 algo,
                 msg2_pb.server_encryption_algorithm.clone(),
                 remote_static_key,
+                handshake_is_pqc,
             )
             .map_err(|e| Error::RouteError(Some(format!("{e:?}"))))?;
 
@@ -540,9 +589,27 @@ impl RelayPeerMap {
         let hdr = packet
             .peer_manager_header()
             .ok_or_else(|| Error::RouteError(Some("packet without header".to_string())))?;
-        let src_peer_id = hdr.from_peer_id.get();
         self.context
             .record_control_rx(&self.metric_network_name, packet.buf_len() as u64);
+
+        let packet = if hdr.packet_type == PacketType::HandshakeChunk as u8 {
+            match self.chunk_assembler.lock().push(&packet) {
+                Ok(Some(reassembled)) => reassembled,
+                Ok(None) => return Ok(()),
+                Err(e) => {
+                    return Err(Error::RouteError(Some(format!(
+                        "relay handshake chunk reassembly failed: {e:?}"
+                    ))));
+                }
+            }
+        } else {
+            packet
+        };
+
+        let hdr = packet
+            .peer_manager_header()
+            .ok_or_else(|| Error::RouteError(Some("packet without header".to_string())))?;
+        let src_peer_id = hdr.from_peer_id.get();
         match hdr.packet_type {
             x if x == PacketType::RelayHandshake as u8 => {
                 tracing::debug!("handle_relay_msg1 from {:?}", src_peer_id);
@@ -617,6 +684,7 @@ impl RelayPeerMap {
             &mut hs,
             msg1,
         )?;
+        let handshake_hash_after_msg1 = hs.get_handshake_hash().to_vec();
         let remote_static = hs
             .get_remote_static()
             .map(|x: &[u8]| x.to_vec())
@@ -640,31 +708,78 @@ impl RelayPeerMap {
             ))));
         }
 
+        let pqc_policy = PqcPolicy::parse(&self.context.flags().pqc_policy);
+        let pqc_encaps = match msg1_pb.mlkem768_ek.as_deref() {
+            Some(ek_bytes) if pqc_policy.is_enabled() => {
+                let (ct, ss_pq) = pqc_encapsulate(ek_bytes).map_err(|e| {
+                    Error::RouteError(Some(format!("relay mlkem768 encapsulate failed: {e:?}")))
+                })?;
+                Some((ek_bytes, ct, ss_pq))
+            }
+            _ => {
+                if pqc_policy.is_strict() {
+                    return Err(Error::RouteError(Some(
+                        "pqc_policy=strict rejected classical relay initiator".to_string(),
+                    )));
+                }
+                None
+            }
+        };
+        let handshake_is_pqc = pqc_encaps.is_some();
+
         let server_network_name = self.context.network_name();
         let algo = self.context.flags().encryption_algorithm;
         let key = SessionKey::new(server_network_name.clone(), remote_peer_id);
-        let upsert = self
+        let mut pending = self
             .peer_session_store
-            .upsert_responder_session(
+            .prepare_responder_session_with_pqc(
                 &key,
                 msg1_pb.a_session_generation,
                 algo.clone(),
                 msg1_pb.client_encryption_algorithm.clone(),
-                remote_static_key,
+                handshake_is_pqc,
             )
             .map_err(|e| Error::RouteError(Some(format!("{e:?}"))))?;
+
+        let wire_root_key = pending.root_key;
+        let mlkem768_ct = if let Some((ek_bytes, ct, ss_pq)) = pqc_encaps {
+            if let Some(base_rk) = wire_root_key {
+                let hybrid_rk = derive_hybrid_root_key(
+                    &base_rk,
+                    &ss_pq,
+                    ek_bytes,
+                    &ct,
+                    &handshake_hash_after_msg1,
+                    &[0u8; 32],
+                );
+                pending.apply_hybrid_root_key(hybrid_rk);
+            }
+            Some(ct)
+        } else {
+            None
+        };
+
+        let action = pending.action;
+        let session_generation = pending.session_generation;
+        let initial_epoch = pending.initial_epoch;
+        let session = self
+            .peer_session_store
+            .commit_responder_session(pending, remote_static_key)
+            .map_err(|e| Error::RouteError(Some(format!("{e:?}"))))?;
+
         let msg2_pb = RelayNoiseMsg2Pb {
-            action: match upsert.action {
+            action: match action {
                 PeerSessionAction::Join => PeerConnSessionActionPb::Join as i32,
                 PeerSessionAction::Sync => PeerConnSessionActionPb::Sync as i32,
                 PeerSessionAction::Create => PeerConnSessionActionPb::Create as i32,
             },
-            b_session_generation: upsert.session_generation,
-            root_key_32: upsert.root_key.map(|k| k.to_vec()),
-            initial_epoch: upsert.initial_epoch,
+            b_session_generation: session_generation,
+            root_key_32: wire_root_key.map(|k| k.to_vec()),
+            initial_epoch,
             b_conn_id: Some(uuid::Uuid::new_v4().into()),
             a_conn_id_echo: msg1_pb.a_conn_id,
             server_encryption_algorithm: algo,
+            mlkem768_ct,
         };
         let payload = msg2_pb.encode_to_vec();
         let mut out = vec![0u8; 4096];
@@ -683,8 +798,7 @@ impl RelayPeerMap {
         .await?;
 
         // Flush any packets buffered while waiting for the handshake to complete
-        self.flush_pending_packets(remote_peer_id, upsert.session)
-            .await;
+        self.flush_pending_packets(remote_peer_id, session).await;
 
         Ok(())
     }
@@ -849,6 +963,7 @@ mod tests {
             let packet_type = msg.peer_manager_header().unwrap().packet_type;
             if packet_type != PacketType::RelayHandshake as u8
                 && packet_type != PacketType::RelayHandshakeAck as u8
+                && packet_type != PacketType::HandshakeChunk as u8
             {
                 let gate = self.packet_gate.lock().unwrap().take();
                 if let Some((entered, resume)) = gate {
@@ -864,7 +979,12 @@ mod tests {
                 }
                 return Ok(());
             }
-            if packet_type == PacketType::RelayHandshakeAck as u8 {
+            let is_ack_chunk0 = packet_type == PacketType::HandshakeChunk as u8
+                && msg.payload().len() > crate::tunnel::pqc::HANDSHAKE_CHUNK_HEADER_LEN
+                && msg.payload()[2] == 0
+                && msg.payload()[crate::tunnel::pqc::HANDSHAKE_CHUNK_HEADER_LEN]
+                    == PacketType::RelayHandshakeAck as u8;
+            if packet_type == PacketType::RelayHandshakeAck as u8 || is_ack_chunk0 {
                 self.ack_policies.lock().unwrap().push(policy.clone());
                 if matches!(policy, NextHopPolicy::LeastHop) {
                     return Ok(());
@@ -1185,6 +1305,98 @@ mod tests {
                 received += 1;
             }
             assert_eq!(received, 300);
+        }
+    }
+
+    fn relay_test_context_with_policy(seed: u8, pqc_policy: &str) -> (ArcPeerContext, Vec<u8>) {
+        let private = StaticSecret::from([seed; 32]);
+        let public = PublicKey::from(&private);
+        let context = RelayTestContext {
+            network_identity: NetworkIdentity {
+                network_name: "test".to_owned(),
+                network_secret: Some("secret".to_owned()),
+                network_secret_digest: None,
+            },
+            secure_mode: SecureModeConfig {
+                enabled: true,
+                local_private_key: Some(BASE64_STANDARD.encode(private.as_bytes())),
+                local_public_key: Some(BASE64_STANDARD.encode(public.as_bytes())),
+            },
+            flags: Flags {
+                encryption_algorithm: "aes-gcm".to_owned(),
+                pqc_policy: pqc_policy.to_owned(),
+                ..Default::default()
+            },
+        };
+        (Arc::new(context), public.as_bytes().to_vec())
+    }
+
+    fn relay_test_pair_with_policies(
+        policy_a: &str,
+        policy_b: &str,
+    ) -> (
+        Arc<RelayPeerMap>,
+        Arc<RelayPeerMap>,
+        Arc<PeerSessionStore>,
+        Arc<PeerSessionStore>,
+    ) {
+        let (context_a, pubkey_a) = relay_test_context_with_policy(1, policy_a);
+        let (context_b, pubkey_b) = relay_test_context_with_policy(2, policy_b);
+        let store_a = Arc::new(PeerSessionStore::new());
+        let store_b = Arc::new(PeerSessionStore::new());
+        let transport_a = Arc::new(TestRelayTransport::new(pubkey_b));
+        let transport_b = Arc::new(TestRelayTransport::new(pubkey_a));
+        let relay_a = RelayPeerMap::new(transport_a.clone(), context_a, 1, store_a.clone());
+        let relay_b = RelayPeerMap::new(transport_b.clone(), context_b, 2, store_b.clone());
+        transport_a.set_remote(&relay_b);
+        transport_b.set_remote(&relay_a);
+        (relay_a, relay_b, store_a, store_b)
+    }
+
+    #[tokio::test]
+    async fn relay_pqc_hybrid_fallback_and_strict() {
+        // 1. Fork <-> Fork hybrid PQC Noise_IK handshake over chunked HandshakeChunk transport.
+        let (relay_a, relay_b, store_a, store_b) =
+            relay_test_pair_with_policies("hybrid_prefer", "hybrid_prefer");
+        relay_a
+            .handshake_session(2, NextHopPolicy::LeastCost, None)
+            .await
+            .expect("hybrid_prefer <-> hybrid_prefer relay handshake must succeed");
+        let sess_a = store_a.get(&SessionKey::new("test".to_owned(), 2)).unwrap();
+        let sess_b = store_b.get(&SessionKey::new("test".to_owned(), 1)).unwrap();
+        assert!(sess_a.is_pqc());
+        assert!(sess_b.is_pqc());
+        assert_eq!(sess_a.root_key(), sess_b.root_key());
+
+        let mut pkt = ZCPacket::new_with_payload(b"hello-pqc-relay");
+        pkt.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        sess_a.encrypt_payload(1, 2, &mut pkt).unwrap();
+        assert!(relay_b.decrypt_if_needed(&mut pkt).await.unwrap());
+        assert_eq!(pkt.payload(), b"hello-pqc-relay");
+
+        // 2. Fork (hybrid_prefer) <-> Classical (off) fallback interop.
+        for (pa, pb) in [("hybrid_prefer", "off"), ("off", "hybrid_prefer")] {
+            let (ra, _rb, sa, sb) = relay_test_pair_with_policies(pa, pb);
+            ra.handshake_session(2, NextHopPolicy::LeastCost, None)
+                .await
+                .expect("hybrid_prefer <-> off relay handshake must fall back cleanly");
+            let sess_a = sa.get(&SessionKey::new("test".to_owned(), 2)).unwrap();
+            let sess_b = sb.get(&SessionKey::new("test".to_owned(), 1)).unwrap();
+            assert!(!sess_a.is_pqc());
+            assert!(!sess_b.is_pqc());
+            assert_eq!(sess_a.root_key(), sess_b.root_key());
+        }
+
+        // 3. strict rejects classical in both directions.
+        for (pa, pb) in [("strict", "off"), ("off", "strict")] {
+            let (ra, _rb, _sa, _sb) = relay_test_pair_with_policies(pa, pb);
+            let res = ra
+                .handshake_session_once(2, NextHopPolicy::LeastCost)
+                .await;
+            assert!(
+                res.is_err(),
+                "strict relay policy ({pa} <-> {pb}) must reject classical"
+            );
         }
     }
 }
