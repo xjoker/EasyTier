@@ -94,7 +94,11 @@ impl CoreEventSink for GlobalCtx {
                 url,
                 ip_version,
                 error,
-            } => GlobalCtxEvent::ConnectError(url.to_string(), format!("{ip_version:?}"), error),
+            } => GlobalCtxEvent::ConnectError(
+                easytier_core::config::redact_url_for_log(&url),
+                format!("{ip_version:?}"),
+                error,
+            ),
             CoreEvent::ListenerPlanFailed { url, error } => {
                 GlobalCtxEvent::ListenerAddFailed(url, error)
             }
@@ -118,6 +122,7 @@ impl CoreEventSink for GlobalCtx {
                 format!("error: {error}, retry listen later..."),
             ),
             CoreEvent::ListenerAcceptedSocketHandleFailed { url, error } => {
+                let url = easytier_core::config::redact_url_for_log(&url);
                 tracing::error!(%url, %error, "accepted socket handler failed");
                 return;
             }
