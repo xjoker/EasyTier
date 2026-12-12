@@ -459,7 +459,7 @@ impl std::fmt::Debug for ManagedCredentialConfig {
 }
 
 /// Optional stream transport configuration for a proxy hop (TLS, WebSocket, or WSS).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ProxyTransportConfig {
     #[serde(default)]
     pub tls: bool,
@@ -475,6 +475,36 @@ pub struct ProxyTransportConfig {
     pub ws_path: Option<String>,
     #[serde(default)]
     pub ws_host: Option<String>,
+    #[serde(default, alias = "pbk", skip_serializing_if = "Option::is_none")]
+    pub reality_public_key: Option<String>,
+    #[serde(default, alias = "sid", skip_serializing_if = "Option::is_none")]
+    pub reality_short_id: Option<String>,
+    #[serde(default, alias = "fp", skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+}
+
+impl std::fmt::Debug for ProxyTransportConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ProxyTransportConfig")
+            .field("tls", &self.tls)
+            .field("sni", &self.sni)
+            .field("alpn", &self.alpn)
+            .field("insecure_skip_verify", &self.insecure_skip_verify)
+            .field("ws", &self.ws)
+            .field("ws_path", &self.ws_path)
+            .field("ws_host", &self.ws_host)
+            .field(
+                "reality_public_key",
+                &self.reality_public_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "reality_short_id",
+                &self.reality_short_id.as_ref().map(|_| "<redacted>"),
+            )
+            .field("fingerprint", &self.fingerprint)
+            .finish()
+    }
 }
 
 /// Protocol-specific configuration for a single proxy hop.
@@ -508,6 +538,8 @@ pub enum ProxyHopProtocolConfig {
     },
     Vless {
         uuid: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        flow: Option<String>,
     },
 }
 
@@ -534,9 +566,10 @@ impl std::fmt::Debug for ProxyHopProtocolConfig {
                 .field("cipher", cipher)
                 .field("password", &"<redacted>")
                 .finish(),
-            Self::Vless { .. } => formatter
+            Self::Vless { flow, .. } => formatter
                 .debug_struct("Vless")
                 .field("uuid", &"<redacted>")
+                .field("flow", flow)
                 .finish(),
         }
     }
@@ -825,11 +858,17 @@ impl TomlConfig {
                             *password = REDACTED.to_owned();
                         }
                     }
-                    ProxyHopProtocolConfig::Vless { uuid } => {
+                    ProxyHopProtocolConfig::Vless { uuid, .. } => {
                         if !uuid.is_empty() {
                             *uuid = REDACTED.to_owned();
                         }
                     }
+                }
+                if let Some(key) = hop.transport.reality_public_key.as_mut() {
+                    *key = REDACTED.to_owned();
+                }
+                if let Some(id) = hop.transport.reality_short_id.as_mut() {
+                    *id = REDACTED.to_owned();
                 }
             }
         }

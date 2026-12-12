@@ -237,6 +237,9 @@ fn convert_transport_config(cfg: &CoreProxyTransportConfig) -> TransportConfig {
         ws: cfg.ws,
         ws_path: cfg.ws_path.clone(),
         ws_host: cfg.ws_host.clone(),
+        reality_public_key: cfg.reality_public_key.clone(),
+        reality_short_id: cfg.reality_short_id.clone(),
+        fingerprint: cfg.fingerprint.clone(),
     }
 }
 
@@ -262,9 +265,10 @@ fn convert_hop_config(hop: &CoreProxyHopConfig) -> anyhow::Result<ProxyHopConfig
             cipher: parse_ss_aead_cipher(cipher)?,
             password: password.clone(),
         },
-        CoreProxyHopProtocolConfig::Vless { uuid } => ProxyHopProtocolConfig::Vless {
+        CoreProxyHopProtocolConfig::Vless { uuid, flow } => ProxyHopProtocolConfig::Vless {
             uuid: Uuid::parse_str(uuid.trim())
                 .context("invalid UUID in proxy_profile vless hop")?,
+            flow: flow.clone(),
         },
     };
     Ok(ProxyHopConfig {
@@ -929,6 +933,7 @@ impl ProxyTunnelConnector {
                     url.path().to_owned()
                 }),
                 ws_host: query_param(url, "ws_host"),
+                ..Default::default()
             };
             if let Some(transport) = transport_cfg.build(&final_target.host())? {
                 stream = transport.wrap(stream).await?;
@@ -980,6 +985,7 @@ impl ProxyTunnelConnector {
             ws: query_bool(url, "ws") || ws_path.is_some(),
             ws_path,
             ws_host: query_param(url, "ws_host"),
+            ..Default::default()
         };
 
         let mut connector = VlessConnector::new(uuid);
@@ -1020,6 +1026,50 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn vless_profile_preserves_vision_flow_and_rejects_reality() {
+        let profile = r#"
+[[proxy_profile]]
+name = "vision"
+[[proxy_profile.hops]]
+server = "example.test:443"
+protocol = "vless"
+uuid = "00000000-0000-0000-0000-000000000001"
+flow = "xtls-rprx-vision"
+[proxy_profile.hops.transport]
+tls = true
+"#;
+        let dialer = Arc::new(easytier_proxy::TcpBaseDialer::default());
+        let cfg = TomlConfig::new_from_str(profile).unwrap();
+        let converted = convert_profile_config(&cfg.get_proxy_profiles()[0]).unwrap();
+        assert!(matches!(
+            &converted.hops[0].protocol,
+            ProxyHopProtocolConfig::Vless { flow: Some(flow), .. } if flow == "xtls-rprx-vision"
+        ));
+        assert!(ProxyChain::from_config(&converted, dialer.clone()).is_ok());
+
+        let public_key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x42; 32]);
+        let short_id = "0123456789abcdef";
+        let profile =
+            format!("{profile}pbk = \"{public_key}\"\nsid = \"{short_id}\"\nfp = \"chrome\"\n");
+        let cfg = TomlConfig::new_from_str(&profile).unwrap();
+        let profiles = cfg.get_proxy_profiles();
+        let debug = format!("{profiles:?}");
+        assert!(!debug.contains(&public_key));
+        assert!(!debug.contains(short_id));
+        #[cfg(feature = "web-client")]
+        {
+            let redacted = cfg.dump_redacted();
+            assert!(!redacted.contains(&public_key));
+            assert!(!redacted.contains(short_id));
+        }
+        let converted = convert_profile_config(&profiles[0]).unwrap();
+        assert!(matches!(
+            ProxyChain::from_config(&converted, dialer),
+            Err(ProxyError::Config(message)) if message.contains("REALITY is unsupported")
+        ));
+    }
 
     /// Minimal loopback SOCKS5h server that asserts the client sent a DOMAIN target
     /// (ATYP=0x03) rather than resolving locally, then relays to `upstream_addr`.

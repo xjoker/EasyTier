@@ -3,7 +3,7 @@ use std::io::{self, IoSlice};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -36,7 +36,8 @@ const SERVER_FIXED_HEADER_BASE_LEN: usize = 1 + 8 + 2;
 
 const MAX_PADDING_LEN: usize = 900;
 const MAX_CHUNK_LEN: usize = 0x3FFF; // 16383 bytes
-const MAX_TIMESTAMP_DIFF_SECS: i64 = 30;
+const MAX_TIMESTAMP_DIFF: Duration = Duration::from_secs(30);
+const REPLAY_RETENTION: Duration = Duration::from_secs(2 * MAX_TIMESTAMP_DIFF.as_secs());
 const DEFAULT_REPLAY_CACHE_CAP: usize = 65_536;
 const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -108,18 +109,19 @@ fn derive_sized_subkey(psk: &[u8], salt: &[u8]) -> [u8; KEY_LEN] {
     blake3_derive_key(SIP022_SUBKEY_CONTEXT, &material[..len])
 }
 
-fn unix_timestamp_secs() -> u64 {
+fn unix_time() -> Duration {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs()
 }
 
-fn check_timestamp(peer_ts: u64, now_ts: u64) -> ProxyResult<()> {
-    let diff = (peer_ts as i128 - now_ts as i128).abs();
-    if diff > MAX_TIMESTAMP_DIFF_SECS as i128 {
+fn check_timestamp(peer_ts: u64, now: Duration) -> ProxyResult<()> {
+    let peer = Duration::from_secs(peer_ts);
+    let diff = peer.abs_diff(now);
+    // Expire the past endpoint when a salt accepted at the future endpoint can be evicted.
+    if diff > MAX_TIMESTAMP_DIFF || now == peer.saturating_add(MAX_TIMESTAMP_DIFF) {
         return Err(ProxyError::TimestampExpired {
-            diff_secs: diff.min(i64::MAX as i128) as i64,
+            diff_secs: diff.as_secs().min(i64::MAX as u64) as i64,
         });
     }
     Ok(())
@@ -283,7 +285,9 @@ impl ProxyConnector for Ss2022Connector {
                 .map_err(|_| ProxyError::Protocol("variable header exceeds u16".into()))?;
 
             // Build fixed-length request header: [type=0x00 | timestamp(u64 BE) | var_len(u16 BE)]
-            let ts = self.timestamp_override.unwrap_or_else(unix_timestamp_secs);
+            let ts = self
+                .timestamp_override
+                .unwrap_or_else(|| unix_time().as_secs());
             let mut fixed_hdr = Vec::with_capacity(CLIENT_FIXED_HEADER_LEN + TAG_LEN);
             fixed_hdr.push(STREAM_TYPE_CLIENT);
             fixed_hdr.extend_from_slice(&ts.to_be_bytes());
@@ -315,16 +319,43 @@ impl ProxyConnector for Ss2022Connector {
 }
 
 // ---------------------------------------------------------------------------
-// Server acceptor with LRU salt replay filter & drain-on-auth-failure
+// Server acceptor with time-bounded replay protection & drain-on-auth-failure
 // ---------------------------------------------------------------------------
 
-/// Inbound Shadowsocks-2022 (SIP022) server with LRU salt replay protection
+struct ReplayFilter(LruCache<[u8; MAX_SALT_LEN], Instant>);
+
+impl ReplayFilter {
+    fn new(capacity: usize) -> Self {
+        Self(LruCache::new(capacity.max(1)))
+    }
+
+    fn admit(&mut self, salt: [u8; MAX_SALT_LEN], now: Instant) -> ProxyResult<()> {
+        // Lookups never promote entries, so least recently used means oldest insertion.
+        while self
+            .0
+            .peek_lru()
+            .is_some_and(|(_, &inserted)| now - inserted >= REPLAY_RETENTION)
+        {
+            self.0.pop_lru();
+        }
+        if self.0.contains(&salt) {
+            return Err(ProxyError::ReplayDetected);
+        }
+        if self.0.len() == self.0.cap() {
+            return Err(ProxyError::Protocol("SIP022 replay cache is full".into()));
+        }
+        self.0.put(salt, now);
+        Ok(())
+    }
+}
+
+/// Inbound Shadowsocks-2022 (SIP022) server with time-bounded salt replay protection
 /// and silent drain-on-auth-failure (no immediate TCP RST oracle).
 #[derive(Clone)]
 pub struct Ss2022Server {
     cipher: Ss2022Cipher,
     psk: [u8; KEY_LEN],
-    replay_filter: Arc<Mutex<LruCache<[u8; MAX_SALT_LEN], ()>>>,
+    replay_filter: Arc<Mutex<ReplayFilter>>,
     drain_timeout: Duration,
 }
 
@@ -334,7 +365,7 @@ impl Ss2022Server {
         Self {
             cipher,
             psk,
-            replay_filter: Arc::new(Mutex::new(LruCache::new(DEFAULT_REPLAY_CACHE_CAP))),
+            replay_filter: Arc::new(Mutex::new(ReplayFilter::new(DEFAULT_REPLAY_CACHE_CAP))),
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
         }
     }
@@ -347,7 +378,7 @@ impl Ss2022Server {
     }
 
     pub fn with_replay_cache_capacity(mut self, cap: usize) -> Self {
-        self.replay_filter = Arc::new(Mutex::new(LruCache::new(cap.max(1))));
+        self.replay_filter = Arc::new(Mutex::new(ReplayFilter::new(cap)));
         self
     }
 
@@ -398,15 +429,6 @@ impl Ss2022Server {
         let mut client_salt = [0; MAX_SALT_LEN];
         client_salt[..salt_len].copy_from_slice(salt);
 
-        // Check LRU salt replay filter
-        {
-            let mut cache = self.replay_filter.lock();
-            if cache.get(&client_salt).is_some() {
-                return Err(ProxyError::ReplayDetected);
-            }
-            cache.put(client_salt, ());
-        }
-
         let mut read_cipher = SessionCipher::new(self.cipher, &self.psk, salt);
         let enc_fixed = read_cipher.decrypt_in_place_slice(enc_fixed)?;
 
@@ -418,7 +440,7 @@ impl Ss2022Server {
         }
 
         let client_ts = u64::from_be_bytes(enc_fixed[1..9].try_into().unwrap());
-        check_timestamp(client_ts, unix_timestamp_secs())?;
+        check_timestamp(client_ts, unix_time())?;
 
         let var_len = u16::from_be_bytes([enc_fixed[9], enc_fixed[10]]) as usize;
         if var_len == 0 {
@@ -451,6 +473,11 @@ impl Ss2022Server {
             return Err(ProxyError::Protocol(
                 "SIP022 request has no padding or payload".into(),
             ));
+        }
+        {
+            let mut cache = self.replay_filter.lock();
+            check_timestamp(client_ts, unix_time())?;
+            cache.admit(client_salt, Instant::now())?;
         }
         let initial_payload = enc_var[payload_offset..].to_vec();
 
@@ -608,7 +635,7 @@ impl Ss2022Stream {
         self.enc_write_buf.extend_from_slice(server_salt);
         let hdr_start = self.enc_write_buf.len();
         self.enc_write_buf.put_u8(STREAM_TYPE_SERVER);
-        self.enc_write_buf.put_u64(unix_timestamp_secs());
+        self.enc_write_buf.put_u64(unix_time().as_secs());
         self.enc_write_buf
             .extend_from_slice(&client_salt[..salt_len]);
         self.enc_write_buf.put_u16(chunk_len as u16);
@@ -734,7 +761,7 @@ impl AsyncRead for Ss2022Stream {
                     }
 
                     let server_ts = u64::from_be_bytes(enc_hdr[1..9].try_into().unwrap());
-                    check_timestamp(server_ts, unix_timestamp_secs())
+                    check_timestamp(server_ts, unix_time())
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
                     let len_offset = 9 + salt_len;
@@ -1107,6 +1134,118 @@ pub fn blake3_derive_key(context: &str, key_material: &[u8]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const REPLAY_TEST_KEY: [u8; KEY_LEN] = [0x42; KEY_LEN];
+    const REPLAY_TEST_CIPHER: Ss2022Cipher = Ss2022Cipher::Aes256Gcm;
+
+    async fn request_with_salt(salt: [u8; MAX_SALT_LEN]) -> Vec<u8> {
+        let (client, mut wire) = tokio::io::duplex(2048);
+        let connector =
+            Ss2022Connector::new(REPLAY_TEST_CIPHER, REPLAY_TEST_KEY).with_salt_override(salt);
+        let target = ProxyTarget::domain("localhost", 80).unwrap();
+        drop(connector.connect(Box::new(client), &target).await.unwrap());
+        let mut request = Vec::new();
+        wire.read_to_end(&mut request).await.unwrap();
+        request
+    }
+
+    async fn accept_request(server: &Ss2022Server, request: &[u8]) -> ProxyResult<ProxyTarget> {
+        let (mut wire, stream) = tokio::io::duplex(2048);
+        wire.write_all(request).await.unwrap();
+        drop(wire);
+        server
+            .accept(Box::new(stream))
+            .await
+            .map(|(target, _)| target)
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_headers_cannot_poison_a_client_salt() {
+        let server = Ss2022Server::new(REPLAY_TEST_CIPHER, REPLAY_TEST_KEY);
+        for (value, corrupt_at) in [
+            (1, MAX_SALT_LEN),
+            (2, MAX_SALT_LEN + CLIENT_FIXED_HEADER_LEN + TAG_LEN),
+        ] {
+            let request = request_with_salt([value; MAX_SALT_LEN]).await;
+            let mut garbage = request.clone();
+            garbage[corrupt_at] ^= 1;
+            assert!(matches!(
+                accept_request(&server, &garbage).await,
+                Err(ProxyError::Crypto(_))
+            ));
+            assert_eq!(
+                accept_request(&server, &request).await.unwrap(),
+                ProxyTarget::domain("localhost", 80).unwrap(),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_garbage_cannot_evict_a_live_client_salt() {
+        let server =
+            Ss2022Server::new(REPLAY_TEST_CIPHER, REPLAY_TEST_KEY).with_replay_cache_capacity(1);
+        let request = request_with_salt([1; MAX_SALT_LEN]).await;
+        accept_request(&server, &request).await.unwrap();
+        let garbage = [2; MAX_SALT_LEN + CLIENT_FIXED_HEADER_LEN + TAG_LEN];
+        assert!(matches!(
+            accept_request(&server, &garbage).await,
+            Err(ProxyError::Crypto(_))
+        ));
+        assert!(matches!(
+            accept_request(&server, &request).await,
+            Err(ProxyError::ReplayDetected)
+        ));
+    }
+
+    #[tokio::test]
+    async fn full_replay_filter_rejects_new_sessions_without_evicting_live_salts() {
+        let server =
+            Ss2022Server::new(REPLAY_TEST_CIPHER, REPLAY_TEST_KEY).with_replay_cache_capacity(1);
+        let first = request_with_salt([1; MAX_SALT_LEN]).await;
+        let second = request_with_salt([2; MAX_SALT_LEN]).await;
+        accept_request(&server, &first).await.unwrap();
+        assert!(matches!(
+            accept_request(&server, &second).await,
+            Err(ProxyError::Protocol(_))
+        ));
+        assert!(matches!(
+            accept_request(&server, &first).await,
+            Err(ProxyError::ReplayDetected)
+        ));
+    }
+
+    #[test]
+    fn replay_filter_retains_salts_through_the_timestamp_window() {
+        let mut filter = ReplayFilter::new(1);
+        let first = [1; MAX_SALT_LEN];
+        let second = [2; MAX_SALT_LEN];
+        let start = Instant::now();
+        filter.admit(first, start).unwrap();
+        let within_window = start + Duration::from_millis(59_999);
+        assert!(matches!(
+            filter.admit(second, within_window),
+            Err(ProxyError::Protocol(_))
+        ));
+        assert!(matches!(
+            filter.admit(first, within_window),
+            Err(ProxyError::ReplayDetected)
+        ));
+        filter
+            .admit(second, start + Duration::from_secs(60))
+            .unwrap();
+    }
+
+    #[test]
+    fn request_timestamp_expires_by_the_end_of_the_salt_retention_window() {
+        let first_accepted = Duration::from_secs(100);
+        let timestamp = 130;
+        check_timestamp(timestamp, first_accepted).unwrap();
+        check_timestamp(timestamp, first_accepted + Duration::from_millis(59_999)).unwrap();
+        assert!(matches!(
+            check_timestamp(timestamp, first_accepted + Duration::from_secs(60)),
+            Err(ProxyError::TimestampExpired { .. })
+        ));
+    }
 
     #[tokio::test]
     async fn server_shutdown_without_payload_sends_a_response_header() {

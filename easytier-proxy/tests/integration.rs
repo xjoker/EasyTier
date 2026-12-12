@@ -180,7 +180,10 @@ fn config_toml_roundtrip_and_debug_redacts_credentials() {
             },
             ProxyHopConfig {
                 server: "edge.example.com:443".into(),
-                protocol: ProxyHopProtocolConfig::Vless { uuid: secret_uuid },
+                protocol: ProxyHopProtocolConfig::Vless {
+                    uuid: secret_uuid,
+                    flow: None,
+                },
                 transport: TransportConfig {
                     tls: true,
                     sni: Some("edge.example.com".into()),
@@ -201,6 +204,59 @@ fn config_toml_roundtrip_and_debug_redacts_credentials() {
     assert!(!dbg.contains(&psk));
     assert!(!dbg.contains(&secret_uuid.to_string()));
     assert!(dbg.contains("[REDACTED]"));
+}
+
+#[test]
+fn reality_config_validates_and_redacts_key_and_short_id() {
+    let public_key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x42; 32]);
+    let config = |key: &str, short_id: &str| {
+        toml::from_str::<ProxyProfileConfig>(&format!(
+            r#"
+name = "vision"
+[[hops]]
+server = "example.test:443"
+protocol = "vless"
+uuid = "00000000-0000-0000-0000-000000000001"
+flow = "xtls-rprx-vision"
+[hops.transport]
+tls = true
+pbk = "{key}"
+sid = "{short_id}"
+fp = "chrome"
+"#
+        ))
+        .unwrap()
+    };
+    for (key, short_id, expected) in [
+        (
+            public_key.as_str(),
+            "0123456789abcdef",
+            "REALITY is unsupported",
+        ),
+        (public_key.as_str(), "", "REALITY is unsupported"),
+        ("invalid-key", "", "REALITY public key must be 32 bytes"),
+        (
+            public_key.as_str(),
+            "abc",
+            "REALITY short ID must be 0 to 8 bytes in hex",
+        ),
+    ] {
+        let profile = config(key, short_id);
+        let debug = format!("{profile:?}");
+        let Err(ProxyError::Config(message)) =
+            ProxyChain::from_config(&profile, Arc::new(TcpBaseDialer::default()))
+        else {
+            panic!("expected a REALITY configuration error");
+        };
+        assert!(message.contains(expected), "{message}");
+        for value in [key, short_id]
+            .into_iter()
+            .filter(|value| !value.is_empty())
+        {
+            assert!(!debug.contains(value));
+            assert!(!message.contains(value));
+        }
+    }
 }
 
 #[tokio::test]
