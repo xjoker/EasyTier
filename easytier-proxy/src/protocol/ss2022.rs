@@ -1,0 +1,1034 @@
+use std::fmt;
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use aes_gcm::aead::{AeadInPlace, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce as AesNonce};
+use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use bytes::{Buf, BufMut, BytesMut};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce as ChaChaNonce};
+use lru::LruCache;
+use parking_lot::Mutex;
+use rand::Rng;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+
+use crate::dialer::{BoxStream, ProxyConnector};
+use crate::error::{ProxyError, ProxyResult};
+use crate::target::ProxyTarget;
+
+const SIP022_SUBKEY_CONTEXT: &str = "shadowsocks 2022 session subkey";
+const SALT_LEN: usize = 32;
+const KEY_LEN: usize = 32;
+const TAG_LEN: usize = 16;
+const NONCE_LEN: usize = 12;
+
+const STREAM_TYPE_CLIENT: u8 = 0x00;
+const STREAM_TYPE_SERVER: u8 = 0x01;
+
+const CLIENT_FIXED_HEADER_LEN: usize = 1 + 8 + 2; // 11 bytes
+const SERVER_FIXED_HEADER_LEN: usize = 1 + 8 + SALT_LEN + 2; // 43 bytes
+
+const MAX_PADDING_LEN: usize = 900;
+const MAX_CHUNK_LEN: usize = 0x3FFF; // 16383 bytes
+const MAX_TIMESTAMP_DIFF_SECS: i64 = 30;
+const DEFAULT_REPLAY_CACHE_CAP: usize = 65_536;
+const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Supported Shadowsocks-2022 (SIP022) AEAD ciphers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Ss2022Cipher {
+    #[serde(rename = "2022-blake3-aes-256-gcm")]
+    Aes256Gcm,
+    #[serde(rename = "2022-blake3-chacha20-poly1305")]
+    ChaCha20Poly1305,
+}
+
+impl Ss2022Cipher {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Aes256Gcm => "2022-blake3-aes-256-gcm",
+            Self::ChaCha20Poly1305 => "2022-blake3-chacha20-poly1305",
+        }
+    }
+}
+
+impl fmt::Display for Ss2022Cipher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Decode a base64-encoded 32-byte PSK.
+pub fn decode_psk(b64: &str) -> ProxyResult<[u8; KEY_LEN]> {
+    let raw = BASE64_STANDARD
+        .decode(b64.trim())
+        .map_err(|e| ProxyError::Config(format!("invalid base64 PSK: {e}")))?;
+    if raw.len() != KEY_LEN {
+        return Err(ProxyError::Config(format!(
+            "SIP022 PSK must be {KEY_LEN} bytes, got {}",
+            raw.len()
+        )));
+    }
+    let mut psk = [0u8; KEY_LEN];
+    psk.copy_from_slice(&raw);
+    Ok(psk)
+}
+
+/// Derive a SIP022 session subkey:
+/// `blake3::derive_key("shadowsocks 2022 session subkey", &[psk, salt])`.
+pub fn derive_session_subkey(psk: &[u8; KEY_LEN], salt: &[u8; SALT_LEN]) -> [u8; KEY_LEN] {
+    let mut material = [0u8; KEY_LEN + SALT_LEN];
+    material[..KEY_LEN].copy_from_slice(psk);
+    material[KEY_LEN..].copy_from_slice(salt);
+    blake3_derive_key(SIP022_SUBKEY_CONTEXT, &material)
+}
+
+fn unix_timestamp_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn check_timestamp(peer_ts: u64, now_ts: u64) -> ProxyResult<()> {
+    let diff = (peer_ts as i128 - now_ts as i128).abs();
+    if diff > MAX_TIMESTAMP_DIFF_SECS as i128 {
+        return Err(ProxyError::TimestampExpired {
+            diff_secs: diff.min(i64::MAX as i128) as i64,
+        });
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// AEAD wrapper with SIP022 12-byte little-endian nonce counter
+// ---------------------------------------------------------------------------
+
+enum AeadCipher {
+    Aes(Box<Aes256Gcm>),
+    ChaCha(Box<ChaCha20Poly1305>),
+}
+
+struct SessionCipher {
+    cipher: AeadCipher,
+    nonce_counter: u64,
+}
+
+impl SessionCipher {
+    fn new(kind: Ss2022Cipher, subkey: &[u8; KEY_LEN]) -> Self {
+        let cipher = match kind {
+            Ss2022Cipher::Aes256Gcm => {
+                AeadCipher::Aes(Box::new(Aes256Gcm::new_from_slice(subkey).expect("32B key")))
+            }
+            Ss2022Cipher::ChaCha20Poly1305 => AeadCipher::ChaCha(Box::new(
+                ChaCha20Poly1305::new_from_slice(subkey).expect("32B key"),
+            )),
+        };
+        Self {
+            cipher,
+            nonce_counter: 0,
+        }
+    }
+
+    fn next_nonce(&mut self) -> [u8; NONCE_LEN] {
+        let mut nonce = [0u8; NONCE_LEN];
+        nonce[..8].copy_from_slice(&self.nonce_counter.to_le_bytes());
+        self.nonce_counter = self.nonce_counter.wrapping_add(1);
+        nonce
+    }
+
+    fn encrypt_in_place(&mut self, buf: &mut Vec<u8>) -> ProxyResult<()> {
+        let nonce = self.next_nonce();
+        match &self.cipher {
+            AeadCipher::Aes(c) => c
+                .encrypt_in_place(AesNonce::from_slice(&nonce), b"", buf)
+                .map_err(|_| ProxyError::Crypto("AES-256-GCM encryption failed".into())),
+            AeadCipher::ChaCha(c) => c
+                .encrypt_in_place(ChaChaNonce::from_slice(&nonce), b"", buf)
+                .map_err(|_| ProxyError::Crypto("ChaCha20-Poly1305 encryption failed".into())),
+        }
+    }
+
+    fn decrypt_in_place(&mut self, buf: &mut Vec<u8>) -> ProxyResult<()> {
+        let nonce = self.next_nonce();
+        match &self.cipher {
+            AeadCipher::Aes(c) => c
+                .decrypt_in_place(AesNonce::from_slice(&nonce), b"", buf)
+                .map_err(|_| ProxyError::Crypto("AES-256-GCM authentication failed".into())),
+            AeadCipher::ChaCha(c) => c
+                .decrypt_in_place(ChaChaNonce::from_slice(&nonce), b"", buf)
+                .map_err(|_| ProxyError::Crypto("ChaCha20-Poly1305 authentication failed".into())),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Client connector
+// ---------------------------------------------------------------------------
+
+/// Outbound Shadowsocks-2022 (SIP022) client connector.
+#[derive(Clone)]
+pub struct Ss2022Connector {
+    cipher: Ss2022Cipher,
+    psk: [u8; KEY_LEN],
+    /// Optional timestamp override (for testing expired timestamp rejection).
+    timestamp_override: Option<u64>,
+    /// Optional salt override (for testing replay detection).
+    salt_override: Option<[u8; SALT_LEN]>,
+}
+
+impl Ss2022Connector {
+    pub fn new(cipher: Ss2022Cipher, psk: [u8; KEY_LEN]) -> Self {
+        Self {
+            cipher,
+            psk,
+            timestamp_override: None,
+            salt_override: None,
+        }
+    }
+
+    pub fn from_base64(cipher: Ss2022Cipher, psk_b64: &str) -> ProxyResult<Self> {
+        Ok(Self::new(cipher, decode_psk(psk_b64)?))
+    }
+
+    /// Override the client request timestamp (primarily for negative tests).
+    pub fn with_timestamp_override(mut self, ts: u64) -> Self {
+        self.timestamp_override = Some(ts);
+        self
+    }
+
+    /// Override the client salt (primarily for replay-detection tests).
+    pub fn with_salt_override(mut self, salt: [u8; SALT_LEN]) -> Self {
+        self.salt_override = Some(salt);
+        self
+    }
+}
+
+impl fmt::Debug for Ss2022Connector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Ss2022Connector")
+            .field("cipher", &self.cipher)
+            .field("psk", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[async_trait]
+impl ProxyConnector for Ss2022Connector {
+    async fn connect(&self, mut stream: BoxStream, target: &ProxyTarget) -> ProxyResult<BoxStream> {
+        let (client_salt, write_cipher, handshake) = {
+            let mut rng = rand::thread_rng();
+            let client_salt: [u8; SALT_LEN] = self.salt_override.unwrap_or_else(|| rng.r#gen());
+            let subkey = derive_session_subkey(&self.psk, &client_salt);
+            let mut write_cipher = SessionCipher::new(self.cipher, &subkey);
+
+            // Build variable-length request header: [ATYP+ADDR+PORT | padding_len(2B) | random_padding]
+            // SIP022 recommends 1..=900 random padding bytes when initial payload is empty.
+            let padding_len: u16 = rng.gen_range(1..=(MAX_PADDING_LEN as u16));
+            let mut var_buf = BytesMut::with_capacity(64 + padding_len as usize);
+            target.write_socks_addr(&mut var_buf)?;
+            var_buf.put_u16(padding_len);
+            let pad_start = var_buf.len();
+            var_buf.resize(pad_start + padding_len as usize, 0);
+            rng.fill(&mut var_buf[pad_start..]);
+
+            let var_len = u16::try_from(var_buf.len())
+                .map_err(|_| ProxyError::Protocol("variable header exceeds u16".into()))?;
+
+            // Build fixed-length request header: [type=0x00 | timestamp(u64 BE) | var_len(u16 BE)]
+            let ts = self.timestamp_override.unwrap_or_else(unix_timestamp_secs);
+            let mut fixed_hdr = Vec::with_capacity(CLIENT_FIXED_HEADER_LEN + TAG_LEN);
+            fixed_hdr.push(STREAM_TYPE_CLIENT);
+            fixed_hdr.extend_from_slice(&ts.to_be_bytes());
+            fixed_hdr.extend_from_slice(&var_len.to_be_bytes());
+            write_cipher.encrypt_in_place(&mut fixed_hdr)?;
+
+            let mut var_hdr = var_buf.to_vec();
+            var_hdr.reserve(TAG_LEN);
+            write_cipher.encrypt_in_place(&mut var_hdr)?;
+
+            // Send [salt | enc_fixed_hdr | enc_var_hdr] in one write
+            let mut handshake = Vec::with_capacity(SALT_LEN + fixed_hdr.len() + var_hdr.len());
+            handshake.extend_from_slice(&client_salt);
+            handshake.extend_from_slice(&fixed_hdr);
+            handshake.extend_from_slice(&var_hdr);
+            (client_salt, write_cipher, handshake)
+        };
+        stream.write_all(&handshake).await?;
+        stream.flush().await?;
+
+        Ok(Box::new(Ss2022Stream::new_client(
+            stream,
+            self.cipher,
+            self.psk,
+            client_salt,
+            write_cipher,
+        )))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Server acceptor with LRU salt replay filter & drain-on-auth-failure
+// ---------------------------------------------------------------------------
+
+/// Inbound Shadowsocks-2022 (SIP022) server with LRU salt replay protection
+/// and silent drain-on-auth-failure (no immediate TCP RST oracle).
+#[derive(Clone)]
+pub struct Ss2022Server {
+    cipher: Ss2022Cipher,
+    psk: [u8; KEY_LEN],
+    replay_filter: Arc<Mutex<LruCache<[u8; SALT_LEN], ()>>>,
+    drain_timeout: Duration,
+}
+
+impl Ss2022Server {
+    pub fn new(cipher: Ss2022Cipher, psk: [u8; KEY_LEN]) -> Self {
+        Self {
+            cipher,
+            psk,
+            replay_filter: Arc::new(Mutex::new(LruCache::new(DEFAULT_REPLAY_CACHE_CAP))),
+            drain_timeout: DEFAULT_DRAIN_TIMEOUT,
+        }
+    }
+
+    pub fn from_base64(cipher: Ss2022Cipher, psk_b64: &str) -> ProxyResult<Self> {
+        Ok(Self::new(cipher, decode_psk(psk_b64)?))
+    }
+
+    pub fn with_replay_cache_capacity(mut self, cap: usize) -> Self {
+        self.replay_filter = Arc::new(Mutex::new(LruCache::new(cap.max(1))));
+        self
+    }
+
+    pub fn with_drain_timeout(mut self, timeout: Duration) -> Self {
+        self.drain_timeout = timeout;
+        self
+    }
+
+    /// Accept and authenticate a client SIP022 stream, returning `(target, decrypted_stream)`.
+    ///
+    /// On authentication, replay, or timestamp failure, silently drains the incoming
+    /// stream until EOF (bounded by `drain_timeout`) before returning the error,
+    /// avoiding immediate TCP RST active-probing oracles.
+    pub async fn accept(&self, mut stream: BoxStream) -> ProxyResult<(ProxyTarget, BoxStream)> {
+        match self.accept_inner(&mut stream).await {
+            Ok((target, client_salt, read_cipher, initial_payload)) => Ok((
+                target,
+                Box::new(Ss2022Stream::new_server(
+                    stream,
+                    self.cipher,
+                    self.psk,
+                    client_salt,
+                    read_cipher,
+                    initial_payload,
+                )),
+            )),
+            Err(err) => {
+                // Drain-on-auth-failure: never RST immediately.
+                drain_silently(&mut stream, self.drain_timeout).await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn accept_inner(
+        &self,
+        stream: &mut BoxStream,
+    ) -> ProxyResult<(ProxyTarget, [u8; SALT_LEN], SessionCipher, Vec<u8>)> {
+        let mut client_salt = [0u8; SALT_LEN];
+        stream.read_exact(&mut client_salt).await?;
+
+        // Read encrypted fixed-length header first so we always consume the same wire bytes
+        let mut enc_fixed = vec![0u8; CLIENT_FIXED_HEADER_LEN + TAG_LEN];
+        stream.read_exact(&mut enc_fixed).await?;
+
+        // Check LRU salt replay filter
+        {
+            let mut cache = self.replay_filter.lock();
+            if cache.get(&client_salt).is_some() {
+                return Err(ProxyError::ReplayDetected);
+            }
+            cache.put(client_salt, ());
+        }
+
+        let subkey = derive_session_subkey(&self.psk, &client_salt);
+        let mut read_cipher = SessionCipher::new(self.cipher, &subkey);
+
+        read_cipher.decrypt_in_place(&mut enc_fixed)?;
+        if enc_fixed.len() != CLIENT_FIXED_HEADER_LEN {
+            return Err(ProxyError::Protocol("unexpected fixed header size".into()));
+        }
+
+        if enc_fixed[0] != STREAM_TYPE_CLIENT {
+            return Err(ProxyError::Protocol(format!(
+                "invalid SIP022 client header type: 0x{:02x}",
+                enc_fixed[0]
+            )));
+        }
+
+        let client_ts = u64::from_be_bytes(enc_fixed[1..9].try_into().unwrap());
+        check_timestamp(client_ts, unix_timestamp_secs())?;
+
+        let var_len = u16::from_be_bytes([enc_fixed[9], enc_fixed[10]]) as usize;
+        if var_len == 0 {
+            return Err(ProxyError::Protocol("empty SIP022 variable header".into()));
+        }
+
+        let mut enc_var = vec![0u8; var_len + TAG_LEN];
+        stream.read_exact(&mut enc_var).await?;
+        read_cipher.decrypt_in_place(&mut enc_var)?;
+
+        // Parse [ATYP+ADDR+PORT | padding_len(2B) | padding | initial_payload]
+        let (target, addr_consumed) = ProxyTarget::read_socks_addr_slice(&enc_var)?;
+        if enc_var.len() < addr_consumed + 2 {
+            return Err(ProxyError::Protocol(
+                "truncated SIP022 padding length".into(),
+            ));
+        }
+        let padding_len =
+            u16::from_be_bytes([enc_var[addr_consumed], enc_var[addr_consumed + 1]]) as usize;
+        if padding_len > MAX_PADDING_LEN {
+            return Err(ProxyError::Protocol(format!(
+                "SIP022 padding length {padding_len} exceeds {MAX_PADDING_LEN}"
+            )));
+        }
+        let payload_offset = addr_consumed + 2 + padding_len;
+        if enc_var.len() < payload_offset {
+            return Err(ProxyError::Protocol("truncated SIP022 padding".into()));
+        }
+        let initial_payload = enc_var[payload_offset..].to_vec();
+
+        Ok((target, client_salt, read_cipher, initial_payload))
+    }
+}
+
+impl fmt::Debug for Ss2022Server {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Ss2022Server")
+            .field("cipher", &self.cipher)
+            .field("psk", &"[REDACTED]")
+            .field("drain_timeout", &self.drain_timeout)
+            .finish()
+    }
+}
+
+async fn drain_silently(stream: &mut BoxStream, timeout: Duration) {
+    let mut discard = [0u8; 2048];
+    let _ = tokio::time::timeout(timeout, async {
+        loop {
+            match stream.read(&mut discard).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// Bidirectional SIP022 AsyncRead / AsyncWrite stream
+// ---------------------------------------------------------------------------
+
+enum ReadState {
+    /// Client waiting for `[server_salt(32) | enc_fixed_resp_hdr(59)]`.
+    AwaitingServerHeader {
+        buf: Vec<u8>,
+        filled: usize,
+        expected_client_salt: [u8; SALT_LEN],
+    },
+    /// Reading `[enc_chunk_len(2 + 16)]`.
+    ReadingChunkLen { buf: [u8; 2 + TAG_LEN], filled: usize },
+    /// Reading `[enc_chunk(chunk_len + 16)]`.
+    ReadingChunkBody { buf: Vec<u8>, filled: usize },
+    /// EOF reached cleanly.
+    Eof,
+}
+
+enum ServerWriteInit {
+    /// Client already sent its request header in `connect()`.
+    Ready,
+    /// Server defers its response header until the first write so `first_chunk`
+    /// is bundled per SIP022.
+    PendingResponseHeader { client_salt: [u8; SALT_LEN] },
+}
+
+struct Ss2022Stream {
+    inner: BoxStream,
+    cipher_kind: Ss2022Cipher,
+    psk: [u8; KEY_LEN],
+    read_cipher: Option<SessionCipher>,
+    write_cipher: Option<SessionCipher>,
+    read_state: ReadState,
+    plain_read_buf: BytesMut,
+    write_init: ServerWriteInit,
+    enc_write_buf: BytesMut,
+}
+
+impl Ss2022Stream {
+    fn new_client(
+        inner: BoxStream,
+        cipher_kind: Ss2022Cipher,
+        psk: [u8; KEY_LEN],
+        client_salt: [u8; SALT_LEN],
+        write_cipher: SessionCipher,
+    ) -> Self {
+        Self {
+            inner,
+            cipher_kind,
+            psk,
+            read_cipher: None,
+            write_cipher: Some(write_cipher),
+            read_state: ReadState::AwaitingServerHeader {
+                buf: vec![0u8; SALT_LEN + SERVER_FIXED_HEADER_LEN + TAG_LEN],
+                filled: 0,
+                expected_client_salt: client_salt,
+            },
+            plain_read_buf: BytesMut::new(),
+            write_init: ServerWriteInit::Ready,
+            enc_write_buf: BytesMut::new(),
+        }
+    }
+
+    fn new_server(
+        inner: BoxStream,
+        cipher_kind: Ss2022Cipher,
+        psk: [u8; KEY_LEN],
+        client_salt: [u8; SALT_LEN],
+        read_cipher: SessionCipher,
+        initial_payload: Vec<u8>,
+    ) -> Self {
+        let mut plain_read_buf = BytesMut::new();
+        plain_read_buf.extend_from_slice(&initial_payload);
+        Self {
+            inner,
+            cipher_kind,
+            psk,
+            read_cipher: Some(read_cipher),
+            write_cipher: None,
+            read_state: ReadState::ReadingChunkLen {
+                buf: [0u8; 2 + TAG_LEN],
+                filled: 0,
+            },
+            plain_read_buf,
+            write_init: ServerWriteInit::PendingResponseHeader { client_salt },
+            enc_write_buf: BytesMut::new(),
+        }
+    }
+
+    fn flush_enc_write_buf(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while !self.enc_write_buf.is_empty() {
+            match Pin::new(&mut self.inner).poll_write(cx, &self.enc_write_buf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "write zero on SIP022 stream",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => {
+                    self.enc_write_buf.advance(n);
+                }
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncRead for Ss2022Stream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        loop {
+            if !this.plain_read_buf.is_empty() {
+                let to_copy = this.plain_read_buf.len().min(out.remaining());
+                out.put_slice(&this.plain_read_buf[..to_copy]);
+                this.plain_read_buf.advance(to_copy);
+                return Poll::Ready(Ok(()));
+            }
+
+            match &mut this.read_state {
+                ReadState::Eof => return Poll::Ready(Ok(())),
+
+                ReadState::AwaitingServerHeader {
+                    buf,
+                    filled,
+                    expected_client_salt,
+                } => {
+                    while *filled < buf.len() {
+                        let mut rb = ReadBuf::new(&mut buf[*filled..]);
+                        match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
+                            Poll::Pending => return Poll::Pending,
+                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                            Poll::Ready(Ok(())) => {
+                                let n = rb.filled().len();
+                                if n == 0 {
+                                    if *filled == 0 {
+                                        this.read_state = ReadState::Eof;
+                                        return Poll::Ready(Ok(()));
+                                    }
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::UnexpectedEof,
+                                        "truncated SIP022 response header",
+                                    )));
+                                }
+                                *filled += n;
+                            }
+                        }
+                    }
+
+                    let mut server_salt = [0u8; SALT_LEN];
+                    server_salt.copy_from_slice(&buf[..SALT_LEN]);
+                    let subkey = derive_session_subkey(&this.psk, &server_salt);
+                    let mut rc = SessionCipher::new(this.cipher_kind, &subkey);
+
+                    let mut enc_hdr = buf[SALT_LEN..].to_vec();
+                    rc.decrypt_in_place(&mut enc_hdr)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+                    if enc_hdr.len() != SERVER_FIXED_HEADER_LEN || enc_hdr[0] != STREAM_TYPE_SERVER
+                    {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid SIP022 server response header",
+                        )));
+                    }
+
+                    let server_ts = u64::from_be_bytes(enc_hdr[1..9].try_into().unwrap());
+                    check_timestamp(server_ts, unix_timestamp_secs())
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+                    if &enc_hdr[9..9 + SALT_LEN] != expected_client_salt.as_slice() {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "SIP022 response request_salt mismatch",
+                        )));
+                    }
+
+                    let first_chunk_len =
+                        u16::from_be_bytes([enc_hdr[41], enc_hdr[42]]) as usize;
+                    this.read_cipher = Some(rc);
+                    if first_chunk_len == 0 {
+                        this.read_state = ReadState::ReadingChunkLen {
+                            buf: [0u8; 2 + TAG_LEN],
+                            filled: 0,
+                        };
+                    } else {
+                        this.read_state = ReadState::ReadingChunkBody {
+                            buf: vec![0u8; first_chunk_len + TAG_LEN],
+                            filled: 0,
+                        };
+                    }
+                }
+
+                ReadState::ReadingChunkLen { buf, filled } => {
+                    while *filled < buf.len() {
+                        let mut rb = ReadBuf::new(&mut buf[*filled..]);
+                        match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
+                            Poll::Pending => return Poll::Pending,
+                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                            Poll::Ready(Ok(())) => {
+                                let n = rb.filled().len();
+                                if n == 0 {
+                                    if *filled == 0 {
+                                        this.read_state = ReadState::Eof;
+                                        return Poll::Ready(Ok(()));
+                                    }
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::UnexpectedEof,
+                                        "truncated SIP022 chunk length",
+                                    )));
+                                }
+                                *filled += n;
+                            }
+                        }
+                    }
+
+                    let mut len_vec = buf.to_vec();
+                    let rc = this.read_cipher.as_mut().expect("read cipher initialized");
+                    rc.decrypt_in_place(&mut len_vec)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    let chunk_len = u16::from_be_bytes([len_vec[0], len_vec[1]]) as usize;
+                    if chunk_len == 0 {
+                        this.read_state = ReadState::ReadingChunkLen {
+                            buf: [0u8; 2 + TAG_LEN],
+                            filled: 0,
+                        };
+                    } else {
+                        this.read_state = ReadState::ReadingChunkBody {
+                            buf: vec![0u8; chunk_len + TAG_LEN],
+                            filled: 0,
+                        };
+                    }
+                }
+
+                ReadState::ReadingChunkBody { buf, filled } => {
+                    while *filled < buf.len() {
+                        let mut rb = ReadBuf::new(&mut buf[*filled..]);
+                        match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
+                            Poll::Pending => return Poll::Pending,
+                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                            Poll::Ready(Ok(())) => {
+                                let n = rb.filled().len();
+                                if n == 0 {
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::UnexpectedEof,
+                                        "truncated SIP022 chunk payload",
+                                    )));
+                                }
+                                *filled += n;
+                            }
+                        }
+                    }
+
+                    let mut body = std::mem::take(buf);
+                    let rc = this.read_cipher.as_mut().expect("read cipher initialized");
+                    rc.decrypt_in_place(&mut body)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    this.plain_read_buf.extend_from_slice(&body);
+                    this.read_state = ReadState::ReadingChunkLen {
+                        buf: [0u8; 2 + TAG_LEN],
+                        filled: 0,
+                    };
+                }
+            }
+        }
+    }
+}
+
+impl AsyncWrite for Ss2022Stream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = &mut *self;
+        if let Poll::Pending = this.flush_enc_write_buf(cx)? {
+            return Poll::Pending;
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+
+        let chunk_len = buf.len().min(MAX_CHUNK_LEN);
+        let chunk_slice = &buf[..chunk_len];
+
+        match this.write_init {
+            ServerWriteInit::PendingResponseHeader { client_salt } => {
+                let server_salt: [u8; SALT_LEN] = rand::thread_rng().r#gen();
+                let subkey = derive_session_subkey(&this.psk, &server_salt);
+                let mut wc = SessionCipher::new(this.cipher_kind, &subkey);
+
+                let mut resp_hdr = Vec::with_capacity(SERVER_FIXED_HEADER_LEN + TAG_LEN);
+                resp_hdr.push(STREAM_TYPE_SERVER);
+                resp_hdr.extend_from_slice(&unix_timestamp_secs().to_be_bytes());
+                resp_hdr.extend_from_slice(&client_salt);
+                resp_hdr.extend_from_slice(&(chunk_len as u16).to_be_bytes());
+                wc.encrypt_in_place(&mut resp_hdr)
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+
+                let mut first_chunk = Vec::with_capacity(chunk_len + TAG_LEN);
+                first_chunk.extend_from_slice(chunk_slice);
+                wc.encrypt_in_place(&mut first_chunk)
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+
+                this.enc_write_buf.extend_from_slice(&server_salt);
+                this.enc_write_buf.extend_from_slice(&resp_hdr);
+                this.enc_write_buf.extend_from_slice(&first_chunk);
+                this.write_cipher = Some(wc);
+                this.write_init = ServerWriteInit::Ready;
+            }
+            ServerWriteInit::Ready => {
+                let wc = this.write_cipher.as_mut().expect("write cipher initialized");
+                let mut enc_len = Vec::with_capacity(2 + TAG_LEN);
+                enc_len.extend_from_slice(&(chunk_len as u16).to_be_bytes());
+                wc.encrypt_in_place(&mut enc_len)
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+
+                let mut enc_body = Vec::with_capacity(chunk_len + TAG_LEN);
+                enc_body.extend_from_slice(chunk_slice);
+                wc.encrypt_in_place(&mut enc_body)
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+
+                this.enc_write_buf.extend_from_slice(&enc_len);
+                this.enc_write_buf.extend_from_slice(&enc_body);
+            }
+        }
+
+        // Best-effort push immediately; remaining bytes will be flushed on next write/flush.
+        let _ = this.flush_enc_write_buf(cx)?;
+        Poll::Ready(Ok(chunk_len))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        if let Poll::Pending = this.flush_enc_write_buf(cx)? {
+            return Poll::Pending;
+        }
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        if let Poll::Pending = this.flush_enc_write_buf(cx)? {
+            return Poll::Pending;
+        }
+        Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust BLAKE3 derive_key (conforms 100% to the official BLAKE3 spec)
+// ---------------------------------------------------------------------------
+
+const BLAKE3_IV: [u32; 8] = [
+    0x6A09_E667,
+    0xBB67_AE85,
+    0x3C6E_F372,
+    0xA54F_F53A,
+    0x510E_527F,
+    0x9B05_688C,
+    0x1F83_D9AB,
+    0x5BE0_CD19,
+];
+
+const MSG_PERMUTATION: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+
+const FLAG_CHUNK_START: u32 = 1 << 0;
+const FLAG_CHUNK_END: u32 = 1 << 1;
+const FLAG_PARENT: u32 = 1 << 2;
+const FLAG_ROOT: u32 = 1 << 3;
+const FLAG_DERIVE_KEY_CONTEXT: u32 = 1 << 5;
+const FLAG_DERIVE_KEY_MATERIAL: u32 = 1 << 6;
+
+#[inline]
+fn g(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
+    state[a] = state[a].wrapping_add(state[b]).wrapping_add(mx);
+    state[d] = (state[d] ^ state[a]).rotate_right(16);
+    state[c] = state[c].wrapping_add(state[d]);
+    state[b] = (state[b] ^ state[c]).rotate_right(12);
+    state[a] = state[a].wrapping_add(state[b]).wrapping_add(my);
+    state[d] = (state[d] ^ state[a]).rotate_right(8);
+    state[c] = state[c].wrapping_add(state[d]);
+    state[b] = (state[b] ^ state[c]).rotate_right(7);
+}
+
+#[inline]
+fn round(state: &mut [u32; 16], m: &[u32; 16]) {
+    // Columns
+    g(state, 0, 4, 8, 12, m[0], m[1]);
+    g(state, 1, 5, 9, 13, m[2], m[3]);
+    g(state, 2, 6, 10, 14, m[4], m[5]);
+    g(state, 3, 7, 11, 15, m[6], m[7]);
+    // Diagonals
+    g(state, 0, 5, 10, 15, m[8], m[9]);
+    g(state, 1, 6, 11, 12, m[10], m[11]);
+    g(state, 2, 7, 8, 13, m[12], m[13]);
+    g(state, 3, 4, 9, 14, m[14], m[15]);
+}
+
+#[inline]
+fn permute(m: &mut [u32; 16]) {
+    let mut permuted = [0u32; 16];
+    for i in 0..16 {
+        permuted[i] = m[MSG_PERMUTATION[i]];
+    }
+    *m = permuted;
+}
+
+fn compress(
+    cv: &[u32; 8],
+    block_words: &[u32; 16],
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+) -> [u32; 16] {
+    let mut state = [
+        cv[0],
+        cv[1],
+        cv[2],
+        cv[3],
+        cv[4],
+        cv[5],
+        cv[6],
+        cv[7],
+        BLAKE3_IV[0],
+        BLAKE3_IV[1],
+        BLAKE3_IV[2],
+        BLAKE3_IV[3],
+        counter as u32,
+        (counter >> 32) as u32,
+        block_len,
+        flags,
+    ];
+    let mut m = *block_words;
+    for r in 0..7 {
+        round(&mut state, &m);
+        if r < 6 {
+            permute(&mut m);
+        }
+    }
+    for i in 0..8 {
+        state[i] ^= state[i + 8];
+        state[i + 8] ^= cv[i];
+    }
+    state
+}
+
+fn words_from_le_bytes(block: &[u8; 64]) -> [u32; 16] {
+    let mut words = [0u32; 16];
+    for (i, chunk) in block.chunks_exact(4).enumerate() {
+        words[i] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    }
+    words
+}
+
+fn blake3_hash_words(key_words: [u32; 8], input: &[u8], base_flags: u32) -> [u32; 8] {
+    const CHUNK_LEN: usize = 1024;
+    const BLOCK_LEN: usize = 64;
+
+    if input.len() <= CHUNK_LEN {
+        let mut cv = key_words;
+        let num_blocks = if input.is_empty() {
+            1
+        } else {
+            input.len().div_ceil(BLOCK_LEN)
+        };
+        for block_idx in 0..num_blocks {
+            let start = block_idx * BLOCK_LEN;
+            let end = (start + BLOCK_LEN).min(input.len());
+            let mut block = [0u8; BLOCK_LEN];
+            block[..end - start].copy_from_slice(&input[start..end]);
+            let mut flags = base_flags;
+            if block_idx == 0 {
+                flags |= FLAG_CHUNK_START;
+            }
+            if block_idx + 1 == num_blocks {
+                flags |= FLAG_CHUNK_END | FLAG_ROOT;
+            }
+            let out = compress(
+                &cv,
+                &words_from_le_bytes(&block),
+                0,
+                (end - start) as u32,
+                flags,
+            );
+            cv.copy_from_slice(&out[..8]);
+        }
+        return cv;
+    }
+
+    // Multi-chunk Merkle tree for inputs > 1024 bytes
+    let mut cv_stack: Vec<[u32; 8]> = Vec::new();
+    let total_chunks = input.len().div_ceil(CHUNK_LEN);
+    for (chunk_idx, chunk) in input.chunks(CHUNK_LEN).enumerate() {
+        let mut cv = key_words;
+        let num_blocks = chunk.len().div_ceil(BLOCK_LEN);
+        for block_idx in 0..num_blocks {
+            let start = block_idx * BLOCK_LEN;
+            let end = (start + BLOCK_LEN).min(chunk.len());
+            let mut block = [0u8; BLOCK_LEN];
+            block[..end - start].copy_from_slice(&chunk[start..end]);
+            let mut flags = base_flags;
+            if block_idx == 0 {
+                flags |= FLAG_CHUNK_START;
+            }
+            if block_idx + 1 == num_blocks {
+                flags |= FLAG_CHUNK_END;
+            }
+            let out = compress(
+                &cv,
+                &words_from_le_bytes(&block),
+                chunk_idx as u64,
+                (end - start) as u32,
+                flags,
+            );
+            cv.copy_from_slice(&out[..8]);
+        }
+
+        let mut total = (chunk_idx + 1) as u64;
+        if chunk_idx + 1 < total_chunks {
+            while total & 1 == 0 {
+                let left = cv_stack.pop().unwrap();
+                let mut parent_words = [0u32; 16];
+                parent_words[..8].copy_from_slice(&left);
+                parent_words[8..].copy_from_slice(&cv);
+                let out = compress(
+                    &key_words,
+                    &parent_words,
+                    0,
+                    BLOCK_LEN as u32,
+                    base_flags | FLAG_PARENT,
+                );
+                cv.copy_from_slice(&out[..8]);
+                total >>= 1;
+            }
+            cv_stack.push(cv);
+        } else {
+            while let Some(left) = cv_stack.pop() {
+                let mut parent_words = [0u32; 16];
+                parent_words[..8].copy_from_slice(&left);
+                parent_words[8..].copy_from_slice(&cv);
+                let flags = if cv_stack.is_empty() {
+                    base_flags | FLAG_PARENT | FLAG_ROOT
+                } else {
+                    base_flags | FLAG_PARENT
+                };
+                let out = compress(&key_words, &parent_words, 0, BLOCK_LEN as u32, flags);
+                cv.copy_from_slice(&out[..8]);
+            }
+            return cv;
+        }
+    }
+    unreachable!()
+}
+
+/// Official BLAKE3 `derive_key` mode returning a 32-byte derived key.
+pub fn blake3_derive_key(context: &str, key_material: &[u8]) -> [u8; 32] {
+    let context_key = blake3_hash_words(BLAKE3_IV, context.as_bytes(), FLAG_DERIVE_KEY_CONTEXT);
+    let key_words = blake3_hash_words(context_key, key_material, FLAG_DERIVE_KEY_MATERIAL);
+    let mut out = [0u8; 32];
+    for (i, w) in key_words.iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blake3_core_and_derive_key_match_official_test_vectors() {
+        // Official BLAKE3 hash("") = af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262
+        let empty_words = blake3_hash_words(BLAKE3_IV, b"", 0);
+        let mut empty_hash = [0u8; 32];
+        for (i, w) in empty_words.iter().enumerate() {
+            empty_hash[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let empty_hex: String = empty_hash.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            empty_hex,
+            "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+        );
+
+        // Official BLAKE3 derive_key("BLAKE3 2019-12-27 16:29:52 test vectors context", b"")
+        // = 2cc39783c223154fea8dfb7c1b1660f2ac2dcbd1c1de8277b0b0dd39b7e50d7d
+        let ctx = "BLAKE3 2019-12-27 16:29:52 test vectors context";
+        let derived = blake3_derive_key(ctx, &[]);
+        let got_hex: String = derived.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            got_hex,
+            "2cc39783c223154fea8dfb7c1b1660f2ac2dcbd1c1de8277b0b0dd39b7e50d7d"
+        );
+    }
+}
