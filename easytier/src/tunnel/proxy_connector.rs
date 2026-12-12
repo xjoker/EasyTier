@@ -481,13 +481,31 @@ impl ProxyTunnelConnector {
         }
     }
 
+    fn zone_proxies(&self) -> Vec<CoreZoneProxyConfig> {
+        let zones = self.global_ctx.config.get_zone_proxies();
+        #[cfg(feature = "dns-discovery")]
+        if let Some(snapshot) = self.discovered_proxies() {
+            let mut zones = zones;
+            zones.extend_from_slice(&snapshot.entries.zones);
+            return zones;
+        }
+        zones
+    }
+
+    #[cfg(feature = "dns-discovery")]
+    fn discovered_proxies(&self) -> Option<Arc<crate::common::dns_discovery::ActiveProxies>> {
+        let snapshot = self.global_ctx.discovered_proxies.load_full()?;
+        snapshot.current(crate::common::dns_discovery::now_unix())?;
+        Some(snapshot)
+    }
+
     pub(crate) fn has_zone_proxy_for(&self, target_zone: &str) -> bool {
-        let zone_proxies = self.global_ctx.config.get_zone_proxies();
+        let zone_proxies = self.zone_proxies();
         !resolve_zone_proxy_profiles(&zone_proxies, target_zone).is_empty()
     }
 
     pub(crate) fn zone_proxy_target_parallel(&self, target_zone: &str) -> usize {
-        let zone_proxies = self.global_ctx.config.get_zone_proxies();
+        let zone_proxies = self.zone_proxies();
         resolve_zone_proxy_target_parallel(&zone_proxies, target_zone)
     }
 
@@ -523,7 +541,7 @@ impl ProxyTunnelConnector {
         url: &Url,
         target_zone: &str,
     ) -> anyhow::Result<Box<dyn Tunnel>> {
-        let zone_proxies = self.global_ctx.config.get_zone_proxies();
+        let zone_proxies = self.zone_proxies();
         let candidates = self.zone_pool.ordered_profiles(&zone_proxies, target_zone);
         if candidates.is_empty() {
             bail!("no [[zone_proxy]] configured for target zone '{target_zone}'");
@@ -606,11 +624,19 @@ impl ProxyTunnelConnector {
         profile_name: &str,
     ) -> anyhow::Result<Box<dyn Tunnel>> {
         let profiles = self.global_ctx.config.get_proxy_profiles();
-        let core_profile = profiles
-            .iter()
-            .find(|p| p.name == profile_name)
-            .ok_or_else(|| anyhow::anyhow!("unknown proxy profile: {profile_name}"))?;
-        let proxy_profile = convert_profile_config(core_profile)?;
+        let core_profile = profiles.into_iter().find(|p| p.name == profile_name);
+        #[cfg(feature = "dns-discovery")]
+        let core_profile = core_profile.or_else(|| {
+            self.discovered_proxies()?
+                .entries
+                .profiles
+                .iter()
+                .find(|p| p.name == profile_name)
+                .cloned()
+        });
+        let core_profile =
+            core_profile.ok_or_else(|| anyhow::anyhow!("unknown proxy profile: {profile_name}"))?;
+        let proxy_profile = convert_profile_config(&core_profile)?;
         let chain = ProxyChain::from_config(&proxy_profile, self.base_dialer())?;
 
         let default_port = protocol_default_port(url.scheme()).unwrap_or(11010);

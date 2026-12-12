@@ -170,6 +170,10 @@ pub trait ConfigLoader: Send + Sync {
     }
     fn set_zone_proxies(&self, _zone_proxies: Vec<ZoneProxyConfig>) {}
 
+    fn get_discovery(&self) -> Option<DiscoveryConfig> {
+        None
+    }
+
     fn get_network_config_source(&self) -> ConfigSource {
         ConfigSource::User
     }
@@ -557,6 +561,38 @@ pub struct ZoneProxyConfig {
     pub max_active_profiles: usize,
 }
 
+fn default_discovery_poll_interval_secs() -> u64 {
+    1200
+}
+
+fn default_discovery_cache_file() -> PathBuf {
+    PathBuf::from("/etc/easytier/discovery.cache")
+}
+
+/// `[discovery]`: signed + encrypted DNS TXT auto-discovery (no easytier-web needed).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct DiscoveryConfig {
+    /// DNS zones that host the opaque discovery labels.
+    #[serde(default)]
+    pub zones: Vec<String>,
+    /// Trusted Ed25519 public keys (base64url), current key first and standby keys next.
+    #[serde(default)]
+    pub pubkeys: Vec<String>,
+    /// File holding the shared `disc_key` (see `easytier-cli disc keygen`).
+    pub key_file: PathBuf,
+    /// Resolvers: `https://IP/dns-query`, `udp://IP[:port]`, `tcp://IP[:port]`, `system`.
+    #[serde(default)]
+    pub resolvers: Vec<String>,
+    /// Persisted replay-protection state and last accepted records.
+    #[serde(default = "default_discovery_cache_file")]
+    pub cache_file: PathBuf,
+    /// Reject records with `seq` below this value.
+    #[serde(default)]
+    pub min_seq: u64,
+    #[serde(default = "default_discovery_poll_interval_secs")]
+    pub poll_interval_secs: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[cfg_attr(feature = "config-write", derive(Serialize))]
 struct Config {
@@ -609,6 +645,8 @@ struct Config {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     zone_proxy: Vec<ZoneProxyConfig>,
     source: Option<ConfigSourceConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    discovery: Option<DiscoveryConfig>,
 }
 
 #[cfg(feature = "rich-config-errors")]
@@ -1269,6 +1307,10 @@ impl ConfigLoader for TomlConfig {
 
     fn set_zone_proxies(&self, zone_proxies: Vec<ZoneProxyConfig>) {
         self.config.lock().unwrap().zone_proxy = zone_proxies;
+    }
+
+    fn get_discovery(&self) -> Option<DiscoveryConfig> {
+        self.config.lock().unwrap().discovery.clone()
     }
 
     fn get_network_config_source(&self) -> ConfigSource {

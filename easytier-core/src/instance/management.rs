@@ -36,6 +36,14 @@ where
             .add_connector(url)
     }
 
+    /// Replaces discovery's retry targets without closing existing peer connections.
+    pub fn replace_discovered_connectors(&self, urls: Vec<Url>) -> anyhow::Result<()> {
+        if let Some(manual) = &self.manual {
+            manual.replace_discovered_connectors(urls)?;
+        }
+        Ok(())
+    }
+
     pub fn remove_connector(&self, url: &Url) -> bool {
         self.manual
             .as_ref()

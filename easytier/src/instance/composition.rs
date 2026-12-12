@@ -77,8 +77,11 @@ pub(super) fn compose_native_core_instance(
         runtime_host.clone(),
         host_config,
     );
-    adapters.instance_runtime = runtime_host;
-    NativeCoreInstance::from_toml(toml_config, adapters)
+    adapters.instance_runtime = runtime_host.clone();
+    let instance = NativeCoreInstance::from_toml(toml_config, adapters)?;
+    #[cfg(feature = "dns-discovery")]
+    runtime_host.configure_discovery(&instance)?;
+    Ok(instance)
 }
 
 impl CoreEventSink for GlobalCtx {

@@ -85,6 +85,8 @@ pub struct GlobalCtx {
     pub config: Box<dyn ConfigLoader>,
     pub net_ns: NetNS,
     pub network: NetworkIdentity,
+    #[cfg(feature = "dns-discovery")]
+    pub(crate) discovered_proxies: arc_swap::ArcSwapOption<super::dns_discovery::ActiveProxies>,
 
     event_bus: EventBus,
 
@@ -200,6 +202,8 @@ impl GlobalCtx {
             config: Box::new(config_fs),
             net_ns: net_ns.clone(),
             network,
+            #[cfg(feature = "dns-discovery")]
+            discovered_proxies: Default::default(),
 
             event_bus,
             cached_ipv4: AtomicCell::new(ipv4),
