@@ -23,7 +23,7 @@ use crate::{
         error::Error,
         path::{
             PathQualityRegistry,
-            cost::TransportKind,
+            cost::{ACTIVE_LOAD_GOODPUT_THRESHOLD_BPS, BANDWIDTH_FLOOR_BPS, TransportKind},
             quality::{
                 PingTelemetryTail, UdpQosMicroTrain, UdpQosMicroTrainConfig,
                 UdpQosMicroTrainResult, build_telemetry_ping_packet,
@@ -41,15 +41,23 @@ enum PingResponse {
     Pong {
         rtt_us: u128,
         remote_tail: Option<PingTelemetryTail>,
+        sent_tx_pkts: u64,
+        sent_tx_bytes: u64,
     },
     LivenessEcho,
 }
 
 const QOS_MICRO_TRAIN_COOLDOWN: Duration = Duration::from_secs(60);
+const QOS_MICRO_TRAIN_REACTIVE_COOLDOWN: Duration = Duration::from_secs(5);
 const QOS_MICRO_TRAIN_INITIAL_DELAY: Duration = Duration::from_secs(2);
 const QOS_MICRO_TRAIN_PERIODIC_INTERVAL: Duration = Duration::from_secs(45);
 const QOS_MICRO_TRAIN_BUDGET_WINDOW: Duration = Duration::from_secs(3600);
 const QOS_MICRO_TRAIN_MAX_PER_WINDOW: usize = 90;
+
+/// Byte delta per second above which a connection is considered under active data load
+/// and caps ping backoff at 2s (`backoff_idx = 1`) for fast in-band CAR/loss detection.
+const ACTIVE_TRAFFIC_PING_BYTES_THRESHOLD: u64 = 16 * 1024;
+const ACTIVE_TRAFFIC_MAX_BACKOFF_IDX: i32 = 1;
 
 const QUEUE_RTT_WINDOW: Duration = Duration::from_secs(5 * 60);
 const QUEUE_RTT_MULTIPLIER: u32 = 2;
@@ -159,11 +167,25 @@ impl PingIntervalController {
     }
 
     fn should_send_ping(&mut self) -> bool {
+        let tx_bytes_delta = self
+            .throughput
+            .tx_bytes()
+            .saturating_sub(self.last_throughput.tx_bytes());
+        let rx_bytes_delta = self
+            .throughput
+            .rx_bytes()
+            .saturating_sub(self.last_throughput.rx_bytes());
         if self.loss_counter.load(Ordering::Relaxed) > 0 {
             self.backoff_idx = 0;
         } else if self.tx_increase() && !self.rx_increase() {
             // if tx increase but rx not increase, we should do pingpong more frequently
             self.backoff_idx = 0;
+        } else if tx_bytes_delta >= ACTIVE_TRAFFIC_PING_BYTES_THRESHOLD
+            || rx_bytes_delta >= ACTIVE_TRAFFIC_PING_BYTES_THRESHOLD
+        {
+            // Keep 1-2s telemetry cadence during active data transfers so CAR policers
+            // and data-plane packet loss are detected within <= 3-5 seconds.
+            self.backoff_idx = self.backoff_idx.min(ACTIVE_TRAFFIC_MAX_BACKOFF_IDX);
         }
 
         self.last_throughput = (*self.throughput).clone();
@@ -355,6 +377,8 @@ impl PeerConnPinger {
         );
         let req_len = req.buf_len() as u64;
         self.sink.send(req).await?;
+        let sent_tx_pkts = self.throughput_stats.tx_packets();
+        let sent_tx_bytes = self.throughput_stats.tx_bytes();
         self.context.record_control_tx(&self.network_name, req_len);
 
         let wait_for_pong = async {
@@ -386,6 +410,8 @@ impl PeerConnPinger {
                     ret = wait_for_pong => ret.map(|remote_tail| PingResponse::Pong {
                         rtt_us: now.elapsed().as_micros(),
                         remote_tail,
+                        sent_tx_pkts,
+                        sent_tx_bytes,
                     }),
                     () = self.liveness.wait_for_echo(token) => Ok(PingResponse::LivenessEcho),
                 }
@@ -393,6 +419,8 @@ impl PeerConnPinger {
                 wait_for_pong.await.map(|remote_tail| PingResponse::Pong {
                     rtt_us: now.elapsed().as_micros(),
                     remote_tail,
+                    sent_tx_pkts,
+                    sent_tx_bytes,
                 })
             }
         })
@@ -447,6 +475,7 @@ impl PeerConnPinger {
         let mut queue_delay_estimate = QueueDelayEstimate::default();
         let link_up_at = std::time::Instant::now();
         let mut last_qos_train_at: Option<std::time::Instant> = None;
+        let mut last_reactive_qos_train_at: Option<std::time::Instant> = None;
         let mut qos_budget_window_start = link_up_at;
         let mut qos_trains_in_window: usize = 0;
         while trigger_receiver.recv().await.is_some() {
@@ -476,6 +505,8 @@ impl PeerConnPinger {
                     PingResponse::Pong {
                         rtt_us,
                         remote_tail,
+                        sent_tx_pkts,
+                        sent_tx_bytes,
                     } => {
                         let rtt_u32 = (*rtt_us).min(u32::MAX as u128) as u32;
                         self.latency_stats.record_latency(rtt_u32);
@@ -491,8 +522,8 @@ impl PeerConnPinger {
                             self.transport,
                             wall_now,
                             *rtt_us as u64,
-                            self.throughput_stats.tx_packets(),
-                            self.throughput_stats.tx_bytes(),
+                            *sent_tx_pkts,
+                            *sent_tx_bytes,
                             self.throughput_stats.rx_bytes(),
                             *remote_tail,
                         );
@@ -501,7 +532,9 @@ impl PeerConnPinger {
                         // Trigger a 4x1280B UDP QoS micro-train:
                         // 1) Periodically on UDP conns (2s after link-up and every 45s) to catch
                         //    hardware CAR policers that drop bursts without inflating 44B ping RTT.
-                        // 2) Reactively when RTT spikes >2.5x baseline (rate-limited by cooldown).
+                        // 2) Reactively under load/loss/RTT-spike (5s reactive cooldown) so a
+                        //    CAR policer whose burst bucket absorbed the idle train is caught
+                        //    immediately once real traffic drains the bucket.
                         if wall_now.saturating_duration_since(qos_budget_window_start)
                             >= QOS_MICRO_TRAIN_BUDGET_WINDOW
                         {
@@ -522,12 +555,30 @@ impl PeerConnPinger {
                                         >= QOS_MICRO_TRAIN_PERIODIC_INTERVAL
                                 }
                             };
+                        let fast_goodput = eval.snapshot.fast_5s.delivered_goodput_bps;
+                        let load_car_suspect = self.transport == TransportKind::Udp
+                            && !eval.snapshot.qos_throttled
+                            && (data_loss > 0.01
+                                || (fast_goodput >= ACTIVE_LOAD_GOODPUT_THRESHOLD_BPS
+                                    && fast_goodput < BANDWIDTH_FLOOR_BPS));
+                        let reactive_cooldown_ok = last_reactive_qos_train_at.is_none_or(|t| {
+                            wall_now.saturating_duration_since(t)
+                                >= QOS_MICRO_TRAIN_REACTIVE_COOLDOWN
+                        });
                         let spike_due = last_qos_train_at.is_none_or(|t| {
                             wall_now.saturating_duration_since(t) >= QOS_MICRO_TRAIN_COOLDOWN
                         }) && baseline_ms > 0.0
                             && rtt_ms > baseline_ms * 2.5;
-                        if budget_ok && (periodic_udp_due || spike_due) {
+                        let reactive_udp_due = reactive_cooldown_ok
+                            && (load_car_suspect
+                                || (self.transport == TransportKind::Udp
+                                    && baseline_ms > 0.0
+                                    && rtt_ms > baseline_ms * 2.5));
+                        if budget_ok && (periodic_udp_due || spike_due || reactive_udp_due) {
                             last_qos_train_at = Some(wall_now);
+                            if reactive_udp_due || spike_due {
+                                last_reactive_qos_train_at = Some(wall_now);
+                            }
                             qos_trains_in_window += 1;
                             let train_seq = req_seq;
                             let train_cfg = UdpQosMicroTrainConfig::default();
@@ -853,6 +904,38 @@ mod tests {
         assert!(
             loss_rate_stats.load(Ordering::Relaxed) > 0,
             "LivenessEcho masked lost Ping/Pong probes as 0% loss"
+        );
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[tokio::test(start_paused = true)]
+    async fn active_traffic_caps_ping_backoff_for_fast_car_detection() {
+        let throughput = Arc::new(Throughput::new());
+        let mut controller = PingIntervalController::new(
+            throughput.clone(),
+            Arc::new(AtomicU32::new(0)),
+            Duration::from_secs(32),
+        );
+
+        // Idle for 14s: backs off to 1, 3, 7 (same as default).
+        for second in 1..=14 {
+            controller.tick().await;
+            assert_eq!(controller.should_send_ping(), matches!(second, 1 | 3 | 7));
+        }
+
+        // Start bidirectional active load (>16KB/s both ways): ping must fire every <= 2s.
+        let mut active_pings = 0usize;
+        for _ in 0..6 {
+            throughput.record_tx_bytes(64 * 1024);
+            throughput.record_rx_bytes(32 * 1024);
+            controller.tick().await;
+            if controller.should_send_ping() {
+                active_pings += 1;
+            }
+        }
+        assert!(
+            active_pings >= 3,
+            "expected at least 3 pings in 6s of active traffic, got {active_pings}"
         );
     }
 }

@@ -3777,9 +3777,19 @@ pub(crate) async fn send_msg_internal(
     let packet_type = msg.peer_manager_header().unwrap().packet_type;
     let msg_len = msg.batch_buf_len() as u64;
     let packet_count = msg.batch_len() as u64;
-    let latency_first_gateway = if is_latency_first {
+    let direct_path_degraded = !p2p_only
+        && !is_latency_first
+        && crate::peers::path::PathQualityRegistry::global()
+            .evaluate_link(peers.my_peer_id(), dst_peer_id)
+            .is_some_and(|eval| eval.state.is_unusable() || eval.snapshot.qos_throttled);
+    let effective_policy = if direct_path_degraded {
+        NextHopPolicy::LeastCost
+    } else {
+        policy.clone()
+    };
+    let latency_first_gateway = if is_latency_first || direct_path_degraded {
         peers
-            .get_gateway_peer_id(dst_peer_id, policy.clone())
+            .get_gateway_peer_id(dst_peer_id, effective_policy.clone())
             .await
             .filter(|gateway| *gateway != dst_peer_id)
     } else {
@@ -3789,7 +3799,9 @@ pub(crate) async fn send_msg_internal(
         if let Some(gateway) = latency_first_gateway
             && (peers.has_peer(gateway) || foreign_network_client.has_next_hop(gateway))
         {
-            return relay_peer_map.send_msg(msg, dst_peer_id, policy).await;
+            return relay_peer_map
+                .send_msg(msg, dst_peer_id, effective_policy)
+                .await;
         }
         let msg = if let Some(peer) = peers.get_peer_by_id(dst_peer_id) {
             match peer.try_send_msg(msg).await? {

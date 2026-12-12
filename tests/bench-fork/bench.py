@@ -822,6 +822,16 @@ class BenchmarkSuite:
                 gw_wan_if = self.env.get_iface_for_ip(c_gw, "172.30.14.3")
                 self.env.apply_tc(c_gw, gw_wan_if, [f"tc qdisc add dev {gw_wan_if} root netem delay 50ms"])
 
+                if sys_fwd:
+                    # proxy_forward_by_system injects raw 10.144.0.0/24 packets into the
+                    # gateway kernel stack; enable MASQUERADE on the external egress NIC
+                    # so ext-target replies return cleanly through the gateway.
+                    gw_ext_if = self.env.get_iface_for_ip(c_gw, "172.30.15.3")
+                    self.env.exec(
+                        c_gw,
+                        f"iptables -t nat -A POSTROUTING -s 10.144.0.0/24 -o {gw_ext_if} -j MASQUERADE",
+                    )
+
                 self.env.start_easytier(
                     c_gw,
                     make_base_toml(
@@ -997,6 +1007,7 @@ class BenchmarkSuite:
                 ipv4="10.144.0.1",
                 listeners=["udp://0.0.0.0:11010"],
                 peers=["tcp://172.30.21.3:11010"],
+                flags={"latency_first": True},
             ),
         )
         self.env.start_easytier(
@@ -1006,9 +1017,12 @@ class BenchmarkSuite:
                 ipv4="10.144.0.2",
                 listeners=["udp://0.0.0.0:11010"],
                 peers=["udp://172.30.20.2:11010", "tcp://172.30.22.3:11010"],
+                flags={"latency_first": True},
             ),
         )
         self.env.wait_peer_connected(c_b, "10.144.0.1")
+        # Allow initial OSPF/PeerCenter cost convergence before starting traffic
+        time.sleep(2.5)
         self.env.start_iperf3_server(c_a, bind_ip="10.144.0.1")
         sample = self._measure_iperf_over_tunnel(
             c_b, "10.144.0.1", streams=4, duration=self.iperf_time
