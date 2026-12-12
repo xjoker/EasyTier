@@ -165,6 +165,11 @@ pub trait ConfigLoader: Send + Sync {
     }
     fn set_proxy_profiles(&self, _profiles: Vec<ProxyProfileConfig>) {}
 
+    fn get_zone_proxies(&self) -> Vec<ZoneProxyConfig> {
+        Vec::new()
+    }
+    fn set_zone_proxies(&self, _zone_proxies: Vec<ZoneProxyConfig>) {}
+
     fn get_network_config_source(&self) -> ConfigSource {
         ConfigSource::User
     }
@@ -504,6 +509,15 @@ pub struct ProxyProfileConfig {
     pub hops: Vec<ProxyHopConfig>,
 }
 
+/// Maps a target `NodeZone` (e.g. `"jp"`, `"hk"`, `"overseas"`, `"*"`) to one or more
+/// outbound `[[proxy_profile]]` names with automatic failover.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ZoneProxyConfig {
+    pub target_zone: String,
+    #[serde(default)]
+    pub profiles: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[cfg_attr(feature = "config-write", derive(Serialize))]
 struct Config {
@@ -553,6 +567,8 @@ struct Config {
     managed_credentials: Vec<ManagedCredentialConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     proxy_profile: Vec<ProxyProfileConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    zone_proxy: Vec<ZoneProxyConfig>,
     source: Option<ConfigSourceConfig>,
 }
 
@@ -1206,6 +1222,14 @@ impl ConfigLoader for TomlConfig {
 
     fn set_proxy_profiles(&self, profiles: Vec<ProxyProfileConfig>) {
         self.config.lock().unwrap().proxy_profile = profiles;
+    }
+
+    fn get_zone_proxies(&self) -> Vec<ZoneProxyConfig> {
+        self.config.lock().unwrap().zone_proxy.clone()
+    }
+
+    fn set_zone_proxies(&self, zone_proxies: Vec<ZoneProxyConfig>) {
+        self.config.lock().unwrap().zone_proxy = zone_proxies;
     }
 
     fn get_network_config_source(&self) -> ConfigSource {
@@ -2266,6 +2290,45 @@ ws_path = "/ws"
             assert!(!redacted.contains("super-secret-socks-password"));
             assert!(!redacted.contains("c3VwZXItc2VjcmV0LTMyLWJ5dGUtcHNrLWtleS0xMjM0"));
             assert!(!redacted.contains("550e8400-e29b-41d4-a716-446655440000"));
+        }
+    }
+
+    #[test]
+    fn zone_proxy_toml_parses_and_defaults_empty() {
+        let empty_cfg = TomlConfig::new_from_str("").unwrap();
+        assert!(empty_cfg.get_zone_proxies().is_empty());
+
+        let raw = r#"
+[[zone_proxy]]
+target_zone = "jp"
+profiles = ["jp_ss2022_1", "jp_vless_1"]
+
+[[zone_proxy]]
+target_zone = "overseas"
+profiles = ["intl_mixed"]
+
+[[zone_proxy]]
+target_zone = "*"
+profiles = ["fallback_vless"]
+"#;
+        let cfg = TomlConfig::new_from_str(raw).unwrap();
+        let zone_proxies = cfg.get_zone_proxies();
+        assert_eq!(zone_proxies.len(), 3);
+        assert_eq!(zone_proxies[0].target_zone, "jp");
+        assert_eq!(
+            zone_proxies[0].profiles,
+            vec!["jp_ss2022_1".to_owned(), "jp_vless_1".to_owned()]
+        );
+        assert_eq!(zone_proxies[1].target_zone, "overseas");
+        assert_eq!(zone_proxies[1].profiles, vec!["intl_mixed".to_owned()]);
+        assert_eq!(zone_proxies[2].target_zone, "*");
+        assert_eq!(zone_proxies[2].profiles, vec!["fallback_vless".to_owned()]);
+
+        #[cfg(feature = "config-write")]
+        {
+            let dumped = cfg.dump();
+            let reparsed = TomlConfig::new_from_str(&dumped).unwrap();
+            assert_eq!(reparsed.get_zone_proxies(), zone_proxies);
         }
     }
 }
