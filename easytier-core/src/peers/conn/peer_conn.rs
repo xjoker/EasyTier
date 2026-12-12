@@ -445,7 +445,10 @@ impl PeerConn {
     }
 
     fn pqc_policy(&self) -> PqcPolicy {
-        PqcPolicy::parse(&self.context.flags().pqc_policy)
+        PqcPolicy::parse_with_require(
+            &self.context.flags().pqc_policy,
+            PqcPolicy::require_pqc_from_env(),
+        )
     }
 
     pub fn is_pqc_session(&self) -> bool {
@@ -2227,6 +2230,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pqc_require_rejects_classical_on_both_sides_and_default_interops() {
+        // require_pqc escalates to "strict": initiator-strict vs classical responder and
+        // responder-strict vs classical initiator must both fail closed.
+        for (cp, sp) in [("strict", "off"), ("off", "strict")] {
+            let res = run_peer_conn_handshake(
+                cp,
+                sp,
+                Arc::new(PeerSessionStore::new()),
+                Arc::new(PeerSessionStore::new()),
+                None,
+            )
+            .await;
+            assert!(res.is_err(), "{cp}<->{sp} must reject classical handshake");
+        }
+        // require_pqc=false (default): hybrid_prefer <-> off still interops classically.
+        let (c, s) = run_peer_conn_handshake(
+            "hybrid_prefer",
+            "off",
+            Arc::new(PeerSessionStore::new()),
+            Arc::new(PeerSessionStore::new()),
+            None,
+        )
+        .await
+        .expect("default policy must fall back to classical");
+        assert!(!c.is_pqc_session() && !s.is_pqc_session());
+    }
+
+    #[tokio::test]
     async fn pqc_peer_conn_hybrid_fallback_strict_and_relay_handoff() {
         // 1. Fork <-> Fork hybrid PQC handshake over PeerConn (Noise_XX) with micro-chunking.
         let c_store = Arc::new(PeerSessionStore::new());
@@ -2339,7 +2370,10 @@ mod tests {
                 None,
             )
             .await;
-            assert!(res.is_err(), "strict policy ({cp} <-> {sp}) must reject classical");
+            assert!(
+                res.is_err(),
+                "strict policy ({cp} <-> {sp}) must reject classical"
+            );
         }
     }
 }

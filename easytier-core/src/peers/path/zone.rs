@@ -15,6 +15,9 @@ pub const ENV_NODE_ZONE: &str = "ET_NODE_ZONE";
 pub const ENV_P2P_ALLOWED_ZONES: &str = "ET_P2P_ALLOWED_ZONES";
 /// Environment variable controlling whether peers with unknown zone are blocked (`true`/`1`).
 pub const ENV_ZONE_FAIL_CLOSED: &str = "ET_ZONE_FAIL_CLOSED";
+/// Environment variable (default `true`) permitting direct auto-P2P to border/ix gateways.
+/// Set to `false` on edge nodes to force multi-hop traffic through same-zone relays.
+pub const ENV_ALLOW_BORDER_P2P: &str = "ET_ALLOW_BORDER_P2P";
 
 /// Policy controlling cross-zone auto-P2P and auto-direct-connect eligibility.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -77,7 +80,9 @@ impl ZonePolicy {
             zone,
             p2p_allowed_zones,
             fail_closed,
-            allow_border_gateways: true,
+            allow_border_gateways: std::env::var(ENV_ALLOW_BORDER_P2P)
+                .map(|v| parse_bool_env(&v))
+                .unwrap_or(true),
             explicit_border_peers: HashSet::new(),
         }
     }
@@ -98,12 +103,12 @@ impl ZonePolicy {
         self.zone.as_deref()
     }
 
-    /// Returns `true` if `zone` represents a border gateway zone (e.g. `border-hk`, `border-jp`).
+    /// Returns `true` if `zone` represents a border gateway zone (`border`, `border-*`, `ix`, `ix-*`).
     pub fn is_border_zone(zone: &str) -> bool {
         let Some(norm) = normalize_zone(zone) else {
             return false;
         };
-        norm == "border" || norm.starts_with("border-")
+        norm == "border" || norm.starts_with("border-") || norm == "ix" || norm.starts_with("ix-")
     }
 
     /// Evaluates whether auto-P2P / auto-direct-connect is permitted to a remote peer.
@@ -113,7 +118,7 @@ impl ZonePolicy {
     /// 2. If `peer_id` is in `explicit_border_peers` -> allow.
     /// 3. If `remote_zone` is missing/empty -> allow only when `!fail_closed`.
     /// 4. If `remote_zone == local_zone` -> allow (same zone).
-    /// 5. If `allow_border_gateways` and either local or remote is a `border-*` zone -> allow.
+    /// 5. If `allow_border_gateways` and either local or remote is a border/`ix-*` zone -> allow.
     /// 6. If `p2p_allowed_zones` contains `"*"` or `remote_zone` -> allow.
     /// 7. Otherwise -> deny (cross-zone hard gate).
     pub fn can_auto_p2p(&self, peer_id: Option<PeerId>, remote_zone: Option<&str>) -> bool {
@@ -163,7 +168,8 @@ pub fn normalize_zone(raw: &str) -> Option<String> {
 /// - `[zone:jp]` or `[zone=jp]`
 /// - `zone:jp` or `zone=jp` as a whitespace/comma/semicolon-delimited token
 pub fn extract_zone_from_hostname(hostname: &str) -> Option<String> {
-    for raw_token in hostname.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '[' | ']'))
+    for raw_token in
+        hostname.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '[' | ']'))
     {
         let token = raw_token.trim();
         let rest = token
@@ -240,5 +246,136 @@ mod tests {
             Some("border-hk".to_owned())
         );
         assert_eq!(extract_zone_from_hostname("plain-host"), None);
+    }
+
+    /// Tiny latency graph: same-zone links always exist; cross-zone links exist only
+    /// where `can_auto_p2p` allows the (src policy -> dst zone) direction.
+    fn shortest(
+        nodes: &[(&'static str, &'static str, ZonePolicy)],
+        wan: &[(&str, &str, u32)],
+        from: &str,
+        to: &str,
+    ) -> Option<(u32, Vec<String>)> {
+        let zone_of = |n: &str| nodes.iter().find(|x| x.0 == n).unwrap().1;
+        let policy_of = |n: &str| &nodes.iter().find(|x| x.0 == n).unwrap().2;
+        let mut dist: std::collections::HashMap<String, (u32, Vec<String>)> = Default::default();
+        dist.insert(from.to_owned(), (0, vec![from.to_owned()]));
+        let mut done: HashSet<String> = HashSet::new();
+        loop {
+            let cur = dist
+                .iter()
+                .filter(|(k, _)| !done.contains(*k))
+                .min_by_key(|(_, v)| v.0)
+                .map(|(k, v)| (k.clone(), v.clone()));
+            let Some((u, (d, path))) = cur else { break };
+            done.insert(u.clone());
+            for (a, b, c) in wan {
+                let v = if *a == u {
+                    b
+                } else if *b == u {
+                    a
+                } else {
+                    continue;
+                };
+                let ok = policy_of(&u).can_auto_p2p(None, Some(zone_of(v)))
+                    && policy_of(v).can_auto_p2p(None, Some(zone_of(&u)));
+                if !ok {
+                    continue;
+                }
+                if dist.get(*v).is_none_or(|(old, _)| d + c < *old) {
+                    let mut p = path.clone();
+                    p.push((*v).to_owned());
+                    dist.insert((*v).to_owned(), (d + c, p));
+                }
+            }
+        }
+        dist.remove(to)
+    }
+
+    #[test]
+    fn ix_zones_are_border_zones() {
+        for z in ["ix", "ix-jp", "IX-HK", "border", "border-hk"] {
+            assert!(ZonePolicy::is_border_zone(z), "{z}");
+        }
+        for z in ["cn", "jp", "ixx", "hk-ix", ""] {
+            assert!(!ZonePolicy::is_border_zone(z), "{z}");
+        }
+        let cn = ZonePolicy::new(Some("cn"), Vec::<&str>::new(), true);
+        assert!(cn.can_auto_p2p(None, Some("ix-jp")));
+        assert!(cn.can_auto_p2p(None, Some("ix-hk")));
+    }
+
+    #[test]
+    fn allow_border_p2p_false_blocks_direct_ix_but_not_default() {
+        let mut edge = ZonePolicy::new(Some("cn"), Vec::<&str>::new(), true);
+        edge.allow_border_gateways = false;
+        assert!(!edge.can_auto_p2p(None, Some("ix-jp")));
+        assert!(!edge.can_auto_p2p(None, Some("border-hk")));
+        assert!(edge.can_auto_p2p(None, Some("cn")));
+        assert!(!edge.can_auto_p2p(None, Some("jp")));
+    }
+
+    #[test]
+    fn env_allow_border_p2p_parsing() {
+        // SAFETY: only this test touches ET_ALLOW_BORDER_P2P / ET_NODE_ZONE.
+        unsafe {
+            std::env::set_var(ENV_NODE_ZONE, "cn");
+            std::env::remove_var(ENV_ALLOW_BORDER_P2P);
+            assert!(ZonePolicy::from_env().allow_border_gateways);
+            std::env::set_var(ENV_ALLOW_BORDER_P2P, "false");
+            assert!(!ZonePolicy::from_env().allow_border_gateways);
+            std::env::remove_var(ENV_ALLOW_BORDER_P2P);
+            std::env::remove_var(ENV_NODE_ZONE);
+        }
+    }
+
+    fn ix_topology(me_allows_border: bool) -> Vec<(&'static str, &'static str, ZonePolicy)> {
+        let mut me = ZonePolicy::new(Some("cn"), Vec::<&str>::new(), true);
+        me.allow_border_gateways = me_allows_border;
+        let p = |z| ZonePolicy::new(Some(z), Vec::<&str>::new(), true);
+        vec![
+            ("me", "cn", me),
+            ("tencent", "cn", p("cn")),
+            ("ix-jp", "ix-jp", p("ix-jp")),
+            ("ix-hk", "ix-hk", p("ix-hk")),
+            ("jp-node", "jp", p("jp")),
+            ("hk-node", "hk", p("hk")),
+        ]
+    }
+
+    // me--ix-jp direct is the tempting shortcut (10ms) vs tencent relay (5+20).
+    const WAN: &[(&str, &str, u32)] = &[
+        ("me", "tencent", 5),
+        ("me", "ix-jp", 10),
+        ("tencent", "ix-jp", 20),
+        ("tencent", "ix-hk", 15),
+        ("ix-jp", "jp-node", 3),
+        ("ix-hk", "hk-node", 3),
+        ("ix-jp", "ix-hk", 40),
+    ];
+
+    #[test]
+    fn border_p2p_disabled_forces_multihop_via_same_zone_relay() {
+        let direct = shortest(&ix_topology(true), WAN, "me", "jp-node").unwrap();
+        assert_eq!(direct.1, ["me", "ix-jp", "jp-node"]);
+
+        let (cost, path) = shortest(&ix_topology(false), WAN, "me", "jp-node").unwrap();
+        assert_eq!(path, ["me", "tencent", "ix-jp", "jp-node"]);
+        assert_eq!(cost, 5 + 20 + 3);
+        assert!(!path.windows(2).any(|w| w == ["me", "ix-jp"]));
+    }
+
+    #[test]
+    fn jp_node_prefers_ix_jp_and_hk_node_prefers_ix_hk() {
+        let topo = ix_topology(false);
+        let (jp_cost, jp_path) = shortest(&topo, WAN, "me", "jp-node").unwrap();
+        let (hk_cost, hk_path) = shortest(&topo, WAN, "me", "hk-node").unwrap();
+        assert!(jp_path.contains(&"ix-jp".to_owned()) && !jp_path.contains(&"ix-hk".to_owned()));
+        assert!(hk_path.contains(&"ix-hk".to_owned()) && !hk_path.contains(&"ix-jp".to_owned()));
+        // Alternative via the other IX is strictly more expensive for each node.
+        assert_eq!(jp_cost, 28);
+        assert_eq!(hk_cost, 5 + 15 + 3);
+        assert!(jp_cost < 5 + 15 + 40 + 3);
+        assert!(hk_cost < 5 + 20 + 40 + 3);
     }
 }

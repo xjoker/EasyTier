@@ -47,6 +47,9 @@ const DEFAULT_ASSEMBLER_TTL: Duration = Duration::from_secs(10);
 
 static NEXT_HANDSHAKE_ID: AtomicU16 = AtomicU16::new(1);
 
+/// When truthy, forces strict PQC: classical handshakes are rejected on first contact.
+pub const ENV_REQUIRE_PQC: &str = "ET_REQUIRE_PQC";
+
 /// Hybrid PQC policy controlled by `Flags.pqc_policy`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum PqcPolicy {
@@ -76,6 +79,26 @@ impl PqcPolicy {
 
     pub fn is_strict(self) -> bool {
         matches!(self, Self::Strict)
+    }
+
+    /// Parses `raw`, escalating to [`Self::Strict`] when `require_pqc` is set so
+    /// that both initiator and responder fail closed on classical handshakes.
+    pub fn parse_with_require(raw: &str, require_pqc: bool) -> Self {
+        if require_pqc {
+            Self::Strict
+        } else {
+            Self::parse(raw)
+        }
+    }
+
+    /// Reads `ET_REQUIRE_PQC` (default `false`).
+    pub fn require_pqc_from_env() -> bool {
+        std::env::var(ENV_REQUIRE_PQC).is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
     }
 }
 
@@ -584,5 +607,28 @@ mod tests {
             assert!(assembler.push(&pkt).unwrap().is_none());
         }
         assert!(assembler.pending_len() <= 2);
+    }
+
+    #[test]
+    fn require_pqc_forces_strict_and_default_preserves_policy() {
+        for raw in ["off", "hybrid_prefer", "", "strict"] {
+            assert!(
+                PqcPolicy::parse_with_require(raw, true).is_strict(),
+                "{raw}"
+            );
+        }
+        assert_eq!(PqcPolicy::parse_with_require("off", false), PqcPolicy::Off);
+        assert_eq!(
+            PqcPolicy::parse_with_require("", false),
+            PqcPolicy::HybridPrefer
+        );
+        // SAFETY: only this test touches ET_REQUIRE_PQC.
+        unsafe {
+            std::env::remove_var(ENV_REQUIRE_PQC);
+            assert!(!PqcPolicy::require_pqc_from_env());
+            std::env::set_var(ENV_REQUIRE_PQC, "true");
+            assert!(PqcPolicy::require_pqc_from_env());
+            std::env::remove_var(ENV_REQUIRE_PQC);
+        }
     }
 }
