@@ -3768,20 +3768,41 @@ pub(crate) async fn send_msg_internal(
     foreign_network_client: &Arc<ForeignNetworkClient>,
     relay_peer_map: &Arc<RelayPeerMap>,
     direct_tx_metrics: Option<&Arc<TrafficMetricRecorder>>,
-    msg: ZCPacket,
+    mut msg: ZCPacket,
     dst_peer_id: PeerId,
     p2p_only: bool,
 ) -> Result<(), Error> {
-    let policy = get_next_hop_policy(msg.peer_manager_header().unwrap().is_latency_first());
-    let is_latency_first = msg.peer_manager_header().unwrap().is_latency_first();
-    let packet_type = msg.peer_manager_header().unwrap().packet_type;
+    let hdr = msg.peer_manager_header().unwrap();
+    let policy = get_next_hop_policy(hdr.is_latency_first());
+    let is_latency_first = hdr.is_latency_first();
+    let from_peer_id = hdr.from_peer_id.get();
+    let packet_type = hdr.packet_type;
     let msg_len = msg.batch_buf_len() as u64;
     let packet_count = msg.batch_len() as u64;
+    let is_local_origin = from_peer_id == peers.my_peer_id();
+    let link_eval = (!p2p_only)
+        .then(|| {
+            crate::peers::path::PathQualityRegistry::global()
+                .evaluate_link(peers.my_peer_id(), dst_peer_id)
+        })
+        .flatten();
+    let direct_path_warning = link_eval.is_some_and(|eval| {
+        !matches!(eval.state, crate::peers::path::fsm::PathState::Healthy)
+            || eval.snapshot.qos_throttled
+            || eval.snapshot.is_active_car_throttled()
+    });
+    if direct_path_warning && is_local_origin && !peers.is_self(dst_peer_id) {
+        // Proactively warm the relay session as soon as a direct link enters Degraded
+        // so switching to a 2-hop relay never stalls an active flow on Noise_IK.
+        let _ = relay_peer_map.warm_session(dst_peer_id, NextHopPolicy::LeastCost);
+    }
     let direct_path_degraded = !p2p_only
         && !is_latency_first
-        && crate::peers::path::PathQualityRegistry::global()
-            .evaluate_link(peers.my_peer_id(), dst_peer_id)
-            .is_some_and(|eval| eval.state.is_unusable() || eval.snapshot.qos_throttled);
+        && link_eval.is_some_and(|eval| {
+            eval.state.is_unusable()
+                || eval.snapshot.qos_throttled
+                || eval.snapshot.is_active_car_throttled()
+        });
     let effective_policy = if direct_path_degraded {
         NextHopPolicy::LeastCost
     } else {
@@ -3796,12 +3817,30 @@ pub(crate) async fn send_msg_internal(
         None
     };
     let send_result = async {
-        if let Some(gateway) = latency_first_gateway
-            && (peers.has_peer(gateway) || foreign_network_client.has_next_hop(gateway))
-        {
-            return relay_peer_map
-                .send_msg(msg, dst_peer_id, effective_policy)
-                .await;
+        if let Some(gateway) = latency_first_gateway {
+            let gateway_reachable = peers
+                .get_peer_by_id(gateway)
+                .is_some_and(|peer| peer.has_live_conns())
+                || foreign_network_client.has_next_hop(gateway);
+            if gateway_reachable {
+                let has_live_direct = peers
+                    .get_peer_by_id(dst_peer_id)
+                    .is_some_and(|peer| peer.has_live_conns());
+                let relay_ready = !is_local_origin
+                    || relay_peer_map.warm_session(dst_peer_id, effective_policy.clone());
+                if relay_ready || !has_live_direct {
+                    if direct_path_degraded && is_local_origin {
+                        msg.for_each_packet_mut(|packet| {
+                            if let Some(h) = packet.mut_peer_manager_header() {
+                                h.set_latency_first(true);
+                            }
+                        });
+                    }
+                    return relay_peer_map
+                        .send_msg(msg, dst_peer_id, effective_policy)
+                        .await;
+                }
+            }
         }
         let msg = if let Some(peer) = peers.get_peer_by_id(dst_peer_id) {
             match peer.try_send_msg(msg).await? {

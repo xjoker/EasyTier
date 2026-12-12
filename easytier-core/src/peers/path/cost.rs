@@ -25,6 +25,9 @@ pub const LOCKED_PATH_COST_PENALTY: f64 = 100_000.0;
 pub const QOS_THROTTLE_CONGESTION_PENALTY: f64 = 200.0;
 /// Capacity floor (10 Mbps) below which a bandwidth penalty is applied.
 pub const BANDWIDTH_FLOOR_BPS: f64 = 10_000_000.0;
+/// Active-load goodput ceiling (8 Mbps) below which a UDP link experiencing data loss
+/// or queueing pressure is classified as CAR/token-bucket throttled.
+pub const CAR_GOODPUT_CEILING_BPS: f64 = 8_000_000.0;
 /// Minimum delivered goodput (1 Mbps) before treating passive goodput as active load
 /// (prevents penalizing idle healthy links that only exchange 44B keepalive pings).
 pub const ACTIVE_LOAD_GOODPUT_THRESHOLD_BPS: f64 = 1_000_000.0;
@@ -172,7 +175,9 @@ impl EffectiveCost {
         transport: TransportKind,
     ) -> Self {
         let gp = snap.fast_5s.delivered_goodput_bps;
+        let car_throttled = transport == TransportKind::Udp && snap.is_active_car_throttled();
         let has_congestion_signal = snap.qos_throttled
+            || car_throttled
             || snap.rtt_inflation_ratio() > 1.5
             || snap.effective_loss_rate() > 0.003;
         let active_congested_goodput_bps = (gp > 0.0 && has_congestion_signal).then_some(gp);
@@ -196,7 +201,7 @@ impl EffectiveCost {
             rtt_p95_ms: snap.effective_rtt_p95_ms(),
             baseline_rtt_ms: snap.baseline_rtt_ms,
             loss_rate: snap.effective_loss_rate(),
-            qos_throttled: snap.qos_throttled || snap.mtu_blackhole,
+            qos_throttled: snap.qos_throttled || snap.mtu_blackhole || car_throttled,
             observed_capacity_bps,
             transport,
             transport_bias_override: None,

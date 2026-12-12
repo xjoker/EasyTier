@@ -333,6 +333,8 @@ impl SlidingWindow {
         let mut max_data_loss = 0.0f64;
         let mut goodput_sum = 0.0f64;
         let mut goodput_cnt = 0usize;
+        let mut active_goodput_sum = 0.0f64;
+        let mut active_goodput_cnt = 0usize;
 
         for s in &self.samples {
             if now.saturating_duration_since(s.at) > self.horizon {
@@ -353,6 +355,10 @@ impl SlidingWindow {
             if let Some(bw) = s.goodput_bps {
                 goodput_sum += bw;
                 goodput_cnt += 1;
+                if bw >= 64_000.0 {
+                    active_goodput_sum += bw;
+                    active_goodput_cnt += 1;
+                }
             }
         }
 
@@ -379,7 +385,9 @@ impl SlidingWindow {
             (p50, p95, jitter)
         };
 
-        let delivered_goodput_bps = if goodput_cnt > 0 {
+        let delivered_goodput_bps = if active_goodput_cnt > 0 {
+            active_goodput_sum / active_goodput_cnt as f64
+        } else if goodput_cnt > 0 {
             goodput_sum / goodput_cnt as f64
         } else {
             0.0
@@ -453,6 +461,24 @@ impl PathQualitySnapshot {
         } else {
             1.0
         }
+    }
+
+    /// Detects hardware CAR / token-bucket policing under active load:
+    /// active delivered goodput is in `[1 Mbps, 8 Mbps)` alongside any send pressure
+    /// (in-band data loss > 0.5%, RTT inflation > 1.25x baseline, or tail RTT spread >= 3ms).
+    pub fn is_active_car_throttled(&self) -> bool {
+        let gp = self.fast_5s.delivered_goodput_bps;
+        if !(gp >= super::cost::ACTIVE_LOAD_GOODPUT_THRESHOLD_BPS
+            && gp < super::cost::CAR_GOODPUT_CEILING_BPS)
+        {
+            return false;
+        }
+        let tail_spread_ms = (self.fast_5s.rtt_p95_ms - self.fast_5s.rtt_p50_ms).max(0.0);
+        self.effective_loss_rate() > 0.005
+            || self.rtt_inflation_ratio() > 1.25
+            || (self.baseline_rtt_ms > 0.0
+                && self.fast_5s.rtt_p95_ms > self.baseline_rtt_ms * 1.25)
+            || tail_spread_ms >= 3.0
     }
 }
 
@@ -614,9 +640,18 @@ impl PathQualityTracker {
         self.long.push(sample);
     }
 
+    /// Explicitly flags the path as QoS/CAR throttled (e.g. from active-load CAR detection).
+    pub fn mark_qos_throttled(&mut self) {
+        self.qos_throttled = true;
+    }
+
     /// Applies the outcome of a 1,280B UDP QoS micro-train probe.
     pub fn record_qos_train(&mut self, now: Instant, result: UdpQosMicroTrainResult) {
-        self.qos_throttled = result.qos_throttled;
+        if result.qos_throttled {
+            self.qos_throttled = true;
+        } else if !self.snapshot(now).is_active_car_throttled() {
+            self.qos_throttled = false;
+        }
         self.mtu_blackhole = result.mtu_blackhole;
         if result.estimated_capacity_bps.is_some() {
             self.estimated_capacity_bps = result.estimated_capacity_bps;

@@ -55,9 +55,9 @@ const QOS_MICRO_TRAIN_BUDGET_WINDOW: Duration = Duration::from_secs(3600);
 const QOS_MICRO_TRAIN_MAX_PER_WINDOW: usize = 90;
 
 /// Byte delta per second above which a connection is considered under active data load
-/// and caps ping backoff at 2s (`backoff_idx = 1`) for fast in-band CAR/loss detection.
+/// and caps ping backoff at 1s (`backoff_idx = 0`) for fast in-band CAR/loss detection.
 const ACTIVE_TRAFFIC_PING_BYTES_THRESHOLD: u64 = 16 * 1024;
-const ACTIVE_TRAFFIC_MAX_BACKOFF_IDX: i32 = 1;
+const ACTIVE_TRAFFIC_MAX_BACKOFF_IDX: i32 = 0;
 
 const QUEUE_RTT_WINDOW: Duration = Duration::from_secs(5 * 60);
 const QUEUE_RTT_MULTIPLIER: u32 = 2;
@@ -558,7 +558,7 @@ impl PeerConnPinger {
                         let fast_goodput = eval.snapshot.fast_5s.delivered_goodput_bps;
                         let load_car_suspect = self.transport == TransportKind::Udp
                             && !eval.snapshot.qos_throttled
-                            && (data_loss > 0.01
+                            && (data_loss > 0.005
                                 || (fast_goodput >= ACTIVE_LOAD_GOODPUT_THRESHOLD_BPS
                                     && fast_goodput < BANDWIDTH_FLOOR_BPS));
                         let reactive_cooldown_ok = last_reactive_qos_train_at.is_none_or(|t| {
