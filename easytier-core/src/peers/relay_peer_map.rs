@@ -328,6 +328,33 @@ impl RelayPeerMap {
             .is_some()
     }
 
+    /// Ensures a relay session is ready for `dst_peer_id` without blocking or dropping
+    /// packets. Returns `true` immediately when secure mode is disabled or an active
+    /// `PeerSession` already exists in `PeerSessionStore` (seamlessly reusing a direct
+    /// connection's session without running a new handshake). Otherwise kicks off a
+    /// background handshake (respecting backoff) and returns `false` so callers can keep
+    /// using an existing direct path until the relay session is ready.
+    pub fn warm_session(self: &Arc<Self>, dst_peer_id: PeerId, policy: NextHopPolicy) -> bool {
+        if !self.is_secure_mode_enabled() || self.has_session(dst_peer_id) {
+            return true;
+        }
+        if let Some(next_retry_at) = self.states.get(&dst_peer_id).and_then(|v| v.next_retry_at)
+            && Instant::now() < next_retry_at
+        {
+            return false;
+        }
+        let lock = self.get_handshake_lock(dst_peer_id);
+        if let Ok(guard) = lock.try_lock_owned() {
+            let self_clone = self.clone();
+            tokio::spawn(async move {
+                let _ = self_clone
+                    .handshake_session(dst_peer_id, policy, Some(guard))
+                    .await;
+            });
+        }
+        false
+    }
+
     pub async fn ensure_session(
         self: &Arc<Self>,
         dst_peer_id: PeerId,
@@ -1416,6 +1443,108 @@ mod tests {
                 "strict relay policy ({pa} <-> {pb}) must reject classical"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn mid_flow_direct_to_relay_detour_preserves_active_session_without_drops_or_reset() {
+        let (context_a, pubkey_a) = relay_test_context(11);
+        let (context_b, pubkey_b) = relay_test_context(12);
+        let store_a = Arc::new(PeerSessionStore::new());
+        let store_b = Arc::new(PeerSessionStore::new());
+        let transport_a = Arc::new(TestRelayTransport::new(pubkey_b.clone()));
+        let transport_b = Arc::new(TestRelayTransport::new(pubkey_a.clone()));
+        let relay_a = RelayPeerMap::new(transport_a.clone(), context_a, 1, store_a.clone());
+        let relay_b = RelayPeerMap::new(transport_b.clone(), context_b, 2, store_b.clone());
+        transport_a.set_remote(&relay_b);
+        transport_b.set_remote(&relay_a);
+
+        // Simulate an already-active direct PeerConn session in PeerSessionStore on both sides.
+        let key_a = SessionKey::new("test".to_owned(), 2);
+        let key_b = SessionKey::new("test".to_owned(), 1);
+        let root_key = [0x42u8; 32];
+        let pub_b_arr: [u8; 32] = pubkey_b.as_slice().try_into().unwrap();
+        let pub_a_arr: [u8; 32] = pubkey_a.as_slice().try_into().unwrap();
+        let direct_sess_a = store_a
+            .apply_initiator_action_with_pqc(
+                &key_a,
+                PeerSessionAction::Create,
+                7,
+                Some(root_key),
+                0,
+                "aes-gcm".to_owned(),
+                "aes-gcm".to_owned(),
+                Some(pub_b_arr),
+                false,
+            )
+            .unwrap();
+        let direct_sess_b = store_b
+            .apply_initiator_action_with_pqc(
+                &key_b,
+                PeerSessionAction::Create,
+                7,
+                Some(root_key),
+                0,
+                "aes-gcm".to_owned(),
+                "aes-gcm".to_owned(),
+                Some(pub_a_arr),
+                false,
+            )
+            .unwrap();
+
+        // Exchange a packet on the direct path first to advance sequence counters.
+        let mut direct_pkt = ZCPacket::new_with_payload(b"direct-in-flight");
+        direct_pkt.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        direct_sess_a
+            .encrypt_payload(1, 2, &mut direct_pkt)
+            .unwrap();
+        direct_sess_b
+            .decrypt_payload(1, 2, &mut direct_pkt)
+            .unwrap();
+        assert_eq!(direct_pkt.payload(), b"direct-in-flight");
+
+        // Mid-flow detour: warm_session must reuse the active PeerSession immediately (no handshake).
+        assert!(relay_a.warm_session(2, NextHopPolicy::LeastCost));
+        assert!(transport_b.ack_policies.lock().unwrap().is_empty());
+
+        // Send 64 packets (> MAX_PENDING_PACKETS_PER_PEER = 32) over relay; zero drops, zero pending.
+        for seq in 0u32..64 {
+            let mut pkt = ZCPacket::new_with_payload(&seq.to_le_bytes());
+            pkt.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+            relay_a
+                .send_msg(pkt, 2, NextHopPolicy::LeastCost)
+                .await
+                .unwrap();
+        }
+        assert!(!relay_a.pending_packets.contains_key(&2));
+        let sent = std::mem::take(&mut *transport_a.packets.lock().unwrap());
+        assert_eq!(sent.len(), 64, "all 64 mid-flow relayed packets must be sent without drops");
+        for (seq, mut pkt) in sent.into_iter().enumerate() {
+            assert!(relay_b.decrypt_if_needed(&mut pkt).await.unwrap());
+            assert_eq!(pkt.payload(), (seq as u32).to_le_bytes());
+        }
+
+        // Verify the exact PeerSession Arc and generation were preserved without reset.
+        let after_sess_a = store_a.get(&key_a).unwrap();
+        let after_sess_b = store_b.get(&key_b).unwrap();
+        assert!(Arc::ptr_eq(&direct_sess_a, &after_sess_a));
+        assert!(Arc::ptr_eq(&direct_sess_b, &after_sess_b));
+        assert_eq!(after_sess_a.session_generation(), 7);
+        assert_eq!(after_sess_b.session_generation(), 7);
+        assert!(transport_b.ack_policies.lock().unwrap().is_empty());
+
+        // Also verify warm_session on a peer WITHOUT an existing session returns false initially
+        // and asynchronously warms the session so subsequent calls return true.
+        let (cold_a, cold_b, _ta, _tb) = relay_test_pair();
+        assert!(!cold_a.warm_session(2, NextHopPolicy::LeastCost));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !cold_a.has_session_without_touch(2) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("background warm_session handshake must complete");
+        assert!(cold_a.warm_session(2, NextHopPolicy::LeastCost));
+        assert!(cold_b.has_session_without_touch(1));
     }
 }
 

@@ -212,7 +212,11 @@ impl PathQualityRegistry {
             local_rx_bytes,
             remote_tail,
         );
-        let snap = entry.tracker.snapshot(now);
+        let mut snap = entry.tracker.snapshot(now);
+        if entry.transport == TransportKind::Udp && snap.is_active_car_throttled() {
+            entry.tracker.mark_qos_throttled();
+            snap = entry.tracker.snapshot(now);
+        }
         entry.fsm.observe(now, &snap);
         let eval = entry.summary(now);
         self.bump_version_if_changed(&mut entry, prev_state, &eval);
@@ -318,7 +322,11 @@ impl PathQualityRegistry {
             local_rx_bytes,
             remote_tail,
         );
-        let snap = entry.tracker.snapshot(now);
+        let mut snap = entry.tracker.snapshot(now);
+        if entry.transport == TransportKind::Udp && snap.is_active_car_throttled() {
+            entry.tracker.mark_qos_throttled();
+            snap = entry.tracker.snapshot(now);
+        }
         entry.fsm.observe(now, &snap);
         let eval = entry.summary(now);
         self.bump_version_if_changed(&mut entry, prev_state, &eval);
@@ -541,5 +549,146 @@ mod tests {
         assert_eq!(link_eval.transport, TransportKind::Tcp);
         assert!(link_eval.cost.total < eval_lossy.cost.total);
         assert!(reg.version() > v0);
+    }
+
+    #[test]
+    fn car_5mbit_zero_ping_loss_active_goodput_triggers_qos_and_locks_against_idle_flap() {
+        use crate::peers::path::quality::{UdpQosMicroTrain, UdpQosMicroTrainConfig};
+
+        let reg = PathQualityRegistry::default();
+        let src: PeerId = 3001;
+        let dst: PeerId = 4002;
+        let conn_udp = PeerConnId::new_v4();
+        let t0 = Instant::now();
+
+        // 1. Idle baseline: 15ms RTT, 0% small-ping loss, idle micro-train fits in 16KB TBF burst
+        //    and falsely reports ~600Mbps.
+        reg.record_conn_pong(
+            conn_udp,
+            src,
+            dst,
+            TransportKind::Udp,
+            t0,
+            15_000,
+            10,
+            1_000,
+            500,
+            Some(PingTelemetryTail::new(
+                TELEMETRY_FLAG_REMOTE_COUNTERS,
+                0,
+                0,
+                10,
+                1_000,
+            )),
+        );
+        let idle_train = UdpQosMicroTrain::evaluate_with_dispersion(
+            UdpQosMicroTrainConfig::default(),
+            15.0,
+            &[Some(15.0), Some(15.0), Some(15.0), Some(15.1)],
+            Some(Duration::from_micros(50)),
+        );
+        reg.record_conn_qos_train(conn_udp, idle_train, t0 + Duration::from_secs(1));
+
+        // 2. Clean 5Mbps app stream with 0% loss and flat 15ms RTT must NOT false-trigger CAR.
+        let eval_clean_5m = reg.record_conn_pong(
+            conn_udp,
+            src,
+            dst,
+            TransportKind::Udp,
+            t0 + Duration::from_secs(2),
+            15_000,
+            510,
+            626_000,
+            500,
+            Some(PingTelemetryTail::new(
+                TELEMETRY_FLAG_REMOTE_COUNTERS,
+                0,
+                0,
+                510,
+                626_000,
+            )),
+        );
+        assert!(!eval_clean_5m.snapshot.qos_throttled);
+        assert_eq!(eval_clean_5m.state, PathState::Healthy);
+
+        // 3. Hardware CAR 5mbit under iperf3: 0% small-ping loss, 15ms RTT, 5Mbps goodput,
+        //    0.8% in-band tail drops -> immediately flags qos_throttled & Degraded (cost >> 34ms relay).
+        let eval_car_1 = reg.record_conn_pong(
+            conn_udp,
+            src,
+            dst,
+            TransportKind::Udp,
+            t0 + Duration::from_secs(3),
+            15_000,
+            1_010,
+            1_256_000,
+            500,
+            Some(PingTelemetryTail::new(
+                TELEMETRY_FLAG_REMOTE_COUNTERS,
+                0,
+                0,
+                1_006,
+                1_251_000,
+            )),
+        );
+        assert!(
+            eval_car_1.snapshot.qos_throttled,
+            "5mbit CAR with 0.8% data loss must flag qos_throttled"
+        );
+        assert_eq!(eval_car_1.state, PathState::Degraded);
+        assert!(
+            eval_car_1.cost.total > 200.0,
+            "5mbit CAR link ({:.1}) must decisively lose to 34ms clean BGP relay",
+            eval_car_1.cost.total
+        );
+
+        // 4. Second active-load pong (1s later) escalates Degraded -> Locked(5min).
+        let eval_car_2 = reg.record_conn_pong(
+            conn_udp,
+            src,
+            dst,
+            TransportKind::Udp,
+            t0 + Duration::from_secs(4),
+            15_000,
+            1_510,
+            1_886_000,
+            500,
+            Some(PingTelemetryTail::new(
+                TELEMETRY_FLAG_REMOTE_COUNTERS,
+                0,
+                0,
+                1_506,
+                1_881_000,
+            )),
+        );
+        assert!(
+            eval_car_2.state.is_locked(),
+            "sustained 5mbit CAR must enter 5-min anti-flap lock, got {:?}",
+            eval_car_2.state
+        );
+
+        // 5. 30s of clean idle pings after iperf3 ends must NOT flap back to Healthy.
+        let eval_idle = reg.record_conn_pong(
+            conn_udp,
+            src,
+            dst,
+            TransportKind::Udp,
+            t0 + Duration::from_secs(34),
+            15_000,
+            1_515,
+            1_886_500,
+            500,
+            Some(PingTelemetryTail::new(
+                TELEMETRY_FLAG_REMOTE_COUNTERS,
+                0,
+                0,
+                1_511,
+                1_881_500,
+            )),
+        );
+        assert!(
+            eval_idle.state.is_locked(),
+            "locked CAR link must not flap during 30s idle window"
+        );
     }
 }
