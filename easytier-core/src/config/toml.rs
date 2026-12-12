@@ -492,6 +492,13 @@ pub enum ProxyHopProtocolConfig {
         /// Base64-encoded 32-byte PSK.
         psk: String,
     },
+    /// Legacy Shadowsocks AEAD-2017 (SIP004): `aes-256-gcm`, `aes-128-gcm`,
+    /// `chacha20-ietf-poly1305`.
+    #[serde(alias = "shadowsocks")]
+    Ss {
+        cipher: String,
+        password: String,
+    },
     Vless {
         uuid: String,
     },
@@ -514,6 +521,11 @@ impl std::fmt::Debug for ProxyHopProtocolConfig {
                 .debug_struct("Ss2022")
                 .field("cipher", cipher)
                 .field("psk", &"<redacted>")
+                .finish(),
+            Self::Ss { cipher, .. } => formatter
+                .debug_struct("Ss")
+                .field("cipher", cipher)
+                .field("password", &"<redacted>")
                 .finish(),
             Self::Vless { .. } => formatter
                 .debug_struct("Vless")
@@ -544,6 +556,18 @@ fn default_zone_proxy_one() -> usize {
     1
 }
 
+fn default_zone_probe_interval_secs() -> u64 {
+    60
+}
+
+fn default_zone_probe_timeout_ms() -> u64 {
+    3000
+}
+
+fn default_zone_probe_url() -> String {
+    "https://www.gstatic.com/generate_204".to_owned()
+}
+
 /// Maps a target `NodeZone` (e.g. `"jp"`, `"hk"`, `"overseas"`, `"*"`) to one or more
 /// outbound `[[proxy_profile]]` names with automatic failover and optional multi-path pooling.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -555,6 +579,16 @@ pub struct ZoneProxyConfig {
     pub parallel_conns_per_profile: usize,
     #[serde(default = "default_zone_proxy_one")]
     pub max_active_profiles: usize,
+    /// Seconds between active latency probes of every profile in this pool
+    /// (`url-test` style). `0` disables probing and keeps pure round-robin ordering.
+    #[serde(default = "default_zone_probe_interval_secs")]
+    pub probe_interval_secs: u64,
+    /// Per-profile probe deadline in milliseconds.
+    #[serde(default = "default_zone_probe_timeout_ms")]
+    pub probe_timeout_ms: u64,
+    /// HTTP(S) endpoint used to measure latency through each proxy chain. It should return 2xx.
+    #[serde(default = "default_zone_probe_url")]
+    pub probe_url: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -738,6 +772,11 @@ impl TomlConfig {
                     ProxyHopProtocolConfig::Ss2022 { psk, .. } => {
                         if !psk.is_empty() {
                             *psk = REDACTED.to_owned();
+                        }
+                    }
+                    ProxyHopProtocolConfig::Ss { password, .. } => {
+                        if !password.is_empty() {
+                            *password = REDACTED.to_owned();
                         }
                     }
                     ProxyHopProtocolConfig::Vless { uuid } => {
@@ -2297,6 +2336,12 @@ cipher = "2022-blake3-aes-256-gcm"
 psk = "c3VwZXItc2VjcmV0LTMyLWJ5dGUtcHNrLWtleS0xMjM0"
 
 [[proxy_profile.hops]]
+server = "legacy.example.com:8388"
+protocol = "shadowsocks"
+cipher = "aes-128-gcm"
+password = "super-secret-legacy-password"
+
+[[proxy_profile.hops]]
 server = "vless.example.com:443"
 protocol = "vless"
 uuid = "550e8400-e29b-41d4-a716-446655440000"
@@ -2310,15 +2355,20 @@ ws_path = "/ws"
         let profiles = cfg.get_proxy_profiles();
         assert_eq!(profiles.len(), 1);
         assert_eq!(profiles[0].name, "edge-chain");
-        assert_eq!(profiles[0].hops.len(), 3);
-        assert!(profiles[0].hops[2].transport.tls);
+        assert_eq!(profiles[0].hops.len(), 4);
+        assert!(matches!(
+            profiles[0].hops[2].protocol,
+            ProxyHopProtocolConfig::Ss { .. }
+        ));
+        assert!(profiles[0].hops[3].transport.tls);
         assert_eq!(
-            profiles[0].hops[2].transport.ws_path.as_deref(),
+            profiles[0].hops[3].transport.ws_path.as_deref(),
             Some("/ws")
         );
 
         let debug_str = format!("{:?}", profiles);
         assert!(!debug_str.contains("super-secret-socks-password"));
+        assert!(!debug_str.contains("super-secret-legacy-password"));
         assert!(!debug_str.contains("c3VwZXItc2VjcmV0LTMyLWJ5dGUtcHNrLWtleS0xMjM0"));
         assert!(!debug_str.contains("550e8400-e29b-41d4-a716-446655440000"));
         assert!(debug_str.contains("<redacted>"));
@@ -2327,6 +2377,7 @@ ws_path = "/ws"
         {
             let redacted = cfg.dump_redacted();
             assert!(!redacted.contains("super-secret-socks-password"));
+            assert!(!redacted.contains("super-secret-legacy-password"));
             assert!(!redacted.contains("c3VwZXItc2VjcmV0LTMyLWJ5dGUtcHNrLWtleS0xMjM0"));
             assert!(!redacted.contains("550e8400-e29b-41d4-a716-446655440000"));
         }
@@ -2354,6 +2405,12 @@ profiles = ["fallback_vless"]
         let zone_proxies = cfg.get_zone_proxies();
         assert_eq!(zone_proxies.len(), 3);
         assert_eq!(zone_proxies[0].target_zone, "jp");
+        assert_eq!(zone_proxies[0].probe_interval_secs, 60);
+        assert_eq!(zone_proxies[0].probe_timeout_ms, 3000);
+        assert_eq!(
+            zone_proxies[0].probe_url,
+            "https://www.gstatic.com/generate_204"
+        );
         assert_eq!(
             zone_proxies[0].profiles,
             vec!["jp_ss2022_1".to_owned(), "jp_vless_1".to_owned()]

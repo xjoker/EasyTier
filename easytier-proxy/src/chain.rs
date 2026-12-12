@@ -8,6 +8,7 @@ use crate::dialer::{BaseDialer, BoxStream, ProxyConnector, TcpBaseDialer};
 use crate::error::{ProxyError, ProxyResult};
 use crate::protocol::http_connect::HttpConnectConnector;
 use crate::protocol::socks5::Socks5Connector;
+use crate::protocol::ss_aead::{SsAeadCipher, SsAeadConnector};
 use crate::protocol::ss2022::{Ss2022Cipher, Ss2022Connector};
 use crate::protocol::vless::VlessConnector;
 use crate::target::ProxyTarget;
@@ -93,6 +94,12 @@ pub enum ProxyHopProtocolConfig {
         /// Base64-encoded PSK with the selected cipher's key length.
         psk: String,
     },
+    /// Legacy Shadowsocks AEAD-2017 (SIP004).
+    #[serde(alias = "shadowsocks")]
+    Ss {
+        cipher: SsAeadCipher,
+        password: String,
+    },
     Vless {
         uuid: Uuid,
     },
@@ -115,6 +122,11 @@ impl fmt::Debug for ProxyHopProtocolConfig {
                 .debug_struct("Ss2022")
                 .field("cipher", cipher)
                 .field("psk", &"[REDACTED]")
+                .finish(),
+            Self::Ss { cipher, .. } => f
+                .debug_struct("Ss")
+                .field("cipher", cipher)
+                .field("password", &"[REDACTED]")
                 .finish(),
             Self::Vless { .. } => f
                 .debug_struct("Vless")
@@ -223,6 +235,9 @@ impl ProxyChain {
                 }
                 ProxyHopProtocolConfig::Ss2022 { cipher, psk } => {
                     Arc::new(Ss2022Connector::from_base64(*cipher, psk)?)
+                }
+                ProxyHopProtocolConfig::Ss { cipher, password } => {
+                    Arc::new(SsAeadConnector::new(*cipher, password))
                 }
                 ProxyHopProtocolConfig::Vless { uuid } => Arc::new(VlessConnector::new(*uuid)),
             };
