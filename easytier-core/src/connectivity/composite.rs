@@ -118,6 +118,10 @@ pub trait ConnectorRuntime: VirtualTcpSocketFactory + Send + Sync + 'static {
         false
     }
 
+    fn zone_proxy_target_parallel(&self, remote_zone: &str) -> usize {
+        usize::from(self.has_zone_proxy_for(remote_zone))
+    }
+
     async fn connect_byte_stream(
         &self,
         url: &Url,
@@ -305,6 +309,10 @@ where
 
     fn has_zone_proxy_for(&self, remote_zone: &str) -> bool {
         self.sockets.has_zone_proxy_for(remote_zone)
+    }
+
+    fn zone_proxy_target_parallel(&self, remote_zone: &str) -> usize {
+        self.sockets.zone_proxy_target_parallel(remote_zone)
     }
 
     async fn preferred_foreign_ipv6_source(

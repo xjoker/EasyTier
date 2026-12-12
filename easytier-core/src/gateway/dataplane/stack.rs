@@ -13,7 +13,7 @@ use tokio::{
 
 use crate::{
     foundation::task::reap_joinset_background,
-    gateway::smoltcp::{BufferSize, Net, NetConfig, channel_device},
+    gateway::smoltcp::{BufferSize, Net, NetConfig, channel_device, smoltcp_tcp_buf_size},
     packet::ZCPacket,
     peers::peer_manager::PeerManagerCore,
 };
@@ -80,6 +80,7 @@ impl SmoltcpPlane {
         // A fixed seed replays IP IDs after the last consumer closes and the
         // stack is recreated, potentially reusing a remote shallow-cache route.
         let interface_config = Self::interface_config(rand::random());
+        let tcp_buf_size = smoltcp_tcp_buf_size();
         let net = Net::new(
             device,
             NetConfig::new(
@@ -95,8 +96,8 @@ impl SmoltcpPlane {
                         .expect("validated IPv4 address"),
                 ],
                 Some(BufferSize {
-                    tcp_rx_size: 1024 * 128,
-                    tcp_tx_size: 1024 * 128,
+                    tcp_rx_size: tcp_buf_size,
+                    tcp_tx_size: tcp_buf_size,
                     udp_rx_size: 1024 * 128,
                     udp_tx_size: 1024 * 128,
                     udp_rx_meta_size: 128,

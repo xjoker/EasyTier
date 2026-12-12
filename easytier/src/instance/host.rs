@@ -103,6 +103,10 @@ impl ConnectorRuntime for NativeInstanceConnectorRuntime {
         self.proxy_connector.has_zone_proxy_for(remote_zone)
     }
 
+    fn zone_proxy_target_parallel(&self, remote_zone: &str) -> usize {
+        self.proxy_connector.zone_proxy_target_parallel(remote_zone)
+    }
+
     async fn connect_byte_stream(
         &self,
         url: &url::Url,

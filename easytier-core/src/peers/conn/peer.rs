@@ -1,4 +1,6 @@
 use std::{
+    collections::hash_map::DefaultHasher,
+    hash::{Hash as _, Hasher as _},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -36,6 +38,42 @@ use tokio_util::task::AbortOnDropHandle;
 
 type ArcPeerConn = Arc<PeerConn>;
 type ConnMap = Arc<DashMap<PeerConnId, ArcPeerConn>>;
+
+/// Maximum RTT spread (in microseconds) across healthy connections for W-ECMP
+/// when `pqc-multipath-seq-v1` is not negotiated on the session.
+const SAFE_WECMP_RTT_DELTA_US: u64 = 15_000;
+
+fn conn_effective_state_and_cost_us(conn: &PeerConn) -> (PathState, u64) {
+    if let Some(eval) = PathQualityRegistry::global().evaluate_conn(conn.get_conn_id()) {
+        let has_signal = eval.snapshot.effective_rtt_p50_ms() > 0.0
+            || eval.snapshot.effective_loss_rate() > 0.0
+            || eval.state.is_unusable();
+        if has_signal {
+            return (eval.state, eval.cost.as_selection_cost_us().max(1_000));
+        }
+    }
+    let latency = conn.get_stats().latency_us;
+    (PathState::Healthy, latency.max(1_000))
+}
+
+fn is_conn_degraded_or_unusable(conn: &PeerConn) -> bool {
+    if let Some(eval) = PathQualityRegistry::global().evaluate_conn(conn.get_conn_id()) {
+        return !matches!(eval.state, PathState::Healthy);
+    }
+    false
+}
+
+fn wecmp_rendezvous_score(key: FlowKey, conn_id: PeerConnId, cost_us: u64) -> f64 {
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    conn_id.hash(&mut hasher);
+    let h = hasher.finish();
+    // Uniform u in (0, 1) with 53-bit precision; exponential minimum gives exact
+    // probability proportional to weight = 1 / cost_us.
+    let u = ((h >> 11) as f64 + 0.5) / ((1u64 << 53) as f64);
+    let weight = 1_000_000.0 / (cost_us.max(1_000) as f64);
+    -u.ln() / weight
+}
 
 fn conn_selection_key(conn: &PeerConn) -> (u8, u64) {
     if let Some(eval) = PathQualityRegistry::global().evaluate_conn(conn.get_conn_id()) {
@@ -186,7 +224,11 @@ impl Peer {
                     let info = conn.get_conn_info();
                     let latency_us = info.stats.as_ref().map(|s| s.latency_us).unwrap_or(0);
                     let loss_rate = f64::from(info.loss_rate).clamp(0.0, 1.0);
-                    if latency_us > 0 || loss_rate > 0.0 {
+                    if (latency_us > 0 || loss_rate > 0.0)
+                        && PathQualityRegistry::global()
+                            .evaluate_conn(conn.get_conn_id())
+                            .is_none_or(|e| e.snapshot.medium_60s.sample_count == 0)
+                    {
                         let transport = info
                             .tunnel
                             .as_ref()
@@ -262,7 +304,12 @@ impl Peer {
             .as_ref()
             .map(|t| TransportKind::from_tunnel_type(&t.tunnel_type))
             .unwrap_or_default();
-        PathQualityRegistry::global().register_conn(conn.get_conn_id(), transport);
+        PathQualityRegistry::global().register_conn_for_link(
+            conn.get_conn_id(),
+            conn_info.my_peer_id,
+            self.peer_node_id,
+            transport,
+        );
 
         conn.start_recv_loop(self.packet_recv_chan.clone()).await;
         conn.start_pingpong();
@@ -307,25 +354,103 @@ impl Peer {
         selected
     }
 
+    fn select_wecmp_conn(&self, key: FlowKey) -> Option<ArcPeerConn> {
+        let mut live: Vec<(ArcPeerConn, PathState, u64)> = Vec::new();
+        for entry in self.conns.iter() {
+            let conn = entry.value();
+            if conn.is_closed() {
+                continue;
+            }
+            let (state, cost_us) = conn_effective_state_and_cost_us(conn);
+            live.push((conn.clone(), state, cost_us));
+        }
+        if live.is_empty() {
+            return None;
+        }
+        if live.len() == 1 {
+            return Some(live.into_iter().next().unwrap().0);
+        }
+
+        // Prefer healthy conns; only fall back to degraded/locked if none are healthy.
+        let healthy: Vec<(ArcPeerConn, u64)> = live
+            .iter()
+            .filter(|(_, state, _)| matches!(state, PathState::Healthy))
+            .map(|(conn, _, cost)| (conn.clone(), *cost))
+            .collect();
+
+        if healthy.len() == 1 {
+            return Some(healthy.into_iter().next().unwrap().0);
+        }
+
+        let candidates: Vec<(ArcPeerConn, u64)> = if healthy.len() > 1 {
+            let has_multipath_seq = healthy.iter().any(|(c, _)| c.is_multipath_seq_session());
+            let (min_cost, max_cost) = healthy
+                .iter()
+                .fold((u64::MAX, 0u64), |(lo, hi), (_, c)| (lo.min(*c), hi.max(*c)));
+            let within_safe_rtt = max_cost.saturating_sub(min_cost) <= SAFE_WECMP_RTT_DELTA_US;
+
+            if has_multipath_seq || within_safe_rtt {
+                healthy
+            } else {
+                // Single best healthy conn when RTT spread is large without multipath_seq.
+                return self.select_conn();
+            }
+        } else {
+            // All conns degraded/unusable: pick best available.
+            return self.select_conn();
+        };
+
+        candidates
+            .into_iter()
+            .min_by(|(c1, cost1), (c2, cost2)| {
+                let s1 = wecmp_rendezvous_score(key, c1.get_conn_id(), *cost1);
+                let s2 = wecmp_rendezvous_score(key, c2.get_conn_id(), *cost2);
+                s1.total_cmp(&s2)
+            })
+            .map(|(conn, _)| conn)
+    }
+
+    fn select_best_healthy_conn(&self) -> Option<ArcPeerConn> {
+        self.conns
+            .iter()
+            .filter(|entry| !entry.value().is_closed())
+            .filter(|entry| !is_conn_degraded_or_unusable(entry.value()))
+            .min_by_key(|entry| conn_selection_key(entry.value()))
+            .map(|entry| entry.value().clone())
+    }
+
     fn select_flow_conn(&self, key: FlowKey) -> Option<ArcPeerConn> {
+        let now = Instant::now();
         let mut flows = self.flow_bindings.lock();
         let bucket = flows.bucket(key);
-        if let Some(binding) = flows.buckets.get_mut(&bucket)
-            && binding.last_active.elapsed() < FlowBindings::IDLE_TIMEOUT
-        {
-            let bound = self
-                .conns
-                .get(&binding.conn_id)
-                .map(|conn| conn.value().clone());
-            if let Some(conn) = bound.filter(|conn| !conn.is_closed()) {
-                binding.last_active = Instant::now();
-                return Some(conn);
+        if let Some(binding) = flows.buckets.get_mut(&bucket) {
+            let elapsed = now.saturating_duration_since(binding.last_active);
+            if elapsed < FlowBindings::IDLE_TIMEOUT {
+                let bound = self
+                    .conns
+                    .get(&binding.conn_id)
+                    .map(|conn| conn.value().clone());
+                if let Some(conn) = bound.filter(|conn| !conn.is_closed()) {
+                    // Flowlet switching: after an inter-packet gap >= 60ms, if the bound
+                    // connection is degraded or unusable, rebind to the highest-weight healthy conn.
+                    if elapsed >= FlowBindings::FLOWLET_GAP
+                        && is_conn_degraded_or_unusable(&conn)
+                        && let Some(best) = self.select_best_healthy_conn()
+                        && best.get_conn_id() != conn.get_conn_id()
+                    {
+                        binding.conn_id = best.get_conn_id();
+                        binding.last_active = now;
+                        return Some(best);
+                    }
+                    binding.last_active = now;
+                    return Some(conn);
+                }
             }
         }
-        let conn = self.select_conn()?;
+        let conn = self.select_wecmp_conn(key)?;
         // A collision joins the bucket's active binding rather than evicting an
         // existing flow. This bounds memory without migrating flows under load.
-        flows.bind(bucket, conn.get_conn_id(), Instant::now());
+        flows.bind(bucket, conn.get_conn_id(), now);
         Some(conn)
     }
 
@@ -410,6 +535,13 @@ impl Peer {
         self.conns
             .iter()
             .any(|entry| !entry.value().is_closed() && !entry.value().is_hole_punched())
+    }
+
+    pub fn direct_conn_count(&self) -> usize {
+        self.conns
+            .iter()
+            .filter(|entry| !entry.value().is_closed() && !entry.value().is_hole_punched())
+            .count()
     }
 
     pub(crate) fn has_direct_attached_conn(&self) -> bool {
@@ -794,5 +926,96 @@ mod tests {
 
         reg.remove_conn(&bgp_relay.get_conn_id());
         reg.remove_conn(&udp_p2p.get_conn_id());
+    }
+
+    #[tokio::test]
+    async fn wecmp_distributes_100_flows_proportionally_by_inverse_effective_cost() {
+        let peer = new_peer();
+        let (sender, _receiver) = create_packet_recv_chan();
+        // Two healthy conns within safe RTT delta: 10ms vs 20ms (~2:1 inverse cost weight).
+        let (fast_id, _fast_server) = add_connection(&peer, sender.clone(), Some(10_000)).await;
+        let (slow_id, _slow_server) = add_connection(&peer, sender, Some(20_000)).await;
+
+        let now = Instant::now();
+        let reg = PathQualityRegistry::global();
+        reg.record_conn_observation(fast_id, TransportKind::Tcp, 10.0, 0.0, now);
+        reg.record_conn_observation(slow_id, TransportKind::Tcp, 20.0, 0.0, now);
+
+        let mut fast_count = 0usize;
+        let mut slow_count = 0usize;
+        let mut seen_buckets = std::collections::HashSet::new();
+        let mut port = 10_000u16;
+        while seen_buckets.len() < 100 {
+            let k = flow(port);
+            port += 1;
+            let b = peer.flow_bindings.lock().bucket(k);
+            if !seen_buckets.insert(b) {
+                continue;
+            }
+            let chosen = peer.select_flow_conn(k).unwrap().get_conn_id();
+            if chosen == fast_id {
+                fast_count += 1;
+            } else if chosen == slow_id {
+                slow_count += 1;
+            } else {
+                panic!("unexpected conn id");
+            }
+        }
+
+        assert_eq!(fast_count + slow_count, 100);
+        assert!(
+            fast_count > slow_count,
+            "lower-cost conn should carry more flows (fast={fast_count}, slow={slow_count})"
+        );
+        assert!(
+            slow_count >= 15 && fast_count >= 50,
+            "100 flows should distribute proportionally ~2:1 (fast={fast_count}, slow={slow_count})"
+        );
+
+        reg.remove_conn(&fast_id);
+        reg.remove_conn(&slow_id);
+    }
+
+    #[tokio::test]
+    async fn flowlet_stays_sticky_during_burst_and_switches_after_60ms_gap_when_degraded() {
+        let peer = new_peer();
+        let (sender, _receiver) = create_packet_recv_chan();
+        let (orig_id, _orig_server) = add_connection(&peer, sender.clone(), Some(10_000)).await;
+        let key = flow(2222);
+        assert_eq!(peer.select_flow_conn(key).unwrap().get_conn_id(), orig_id);
+
+        let (healthy_id, _healthy_server) = add_connection(&peer, sender, Some(10_000)).await;
+
+        let now = Instant::now();
+        let reg = PathQualityRegistry::global();
+        reg.record_conn_observation(healthy_id, TransportKind::Tcp, 10.0, 0.0, now);
+        // Transition orig_id into PathState::Degraded (4% loss).
+        reg.record_conn_observation(orig_id, TransportKind::Tcp, 40.0, 0.04, now);
+        assert!(is_conn_degraded_or_unusable(
+            peer.conns.get(&orig_id).unwrap().value()
+        ));
+
+        // During an active burst (< 60ms inter-packet gap), flow stays sticky on orig_id.
+        assert_eq!(
+            peer.select_flow_conn(key).unwrap().get_conn_id(),
+            orig_id,
+            "flow must stay sticky during <60ms burst to avoid mid-window TCP reordering"
+        );
+
+        // After an inter-packet gap >= 60ms, flowlet seamlessly rebinds to healthy_id.
+        {
+            let mut flows = peer.flow_bindings.lock();
+            let bucket = flows.bucket(key);
+            flows.buckets.get_mut(&bucket).unwrap().last_active -=
+                FlowBindings::FLOWLET_GAP + Duration::from_millis(5);
+        }
+        assert_eq!(
+            peer.select_flow_conn(key).unwrap().get_conn_id(),
+            healthy_id,
+            "flowlet must switch cleanly to healthy conn after >=60ms idle gap when bound conn is degraded"
+        );
+
+        reg.remove_conn(&orig_id);
+        reg.remove_conn(&healthy_id);
     }
 }

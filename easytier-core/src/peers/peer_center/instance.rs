@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeSet,
     sync::{Arc, Weak},
     time::{Duration, Instant},
 };
@@ -306,14 +305,14 @@ impl PeerCenterInstance {
     async fn init_report_peers_job(&self) {
         struct Ctx {
             peer_mgr: Arc<dyn PeerCenterPeerManagerTrait>,
-            last_report_peers: Mutex<BTreeSet<PeerId>>,
+            last_report_costs: Mutex<std::collections::BTreeMap<PeerId, i32>>,
 
             last_center_peer: AtomicCell<PeerId>,
             last_report_time: AtomicCell<Instant>,
         }
         let ctx = Arc::new(Ctx {
             peer_mgr: self.peer_mgr.clone(),
-            last_report_peers: Mutex::new(BTreeSet::new()),
+            last_report_costs: Mutex::new(std::collections::BTreeMap::new()),
             last_center_peer: AtomicCell::new(PeerId::default()),
             last_report_time: AtomicCell::new(Instant::now()),
         });
@@ -322,16 +321,35 @@ impl PeerCenterInstance {
             .init_periodic_job(ctx, |client, ctx| async move {
                 let my_node_id = ctx.my_peer_id;
                 let peers = ctx.job_ctx.peer_mgr.list_peers().await;
-                let peer_list = peers.direct_peers.keys().copied().collect();
+                let peer_costs: std::collections::BTreeMap<PeerId, i32> = peers
+                    .direct_peers
+                    .iter()
+                    .map(|(&pid, info)| (pid, info.latency_ms))
+                    .collect();
                 let job_ctx = &ctx.job_ctx;
 
-                // only report when:
+                // Report when:
                 // 1. center peer changed
                 // 2. last report time is more than 60 seconds
-                // 3. peers changed
+                // 3. direct peer membership changed
+                // 4. any peer's quantized EffectiveCost changed materially (>= 25% or >= 20ms)
+                //    after at least 5s since the previous report
+                let elapsed_secs = job_ctx.last_report_time.load().elapsed().as_secs();
+                let prev_costs = job_ctx.last_report_costs.lock().await.clone();
+                let membership_changed = prev_costs.len() != peer_costs.len()
+                    || !prev_costs.keys().eq(peer_costs.keys());
+                let cost_changed_materially = elapsed_secs >= 5
+                    && peer_costs.iter().any(|(pid, &cost)| {
+                        prev_costs.get(pid).is_some_and(|&prev| {
+                            let diff = (cost - prev).abs();
+                            diff >= 20 && diff * 4 >= prev.max(1)
+                        })
+                    });
+
                 if ctx.center_peer.load() == ctx.job_ctx.last_center_peer.load()
-                    && job_ctx.last_report_time.load().elapsed().as_secs() < 60
-                    && *job_ctx.last_report_peers.lock().await == peer_list
+                    && elapsed_secs < 60
+                    && !membership_changed
+                    && !cost_changed_materially
                 {
                     return Ok(5000);
                 }
@@ -348,7 +366,7 @@ impl PeerCenterInstance {
 
                 if ret.is_ok() {
                     ctx.job_ctx.last_center_peer.store(ctx.center_peer.load());
-                    *ctx.job_ctx.last_report_peers.lock().await = peer_list;
+                    *ctx.job_ctx.last_report_costs.lock().await = peer_costs;
                     ctx.job_ctx.last_report_time.store(Instant::now());
                 } else {
                     tracing::error!("report peers to center server got error result: {:?}", ret);
@@ -367,6 +385,8 @@ impl PeerCenterInstance {
     }
 
     pub fn get_cost_calculator(&self) -> RouteCostCalculator {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
         struct RouteCostCalculatorImpl {
             global_peer_map: Arc<RwLock<GlobalPeerMap>>,
 
@@ -374,15 +394,13 @@ impl PeerCenterInstance {
 
             last_update_time: AtomicCell<Instant>,
             global_peer_map_update_time: Arc<AtomicCell<Instant>>,
+            last_registry_version: AtomicU64,
         }
 
         impl RouteCostCalculatorImpl {
             fn directed_cost(&self, src: PeerId, dst: PeerId) -> Option<i32> {
                 if let Some(eval) = PathQualityRegistry::global().evaluate_link(src, dst) {
-                    let has_signal = eval.snapshot.effective_rtt_p50_ms() > 0.0
-                        || eval.snapshot.effective_loss_rate() > 0.0
-                        || eval.state.is_unusable();
-                    if has_signal {
+                    if eval.has_signal() {
                         return Some(eval.cost.as_ospf_cost_i32());
                     }
                 }
@@ -410,10 +428,14 @@ impl PeerCenterInstance {
             fn end_update(&mut self) {
                 self.last_update_time
                     .store(self.global_peer_map_update_time.load());
+                self.last_registry_version
+                    .store(PathQualityRegistry::global().version(), Ordering::Release);
             }
 
             fn need_update(&self) -> bool {
                 self.last_update_time.load() < self.global_peer_map_update_time.load()
+                    || self.last_registry_version.load(Ordering::Acquire)
+                        != PathQualityRegistry::global().version()
             }
         }
 
@@ -424,6 +446,9 @@ impl PeerCenterInstance {
                 self.global_peer_map_update_time.load() - Duration::from_secs(1),
             ),
             global_peer_map_update_time: self.global_peer_map_update_time.clone(),
+            last_registry_version: AtomicU64::new(
+                PathQualityRegistry::global().version().wrapping_sub(1),
+            ),
         })
     }
 }

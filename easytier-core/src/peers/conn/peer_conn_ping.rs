@@ -18,11 +18,12 @@ use crate::{
     foundation::time::{Instant, Interval, interval, timeout},
     packet::ZCPacket,
     peers::{
-        conn::peer_conn_liveness::PeerConnLiveness,
+        conn::{peer_conn::PeerConnId, peer_conn_liveness::PeerConnLiveness},
         context::ArcPeerContext,
         error::Error,
         path::{
             PathQualityRegistry,
+            cost::TransportKind,
             quality::{
                 PingTelemetryTail, UdpQosMicroTrain, UdpQosMicroTrainConfig,
                 UdpQosMicroTrainResult, build_telemetry_ping_packet,
@@ -45,6 +46,10 @@ enum PingResponse {
 }
 
 const QOS_MICRO_TRAIN_COOLDOWN: Duration = Duration::from_secs(60);
+const QOS_MICRO_TRAIN_INITIAL_DELAY: Duration = Duration::from_secs(2);
+const QOS_MICRO_TRAIN_PERIODIC_INTERVAL: Duration = Duration::from_secs(45);
+const QOS_MICRO_TRAIN_BUDGET_WINDOW: Duration = Duration::from_secs(3600);
+const QOS_MICRO_TRAIN_MAX_PER_WINDOW: usize = 90;
 
 const QUEUE_RTT_WINDOW: Duration = Duration::from_secs(5 * 60);
 const QUEUE_RTT_MULTIPLIER: u32 = 2;
@@ -182,8 +187,10 @@ impl PingIntervalController {
 
 pub struct PeerConnPinger {
     pub(super) fast_ping: Arc<AtomicBool>,
+    conn_id: PeerConnId,
     my_peer_id: PeerId,
     peer_id: PeerId,
+    transport: TransportKind,
     sink: MpscTunnelSender,
     ctrl_sender: broadcast::Sender<ZCPacket>,
     latency_stats: Arc<WindowLatency>,
@@ -198,8 +205,10 @@ pub struct PeerConnPinger {
 impl std::fmt::Debug for PeerConnPinger {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PeerConnPinger")
+            .field("conn_id", &self.conn_id)
             .field("my_peer_id", &self.my_peer_id)
             .field("peer_id", &self.peer_id)
+            .field("transport", &self.transport)
             .finish()
     }
 }
@@ -207,8 +216,10 @@ impl std::fmt::Debug for PeerConnPinger {
 impl PeerConnPinger {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
+        conn_id: PeerConnId,
         my_peer_id: PeerId,
         peer_id: PeerId,
+        transport: TransportKind,
         sink: MpscTunnelSender,
         ctrl_sender: broadcast::Sender<ZCPacket>,
         latency_stats: Arc<WindowLatency>,
@@ -220,9 +231,11 @@ impl PeerConnPinger {
         max_interval: Duration,
     ) -> Self {
         Self {
+            conn_id,
             my_peer_id,
             fast_ping: Arc::new(AtomicBool::new(false)),
             peer_id,
+            transport,
             sink,
             latency_stats,
             ctrl_sender,
@@ -252,15 +265,19 @@ impl PeerConnPinger {
     }
 
     /// Runs a lightweight 1,280B UDP QoS micro-train probe (default 4 packets = 5,120B)
-    /// to detect ISP UDP QoS shaping, tail-packet RTT inflation (>2.5x), or MTU blackholes.
+    /// sent back-to-back as a burst to detect hardware CAR policers, ISP UDP QoS shaping,
+    /// tail-packet RTT inflation (>2.5x), dispersion-implied capacity, or MTU blackholes.
     pub async fn run_qos_micro_train(
         &self,
         config: UdpQosMicroTrainConfig,
         baseline_rtt_ms: f64,
         seq_start: u32,
     ) -> UdpQosMicroTrainResult {
-        let mut rtts_ms = Vec::with_capacity(config.train_len);
+        let mut rtts_ms: Vec<Option<f64>> = vec![None; config.train_len];
+        let mut sent_at: Vec<Option<Instant>> = vec![None; config.train_len];
         let mut receiver = self.ctrl_sender.subscribe();
+        let mut expected_count = 0usize;
+
         for idx in 0..config.train_len {
             let seq = seq_start.wrapping_add(idx as u32);
             let req = UdpQosMicroTrain::build_probe_packet(
@@ -270,31 +287,55 @@ impl PeerConnPinger {
                 config.packet_size,
             );
             let req_len = req.buf_len() as u64;
-            let sent_at = Instant::now();
-            if self.sink.send(req).await.is_err() {
-                rtts_ms.push(None);
-                continue;
+            let now = Instant::now();
+            if self.sink.send(req).await.is_ok() {
+                sent_at[idx] = Some(now);
+                expected_count += 1;
+                self.context.record_control_tx(&self.network_name, req_len);
             }
-            self.context.record_control_tx(&self.network_name, req_len);
-            let wait = timeout(Duration::from_millis(1500), async {
-                loop {
+        }
+
+        let mut received_count = 0usize;
+        let mut first_recv_at: Option<std::time::Instant> = None;
+        let mut last_recv_at: Option<std::time::Instant> = None;
+
+        if expected_count > 0 {
+            let _ = timeout(Duration::from_millis(1500), async {
+                while received_count < expected_count {
                     match receiver.recv().await {
                         Ok(p) => {
                             let payload = p.payload();
-                            if payload.len() >= 4
-                                && u32::from_le_bytes(payload[0..4].try_into().unwrap()) == seq
-                            {
-                                return Some(sent_at.elapsed().as_secs_f64() * 1000.0);
+                            if payload.len() >= 4 {
+                                let seq = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+                                let offset = seq.wrapping_sub(seq_start) as usize;
+                                if offset < config.train_len
+                                    && rtts_ms[offset].is_none()
+                                    && let Some(t_sent) = sent_at[offset]
+                                {
+                                    rtts_ms[offset] =
+                                        Some(t_sent.elapsed().as_secs_f64() * 1000.0);
+                                    let wall_recv = std::time::Instant::now();
+                                    if first_recv_at.is_none() {
+                                        first_recv_at = Some(wall_recv);
+                                    }
+                                    last_recv_at = Some(wall_recv);
+                                    received_count += 1;
+                                }
                             }
                         }
-                        Err(_) => return None,
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
             })
             .await;
-            rtts_ms.push(wait.ok().flatten());
         }
-        UdpQosMicroTrain::evaluate(config, baseline_rtt_ms, &rtts_ms)
+
+        let dispersion = match (first_recv_at, last_recv_at) {
+            (Some(first), Some(last)) if last > first => Some(last.saturating_duration_since(first)),
+            _ => None,
+        };
+        UdpQosMicroTrain::evaluate_with_dispersion(config, baseline_rtt_ms, &rtts_ms, dispersion)
     }
 
     async fn do_pingpong_once(
@@ -404,7 +445,10 @@ impl PeerConnPinger {
 
         let mut req_seq = 0u32;
         let mut queue_delay_estimate = QueueDelayEstimate::default();
+        let link_up_at = std::time::Instant::now();
         let mut last_qos_train_at: Option<std::time::Instant> = None;
+        let mut qos_budget_window_start = link_up_at;
+        let mut qos_trains_in_window: usize = 0;
         while trigger_receiver.recv().await.is_some() {
             tracing::debug!(
                 "pingpong controller send pingpong task, seq: {}, node_id: {}",
@@ -440,9 +484,11 @@ impl PeerConnPinger {
                         loss_rate_stats_1.record_latency(0);
                         loss_counter.store(0, Ordering::Relaxed);
 
-                        let eval = PathQualityRegistry::global().record_link_pong(
+                        let eval = PathQualityRegistry::global().record_conn_pong(
+                            self.conn_id,
                             self.my_peer_id,
                             self.peer_id,
+                            self.transport,
                             wall_now,
                             *rtt_us as u64,
                             self.throughput_stats.tx_packets(),
@@ -452,22 +498,44 @@ impl PeerConnPinger {
                         );
                         let mut data_loss = eval.snapshot.effective_loss_rate();
 
-                        // Trigger a lightweight 1,280B UDP QoS micro-train when queue delay spikes
-                        // beyond 2.5x baseline RTT (rate-limited by cooldown).
+                        // Trigger a 4x1280B UDP QoS micro-train:
+                        // 1) Periodically on UDP conns (2s after link-up and every 45s) to catch
+                        //    hardware CAR policers that drop bursts without inflating 44B ping RTT.
+                        // 2) Reactively when RTT spikes >2.5x baseline (rate-limited by cooldown).
+                        if wall_now.saturating_duration_since(qos_budget_window_start)
+                            >= QOS_MICRO_TRAIN_BUDGET_WINDOW
+                        {
+                            qos_budget_window_start = wall_now;
+                            qos_trains_in_window = 0;
+                        }
+                        let budget_ok = qos_trains_in_window < QOS_MICRO_TRAIN_MAX_PER_WINDOW;
                         let baseline_ms = eval.snapshot.baseline_rtt_ms;
                         let rtt_ms = *rtt_us as f64 / 1000.0;
-                        let cooldown_ok = last_qos_train_at
-                            .is_none_or(|t| wall_now.saturating_duration_since(t) >= QOS_MICRO_TRAIN_COOLDOWN);
-                        if cooldown_ok && baseline_ms > 0.0 && rtt_ms > baseline_ms * 2.5 {
+                        let periodic_udp_due = self.transport == TransportKind::Udp
+                            && match last_qos_train_at {
+                                None => {
+                                    wall_now.saturating_duration_since(link_up_at)
+                                        >= QOS_MICRO_TRAIN_INITIAL_DELAY
+                                }
+                                Some(t) => {
+                                    wall_now.saturating_duration_since(t)
+                                        >= QOS_MICRO_TRAIN_PERIODIC_INTERVAL
+                                }
+                            };
+                        let spike_due = last_qos_train_at.is_none_or(|t| {
+                            wall_now.saturating_duration_since(t) >= QOS_MICRO_TRAIN_COOLDOWN
+                        }) && baseline_ms > 0.0
+                            && rtt_ms > baseline_ms * 2.5;
+                        if budget_ok && (periodic_udp_due || spike_due) {
                             last_qos_train_at = Some(wall_now);
+                            qos_trains_in_window += 1;
                             let train_seq = req_seq;
                             let train_cfg = UdpQosMicroTrainConfig::default();
                             req_seq = req_seq.wrapping_add(train_cfg.train_len as u32);
                             let train_res =
                                 self.run_qos_micro_train(train_cfg, baseline_ms, train_seq).await;
-                            let train_eval = PathQualityRegistry::global().record_link_qos_train(
-                                self.my_peer_id,
-                                self.peer_id,
+                            let train_eval = PathQualityRegistry::global().record_conn_qos_train(
+                                self.conn_id,
                                 train_res,
                                 std::time::Instant::now(),
                             );
@@ -481,7 +549,8 @@ impl PeerConnPinger {
                         // was lost — record the probe loss so real packet loss is NOT masked as 0%.
                         loss_counter.store(0, Ordering::Relaxed);
                         loss_rate_stats_1.record_latency(1);
-                        let eval = PathQualityRegistry::global().record_link_probe_loss(
+                        let eval = PathQualityRegistry::global().record_conn_probe_loss(
+                            self.conn_id,
                             self.my_peer_id,
                             self.peer_id,
                             wall_now,
@@ -492,7 +561,8 @@ impl PeerConnPinger {
             } else {
                 loss_rate_stats_1.record_latency(1);
                 loss_counter.fetch_add(1, Ordering::Relaxed);
-                let eval = PathQualityRegistry::global().record_link_probe_loss(
+                let eval = PathQualityRegistry::global().record_conn_probe_loss(
+                    self.conn_id,
                     self.my_peer_id,
                     self.peer_id,
                     wall_now,
@@ -590,8 +660,10 @@ mod tests {
 
         let (ctrl_sender, mut receiver) = broadcast::channel(16);
         let pinger = PeerConnPinger::new(
+            PeerConnId::new_v4(),
             1,
             2,
+            TransportKind::Tcp,
             sender,
             ctrl_sender.clone(),
             Arc::new(WindowLatency::new(15)),
@@ -691,8 +763,10 @@ mod tests {
         let (ctrl_sender, _) = broadcast::channel(16);
         let throughput = Arc::new(Throughput::new());
         let mut pinger = PeerConnPinger::new(
+            PeerConnId::new_v4(),
             1,
             2,
+            TransportKind::Tcp,
             tunnel.get_sink(),
             ctrl_sender,
             Arc::new(WindowLatency::new(15)),
@@ -751,8 +825,10 @@ mod tests {
         let loss_rate_stats = Arc::new(AtomicU32::new(0));
         let (ctrl_sender, _) = broadcast::channel(16);
         let mut pinger = PeerConnPinger::new(
+            PeerConnId::new_v4(),
             1,
             2,
+            TransportKind::Tcp,
             local_tunnel.get_sink(),
             ctrl_sender,
             Arc::new(WindowLatency::new(15)),

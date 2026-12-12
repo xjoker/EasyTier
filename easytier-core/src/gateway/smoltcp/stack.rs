@@ -9,6 +9,18 @@ use crate::packet::ZCPacket;
 use super::tokio_smoltcp::{BufferSize, Net, NetConfig, TcpListener, channel_device};
 use crate::gateway::proxy::traits::TcpProxyStream;
 
+const DEFAULT_SMOLTCP_TCP_BUF_SIZE: usize = 1024 * 1024 * 2;
+const MIN_SMOLTCP_TCP_BUF_SIZE: usize = 1024 * 16;
+const MAX_SMOLTCP_TCP_BUF_SIZE: usize = 1024 * 1024 * 16;
+
+pub(crate) fn smoltcp_tcp_buf_size() -> usize {
+    std::env::var("ET_SMOLTCP_BUF_SIZE")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|v| v.clamp(MIN_SMOLTCP_TCP_BUF_SIZE, MAX_SMOLTCP_TCP_BUF_SIZE))
+        .unwrap_or(DEFAULT_SMOLTCP_TCP_BUF_SIZE)
+}
+
 pub struct SmolTcpStack {
     ingress_tx: mpsc::Sender<ZCPacket>,
     local_port: u16,
@@ -22,7 +34,7 @@ impl SmolTcpStack {
     pub async fn new(local_ip: Ipv4Addr, local_port: u16) -> anyhow::Result<Arc<Self>> {
         let tasks = Arc::new(std::sync::Mutex::new(JoinSet::new()));
         let mut cap = smoltcp::phy::DeviceCapabilities::default();
-        cap.max_transmission_unit = 1280;
+        cap.max_transmission_unit = 1360;
         cap.medium = smoltcp::phy::Medium::Ip;
         let (dev, stack_sink, stack_stream) = channel_device::ChannelDevice::new(cap);
 
@@ -49,6 +61,7 @@ impl SmolTcpStack {
         });
 
         let interface_config = smoltcp::iface::Config::new(smoltcp::wire::HardwareAddress::Ip);
+        let tcp_buf_size = smoltcp_tcp_buf_size();
         let net = Net::new(
             dev,
             NetConfig::new(
@@ -56,8 +69,8 @@ impl SmolTcpStack {
                 format!("{local_ip}/24").parse().unwrap(),
                 vec![format!("{local_ip}").parse().unwrap()],
                 Some(BufferSize {
-                    tcp_rx_size: 1024 * 16,
-                    tcp_tx_size: 1024 * 16,
+                    tcp_rx_size: tcp_buf_size,
+                    tcp_tx_size: tcp_buf_size,
                     ..Default::default()
                 }),
             ),

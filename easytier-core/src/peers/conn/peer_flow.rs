@@ -24,6 +24,9 @@ pub(super) struct FlowBindings {
 impl FlowBindings {
     pub const BUCKETS: usize = 4096;
     pub const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+    /// Minimum inter-packet gap before a flowlet may switch away from a degraded
+    /// or overloaded connection without risking mid-window TCP reordering.
+    pub const FLOWLET_GAP: Duration = Duration::from_millis(60);
 
     pub fn bucket(&self, key: FlowKey) -> usize {
         self.hash.hash_one(key) as usize % Self::BUCKETS

@@ -7,7 +7,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering},
     },
 };
 
@@ -63,6 +63,7 @@ use crate::{
             PQC_FEATURE_MLKEM768_V1, PqcPolicy, chunk_handshake_packet, derive_hybrid_root_key,
             encapsulate as pqc_encapsulate,
         },
+        secure_datagram::MULTIPATH_SEQ_FEATURE,
         stats::{Throughput, WindowLatency},
     },
 };
@@ -105,6 +106,7 @@ pub(crate) struct PeerSessionTunnelFilter {
     my_peer_id: Arc<AtomicCell<PeerId>>,
     peer_id: Arc<AtomicCell<Option<PeerId>>>,
     session: Arc<ArcSwapOption<PeerSession>>,
+    subflow_id: Arc<AtomicU16>,
 }
 
 impl PeerSessionTunnelFilter {
@@ -114,6 +116,7 @@ impl PeerSessionTunnelFilter {
             my_peer_id: Arc::new(AtomicCell::new(my_peer_id)),
             peer_id: Arc::new(AtomicCell::new(None)),
             session: Arc::new(ArcSwapOption::empty()),
+            subflow_id: Arc::new(AtomicU16::new(0)),
         }
     }
 
@@ -126,6 +129,8 @@ impl PeerSessionTunnelFilter {
     }
 
     fn set_session(&self, session: Arc<PeerSession>) {
+        let subflow_id = session.allocate_subflow_id();
+        self.subflow_id.store(subflow_id, Ordering::Relaxed);
         self.session.store(Some(session));
     }
 
@@ -164,8 +169,9 @@ impl TunnelFilter for PeerSessionTunnelFilter {
         let from_peer_id = hdr.from_peer_id.get();
         let to_peer_id = hdr.to_peer_id.get();
         let session_guard = self.session.load();
-        let session = if let Some(session) = relay_session.as_deref() {
-            session
+        let (session, subflow_id) = if let Some(session) = relay_session.as_deref() {
+            // RelayPeerMap traffic always uses subflow_id = 0.
+            (session, 0u16)
         } else {
             if from_peer_id != self.my_peer_id.load() || Some(to_peer_id) != self.peer_id.load() {
                 return Some(data);
@@ -173,9 +179,11 @@ impl TunnelFilter for PeerSessionTunnelFilter {
             let Some(session) = session_guard.as_deref() else {
                 return Some(data);
             };
-            session
+            (session, self.subflow_id.load(Ordering::Relaxed))
         };
-        if let Err(e) = session.encrypt_payload(from_peer_id, to_peer_id, &mut data) {
+        if let Err(e) =
+            session.encrypt_payload_for_subflow(from_peer_id, to_peer_id, subflow_id, &mut data)
+        {
             tracing::warn!(
                 ?from_peer_id,
                 ?to_peer_id,
@@ -446,10 +454,19 @@ impl PeerConn {
             .is_some_and(|r| r.session.is_pqc())
     }
 
+    pub fn is_multipath_seq_session(&self) -> bool {
+        self.noise_handshake_result
+            .as_ref()
+            .is_some_and(|r| r.session.is_multipath_seq_enabled())
+    }
+
     fn local_features(&self) -> Vec<String> {
         let mut features = vec![LIVENESS_ECHO_FEATURE.to_owned()];
-        if self.is_secure_mode_enabled() && self.pqc_policy().is_enabled() {
-            features.push(PQC_FEATURE_MLKEM768_V1.to_owned());
+        if self.is_secure_mode_enabled() {
+            features.push(MULTIPATH_SEQ_FEATURE.to_owned());
+            if self.pqc_policy().is_enabled() {
+                features.push(PQC_FEATURE_MLKEM768_V1.to_owned());
+            }
         }
         if let Some(fec) = &self.fec {
             features.extend_from_slice(fec.local_features());
@@ -1080,6 +1097,9 @@ impl PeerConn {
                 remote_static_key,
                 handshake_is_pqc,
             )?;
+        if msg2_pb.features.iter().any(|f| f == MULTIPATH_SEQ_FEATURE) {
+            session.set_multipath_seq(true);
+        }
 
         Ok(NoiseHandshakeResult {
             peer_id: remote_peer_id,
@@ -1352,6 +1372,9 @@ impl PeerConn {
         let session = self
             .get_peer_session_store()
             .commit_responder_session(pending_session, remote_static_key)?;
+        if msg1_pb.features.iter().any(|f| f == MULTIPATH_SEQ_FEATURE) {
+            session.set_multipath_seq(true);
+        }
         let peer_identity_type = self.classify_remote_identity(
             &remote_network_name,
             secure_auth_level,
@@ -1521,6 +1544,7 @@ impl PeerConn {
         let sender = packet_recv_chan.clone();
         let close_event_notifier = self.close_event_notifier.clone();
         let ctrl_sender = self.ctrl_resp_sender.clone();
+        let throughput = self.throughput.clone();
         let conn_info_for_instrument = self.get_conn_info();
         let context = self.context.clone();
         let ingress = PeerPacketIngress::Peer {
@@ -1566,6 +1590,13 @@ impl PeerConn {
                     if peer_mgr_hdr.packet_type == PacketType::Ping as u8 {
                         context.record_control_rx(&control_network_name, buf_len);
                         peer_mgr_hdr.packet_type = PacketType::Pong as u8;
+                        crate::peers::path::quality::stamp_pong_telemetry_payload(
+                            zc_packet.mut_payload(),
+                            throughput.tx_packets(),
+                            throughput.tx_bytes(),
+                            throughput.rx_packets(),
+                            throughput.rx_bytes(),
+                        );
                         if let Err(e) = sink.send(zc_packet).await {
                             tracing::error!(?e, "peer conn send req error");
                         } else {
@@ -1598,9 +1629,16 @@ impl PeerConn {
     }
 
     pub fn start_pingpong(&mut self) {
+        let transport = self
+            .tunnel_info
+            .as_ref()
+            .map(|t| crate::peers::path::cost::TransportKind::from_tunnel_type(&t.tunnel_type))
+            .unwrap_or_default();
         let mut pingpong = PeerConnPinger::new(
+            self.conn_id,
             self.my_peer_id,
             self.get_peer_id(),
+            transport,
             self.sink.clone(),
             self.ctrl_resp_sender.clone(),
             self.latency_stats.clone(),

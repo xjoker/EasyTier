@@ -509,13 +509,21 @@ pub struct ProxyProfileConfig {
     pub hops: Vec<ProxyHopConfig>,
 }
 
+fn default_zone_proxy_one() -> usize {
+    1
+}
+
 /// Maps a target `NodeZone` (e.g. `"jp"`, `"hk"`, `"overseas"`, `"*"`) to one or more
-/// outbound `[[proxy_profile]]` names with automatic failover.
+/// outbound `[[proxy_profile]]` names with automatic failover and optional multi-path pooling.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ZoneProxyConfig {
     pub target_zone: String,
     #[serde(default)]
     pub profiles: Vec<String>,
+    #[serde(default = "default_zone_proxy_one")]
+    pub parallel_conns_per_profile: usize,
+    #[serde(default = "default_zone_proxy_one")]
+    pub max_active_profiles: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
