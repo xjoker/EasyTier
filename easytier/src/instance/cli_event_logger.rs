@@ -128,6 +128,8 @@ fn log_event(instance_id: Uuid, event: GlobalCtxEvent) {
             mapped_listener,
             backend,
         } => {
+            let local_listener = easytier_core::config::redact_url_for_log(&local_listener);
+            let mapped_listener = easytier_core::config::redact_url_for_log(&mapped_listener);
             event!(
                 info,
                 %local_listener,

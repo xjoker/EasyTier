@@ -42,6 +42,7 @@ use crate::{
 
 const PROXY_STREAM_MAX_PACKET_SIZE: usize = 4096;
 const DEFAULT_PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const ZONE_PROXY_PER_PROFILE_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_ZONE_PROXY_PROFILE_COOLDOWN: Duration = Duration::from_secs(30);
 
 /// [`BaseDialer`] backed by EasyTier's native TCP socket creation path so that
@@ -302,17 +303,24 @@ pub(crate) fn resolve_zone_proxy_profiles(
     Vec::new()
 }
 
-/// Tracks per-profile failure cooldowns for `[[zone_proxy]]` failover pools.
+#[derive(Default)]
+struct ZoneProxyPoolState {
+    failed_at: HashMap<String, Instant>,
+    cursors: HashMap<String, usize>,
+}
+
+/// Tracks per-profile failure cooldowns and round-robin cursors for
+/// `[[zone_proxy]]` failover pools.
 pub(crate) struct ZoneProxyPool {
     cooldown: Duration,
-    failed_at: Mutex<HashMap<String, Instant>>,
+    state: Mutex<ZoneProxyPoolState>,
 }
 
 impl ZoneProxyPool {
     pub(crate) fn new(cooldown: Duration) -> Self {
         Self {
             cooldown,
-            failed_at: Mutex::new(HashMap::new()),
+            state: Mutex::new(ZoneProxyPoolState::default()),
         }
     }
 
@@ -321,7 +329,8 @@ impl ZoneProxyPool {
     }
 
     /// Returns candidate profiles for `target_zone`, ordered with healthy profiles
-    /// first (in configured order), followed by profiles currently in cooldown
+    /// first (rotated by a per-zone round-robin cursor so a newly-blackholed
+    /// primary cannot starve backups), followed by profiles currently in cooldown
     /// (oldest failure first) as a last-resort fallback.
     pub(crate) fn ordered_profiles(
         &self,
@@ -334,17 +343,26 @@ impl ZoneProxyPool {
         }
 
         let now = Instant::now();
-        let mut failed_map = self.failed_at.lock().unwrap();
-        failed_map.retain(|_, ts| now.saturating_duration_since(*ts) < self.cooldown);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .failed_at
+            .retain(|_, ts| now.saturating_duration_since(*ts) < self.cooldown);
 
         let mut healthy = Vec::with_capacity(profiles.len());
         let mut cooling: Vec<(Instant, String)> = Vec::new();
         for profile in profiles {
-            if let Some(&ts) = failed_map.get(&profile) {
+            if let Some(&ts) = state.failed_at.get(&profile) {
                 cooling.push((ts, profile));
             } else {
                 healthy.push(profile);
             }
+        }
+        if healthy.len() > 1 {
+            let zone_key = normalize_zone(target_zone).unwrap_or_default();
+            let cursor = state.cursors.entry(zone_key).or_insert(0);
+            let start = *cursor % healthy.len();
+            healthy.rotate_left(start);
+            *cursor = cursor.wrapping_add(1);
         }
         cooling.sort_by_key(|(ts, _)| *ts);
         healthy.extend(cooling.into_iter().map(|(_, p)| p));
@@ -352,24 +370,61 @@ impl ZoneProxyPool {
     }
 
     pub(crate) fn mark_failed(&self, profile_name: &str) {
-        self.failed_at
+        self.state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
+            .failed_at
             .insert(profile_name.to_owned(), Instant::now());
     }
 
     pub(crate) fn mark_healthy(&self, profile_name: &str) {
-        self.failed_at.lock().unwrap().remove(profile_name);
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .failed_at
+            .remove(profile_name);
     }
 
     #[cfg(test)]
     pub(crate) fn is_cooling_down(&self, profile_name: &str) -> bool {
         let now = Instant::now();
-        self.failed_at
+        self.state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
+            .failed_at
             .get(profile_name)
             .is_some_and(|ts| now.saturating_duration_since(*ts) < self.cooldown)
+    }
+}
+
+/// RAII guard that places a zone-proxy profile into cooldown if the dial future
+/// is dropped/cancelled (e.g., by an outer `ManualConnector` timeout on a
+/// SYN-dropping blackhole) or fails before [`Self::defuse`] is called.
+struct AttemptCooldownGuard<'a> {
+    pool: &'a ZoneProxyPool,
+    profile_name: String,
+    armed: bool,
+}
+
+impl<'a> AttemptCooldownGuard<'a> {
+    fn new(pool: &'a ZoneProxyPool, profile_name: impl Into<String>) -> Self {
+        Self {
+            pool,
+            profile_name: profile_name.into(),
+            armed: true,
+        }
+    }
+
+    fn defuse(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for AttemptCooldownGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.pool.mark_failed(&self.profile_name);
+        }
     }
 }
 
@@ -405,16 +460,7 @@ impl ProxyTunnelConnector {
     }
 
     fn base_dialer(&self) -> Arc<dyn BaseDialer> {
-        let bind_device = self
-            .global_ctx
-            .get_flags()
-            .bind_device
-            .then(|| None)
-            .flatten();
-        Arc::new(EasyTierBaseDialer::new(
-            self.socket_context.clone(),
-            bind_device,
-        ))
+        Arc::new(EasyTierBaseDialer::new(self.socket_context.clone(), None))
     }
 
     pub(crate) async fn connect(&self, url: &Url) -> anyhow::Result<Box<dyn Tunnel>> {
@@ -442,10 +488,34 @@ impl ProxyTunnelConnector {
             bail!("no [[zone_proxy]] configured for target zone '{target_zone}'");
         }
 
+        let multi_profile = candidates.len() > 1;
+        let deadline = Instant::now() + DEFAULT_PROXY_CONNECT_TIMEOUT;
         let mut errors = Vec::with_capacity(candidates.len());
+
         for profile_name in &candidates {
-            match self.connect_via_profile(url, profile_name).await {
-                Ok(tunnel) => {
+            let attempt_budget = if multi_profile {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    errors.push(format!(
+                        "{profile_name}: zone proxy pool connect budget exhausted"
+                    ));
+                    break;
+                }
+                remaining.min(ZONE_PROXY_PER_PROFILE_TIMEOUT)
+            } else {
+                DEFAULT_PROXY_CONNECT_TIMEOUT
+            };
+
+            let guard = AttemptCooldownGuard::new(&self.zone_pool, profile_name);
+            let attempt = tokio::time::timeout(
+                attempt_budget,
+                self.connect_via_profile(url, profile_name),
+            )
+            .await;
+
+            match attempt {
+                Ok(Ok(tunnel)) => {
+                    guard.defuse();
                     self.zone_pool.mark_healthy(profile_name);
                     tracing::info!(
                         %target_zone,
@@ -455,8 +525,8 @@ impl ProxyTunnelConnector {
                     );
                     return Ok(tunnel);
                 }
-                Err(err) => {
-                    self.zone_pool.mark_failed(profile_name);
+                Ok(Err(err)) => {
+                    drop(guard);
                     tracing::warn!(
                         %target_zone,
                         %profile_name,
@@ -465,6 +535,20 @@ impl ProxyTunnelConnector {
                         "zone proxy profile failed; failing over to next profile"
                     );
                     errors.push(format!("{profile_name}: {err}"));
+                }
+                Err(_) => {
+                    drop(guard);
+                    tracing::warn!(
+                        %target_zone,
+                        %profile_name,
+                        timeout_ms = attempt_budget.as_millis() as u64,
+                        url = %sanitize_url_for_info(url),
+                        "zone proxy profile timed out; failing over to next profile"
+                    );
+                    errors.push(format!(
+                        "{profile_name}: connect timed out after {}ms",
+                        attempt_budget.as_millis()
+                    ));
                 }
             }
         }
@@ -1028,6 +1112,156 @@ profiles = ["dead_ss2022", "live_vless"]
         assert_eq!(reply.payload(), b"hello over zone proxy failover".as_slice());
 
         send.close().await.unwrap();
+        peer_task.await.unwrap();
+        vless_task.await.unwrap();
+    }
+
+    #[test]
+    fn zone_proxy_pool_round_robins_healthy_profiles() {
+        let zone_proxies = vec![CoreZoneProxyConfig {
+            target_zone: "jp".to_owned(),
+            profiles: vec![
+                "jp_ss2022_1".to_owned(),
+                "jp_vless_1".to_owned(),
+                "jp_vless_2".to_owned(),
+            ],
+        }];
+        let pool = ZoneProxyPool::new(Duration::from_secs(30));
+
+        assert_eq!(
+            pool.ordered_profiles(&zone_proxies, "jp"),
+            vec!["jp_ss2022_1", "jp_vless_1", "jp_vless_2"]
+        );
+        assert_eq!(
+            pool.ordered_profiles(&zone_proxies, "jp"),
+            vec!["jp_vless_1", "jp_vless_2", "jp_ss2022_1"]
+        );
+        assert_eq!(
+            pool.ordered_profiles(&zone_proxies, "jp"),
+            vec!["jp_vless_2", "jp_ss2022_1", "jp_vless_1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn zone_proxy_pool_blackhole_cancellation_marks_cooldown_and_fails_over_to_vless() {
+        use easytier_proxy::protocol::vless::{VlessAcceptOutcome, VlessServer};
+
+        // 1. Remote EasyTier framed TCP echo server.
+        let peer_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let peer_addr = peer_listener.local_addr().unwrap();
+        let peer_task = tokio::spawn(async move {
+            let (sock, _) = peer_listener.accept().await.unwrap();
+            let tunnel = wrap_box_stream_as_tunnel(
+                Box::new(sock),
+                "tcp".to_owned(),
+                None,
+                format!("tcp://{peer_addr}").parse().unwrap(),
+            );
+            crate::tunnel::common::tests::_tunnel_echo_server(tunnel, true).await;
+        });
+
+        // 2. Simulated blackhole SS-2022 proxy: accepts TCP and never responds to WS upgrade,
+        //    so `connect_via_profile` hangs until cancelled by an outer timeout.
+        let blackhole_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let blackhole_addr = blackhole_listener.local_addr().unwrap();
+        let blackhole_task = tokio::spawn(async move {
+            let (_sock, _) = blackhole_listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+
+        // 3. Live VLESS backup proxy.
+        let vless_uuid = Uuid::new_v4();
+        let vless_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let vless_addr = vless_listener.local_addr().unwrap();
+        let vless_server = VlessServer::new([vless_uuid]);
+        let vless_task = tokio::spawn(async move {
+            let (sock, _) = vless_listener.accept().await.unwrap();
+            let VlessAcceptOutcome::Proxy {
+                target,
+                mut stream,
+                ..
+            } = vless_server.accept(Box::new(sock)).await.unwrap()
+            else {
+                panic!("expected authenticated VLESS proxy request");
+            };
+            assert_eq!(target, ProxyTarget::SocketAddr(peer_addr));
+            let mut upstream = tokio::net::TcpStream::connect(peer_addr).await.unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+        });
+
+        // 4. Configure dead_blackhole_ss2022 primary + live_vless backup.
+        let psk = BASE64_STANDARD.encode([0x22u8; 32]);
+        let toml_str = format!(
+            r#"
+[[proxy_profile]]
+name = "dead_blackhole_ss2022"
+[[proxy_profile.hops]]
+server = "{blackhole_addr}"
+protocol = "ss2022"
+cipher = "2022-blake3-aes-256-gcm"
+psk = "{psk}"
+[proxy_profile.hops.transport]
+ws = true
+
+[[proxy_profile]]
+name = "live_vless"
+[[proxy_profile.hops]]
+server = "{vless_addr}"
+protocol = "vless"
+uuid = "{vless_uuid}"
+
+[[zone_proxy]]
+target_zone = "jp"
+profiles = ["dead_blackhole_ss2022", "live_vless"]
+"#
+        );
+        let cfg = TomlConfig::new_from_str(&toml_str).unwrap();
+        let global_ctx = Arc::new(GlobalCtx::new(cfg));
+        let connector = ProxyTunnelConnector::new(global_ctx, SocketContext::default());
+        let url: Url = format!("tcp://{peer_addr}?proxy=zone:jp").parse().unwrap();
+
+        // 5. Outer 100ms timeout cancels connect_via_zone_pool mid-dial on dead_blackhole_ss2022.
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(100),
+            connector.connect_via_zone_pool(&url, "jp"),
+        )
+        .await;
+        assert!(
+            cancelled.is_err(),
+            "outer timeout must cancel the hanging blackhole dial"
+        );
+        assert!(
+            connector
+                .zone_pool
+                .is_cooling_down("dead_blackhole_ss2022"),
+            "AttemptCooldownGuard must mark cancelled blackhole profile unhealthy on Drop"
+        );
+        assert!(!connector.zone_pool.is_cooling_down("live_vless"));
+
+        // 6. Very next connect_via_zone_pool call must immediately select live_vless and succeed.
+        let tunnel = tokio::time::timeout(
+            Duration::from_secs(2),
+            connector.connect_via_zone_pool(&url, "jp"),
+        )
+        .await
+        .expect("failover to live_vless must not stall on blackholed primary")
+        .expect("live_vless backup must succeed");
+
+        let (mut recv, mut send) = tunnel.split();
+        send.send(ZCPacket::new_with_payload(b"hello after blackhole cancel"))
+            .await
+            .unwrap();
+        let reply = recv.next().await.unwrap().unwrap();
+        assert_eq!(reply.payload(), b"hello after blackhole cancel".as_slice());
+
+        send.close().await.unwrap();
+        blackhole_task.abort();
         peer_task.await.unwrap();
         vless_task.await.unwrap();
     }
