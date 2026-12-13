@@ -267,6 +267,7 @@ pub fn nft_chnroute_cleanup_commands(cfg: &NftChnrouteConfig) -> Vec<CommandSpec
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DynamicRoutePlatform {
+    Linux,
     MacOs,
     Windows,
 }
@@ -275,6 +276,8 @@ impl DynamicRoutePlatform {
     pub fn current() -> Self {
         if cfg!(target_os = "windows") {
             Self::Windows
+        } else if cfg!(target_os = "linux") {
+            Self::Linux
         } else {
             Self::MacOs
         }
@@ -284,6 +287,7 @@ impl DynamicRoutePlatform {
 /// Build OS commands to flush the system DNS cache on startup in `dynamic_32` mode.
 pub fn dns_cache_flush_commands(platform: DynamicRoutePlatform) -> Vec<CommandSpec> {
     match platform {
+        DynamicRoutePlatform::Linux => Vec::new(),
         DynamicRoutePlatform::MacOs => vec![
             CommandSpec::new("dscacheutil", vec!["-flushcache".into()]),
             CommandSpec::new("killall", vec!["-HUP".into(), "mDNSResponder".into()]),
@@ -301,6 +305,16 @@ pub fn dynamic_32_add_command(
     tun_iface: &str,
 ) -> CommandSpec {
     match platform {
+        DynamicRoutePlatform::Linux => CommandSpec::new(
+            "ip",
+            vec![
+                "route".into(),
+                "replace".into(),
+                format!("{ip}/32"),
+                "dev".into(),
+                tun_iface.to_owned(),
+            ],
+        ),
         DynamicRoutePlatform::MacOs => CommandSpec::new(
             "route",
             vec![
@@ -330,6 +344,10 @@ pub fn dynamic_32_add_command(
 /// Build OS command to delete a dynamic `/32` host route.
 pub fn dynamic_32_delete_command(platform: DynamicRoutePlatform, ip: Ipv4Addr) -> CommandSpec {
     match platform {
+        DynamicRoutePlatform::Linux => CommandSpec::new(
+            "ip",
+            vec!["route".into(), "del".into(), format!("{ip}/32")],
+        ),
         DynamicRoutePlatform::MacOs => CommandSpec::new(
             "route",
             vec!["-n".into(), "delete".into(), "-host".into(), format!("{ip}/32")],
@@ -347,6 +365,16 @@ pub fn static_cidr_add_command(
     tun_iface: &str,
 ) -> CommandSpec {
     match platform {
+        DynamicRoutePlatform::Linux => CommandSpec::new(
+            "ip",
+            vec![
+                "route".into(),
+                "replace".into(),
+                cidr.to_string(),
+                "dev".into(),
+                tun_iface.to_owned(),
+            ],
+        ),
         DynamicRoutePlatform::MacOs => CommandSpec::new(
             "route",
             vec![
@@ -436,6 +464,10 @@ impl Dynamic32RouteManager {
         };
         for cidr in cidrs {
             cmds.push(match self.platform {
+                DynamicRoutePlatform::Linux => CommandSpec::new(
+                    "ip",
+                    vec!["route".into(), "del".into(), cidr.to_string()],
+                ),
                 DynamicRoutePlatform::MacOs => CommandSpec::new(
                     "route",
                     vec!["-n".into(), "delete".into(), "-net".into(), cidr.to_string()],
@@ -449,3 +481,213 @@ impl Dynamic32RouteManager {
         cmds
     }
 }
+
+#[cfg(not(target_family = "wasm"))]
+mod exec_impl {
+    use super::*;
+    use std::{
+        io::Write as _,
+        process::{Command, Stdio},
+        sync::Arc,
+    };
+
+    use anyhow::{Context as _, anyhow};
+
+    use crate::cat_proxy::dns::ProxyIpHook;
+
+    /// Abstraction over OS command execution for platform routes (enables deterministic unit tests).
+    pub trait CommandExecutor: Send + Sync {
+        fn run(&self, spec: &CommandSpec) -> anyhow::Result<()>;
+        fn run_with_stdin(&self, spec: &CommandSpec, stdin_data: &str) -> anyhow::Result<()>;
+    }
+
+    #[derive(Debug, Default, Clone, Copy)]
+    pub struct OsCommandExecutor;
+
+    impl CommandExecutor for OsCommandExecutor {
+        fn run(&self, spec: &CommandSpec) -> anyhow::Result<()> {
+            let output = Command::new(&spec.program)
+                .args(&spec.args)
+                .output()
+                .with_context(|| {
+                    format!(
+                        "failed to spawn `{}` {:?}",
+                        spec.program, spec.args
+                    )
+                })?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(anyhow!(
+                    "`{} {}` failed (status={}): {}",
+                    spec.program,
+                    spec.args.join(" "),
+                    output.status,
+                    stderr.trim()
+                ));
+            }
+            Ok(())
+        }
+
+        fn run_with_stdin(&self, spec: &CommandSpec, stdin_data: &str) -> anyhow::Result<()> {
+            let mut child = Command::new(&spec.program)
+                .args(&spec.args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .with_context(|| {
+                    format!(
+                        "failed to spawn `{}` {:?}",
+                        spec.program, spec.args
+                    )
+                })?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin
+                    .write_all(stdin_data.as_bytes())
+                    .with_context(|| format!("failed to write stdin to `{}`", spec.program))?;
+            }
+            let output = child
+                .wait_with_output()
+                .with_context(|| format!("failed to wait on `{}`", spec.program))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(anyhow!(
+                    "`{} {}` failed (status={}): {}",
+                    spec.program,
+                    spec.args.join(" "),
+                    output.status,
+                    stderr.trim()
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    /// Apply Linux/OpenWrt `nft_chnroute` ruleset and policy routing table idempotently.
+    pub fn apply_nft_chnroute(
+        executor: &dyn CommandExecutor,
+        cfg: &NftChnrouteConfig,
+        cn_v4_cidrs: &[Ipv4Cidr],
+    ) -> anyhow::Result<()> {
+        // Crash-recovery cleanup first (best effort, ignores missing table/rule).
+        cleanup_nft_chnroute(executor, cfg);
+
+        let ruleset = render_nft_chnroute_ruleset(cfg, cn_v4_cidrs);
+        let nft_spec = CommandSpec::new("nft", vec!["-f".into(), "-".into()]);
+        if let Err(err) = executor.run_with_stdin(&nft_spec, &ruleset) {
+            cleanup_nft_chnroute(executor, cfg);
+            return Err(err).context("failed to apply cat_proxy nftables ruleset");
+        }
+
+        for cmd in nft_chnroute_apply_commands(cfg) {
+            if let Err(err) = executor.run(&cmd) {
+                cleanup_nft_chnroute(executor, cfg);
+                return Err(err).context("failed to apply cat_proxy policy routing rule");
+            }
+        }
+        Ok(())
+    }
+
+    /// Best-effort zero-residue cleanup for `nft_chnroute`.
+    pub fn cleanup_nft_chnroute(executor: &dyn CommandExecutor, cfg: &NftChnrouteConfig) {
+        for cmd in nft_chnroute_cleanup_commands(cfg) {
+            if let Err(err) = executor.run(&cmd) {
+                tracing::debug!(
+                    program = %cmd.program,
+                    args = ?cmd.args,
+                    error = %err,
+                    "cat_proxy nft_chnroute cleanup command returned non-zero (ignored)"
+                );
+            }
+        }
+    }
+
+    /// Active platform route state owned by `CatProxyService` for deterministic cleanup on stop.
+    pub enum ActivePlatformRoute {
+        NftChnroute(NftChnrouteConfig),
+        Dynamic32(Arc<Dynamic32RouteManager>),
+    }
+
+    impl ActivePlatformRoute {
+        pub fn start_nft_chnroute(
+            executor: &dyn CommandExecutor,
+            cfg: NftChnrouteConfig,
+            cn_v4_cidrs: &[Ipv4Cidr],
+        ) -> anyhow::Result<Self> {
+            apply_nft_chnroute(executor, &cfg, cn_v4_cidrs)?;
+            Ok(Self::NftChnroute(cfg))
+        }
+
+        pub fn start_dynamic_32(
+            executor: Arc<dyn CommandExecutor>,
+            platform: DynamicRoutePlatform,
+            tun_iface: String,
+            static_cidrs: &[Ipv4Cidr],
+        ) -> anyhow::Result<(Self, ProxyIpHook)> {
+            let mgr = Arc::new(Dynamic32RouteManager::new(platform, tun_iface));
+            let flush_cmds = dns_cache_flush_commands(platform);
+            for cmd in &flush_cmds {
+                if let Err(err) = executor.run(cmd) {
+                    tracing::debug!(
+                        program = %cmd.program,
+                        error = %err,
+                        "cat_proxy DNS cache flush command returned non-zero (ignored)"
+                    );
+                }
+            }
+
+            let all_startup = mgr.plan_startup_commands(static_cidrs);
+            for cmd in all_startup.iter().skip(flush_cmds.len()) {
+                if let Err(err) = executor.run(cmd) {
+                    // Roll back any partially installed static routes before returning error.
+                    for cleanup in mgr.plan_cleanup_all() {
+                        let _ = executor.run(&cleanup);
+                    }
+                    return Err(err).context("failed to install cat_proxy static CIDR route");
+                }
+            }
+
+            let mgr_hook = mgr.clone();
+            let exec_hook = executor.clone();
+            let hook: ProxyIpHook = Arc::new(move |ip: Ipv4Addr| {
+                if let Some(cmd) = mgr_hook.plan_install_host(ip)
+                    && let Err(err) = exec_hook.run(&cmd)
+                {
+                    tracing::warn!(
+                        %ip,
+                        program = %cmd.program,
+                        args = ?cmd.args,
+                        error = %err,
+                        "cat_proxy failed to install dynamic /32 host route"
+                    );
+                }
+            });
+
+            Ok((Self::Dynamic32(mgr), hook))
+        }
+
+        pub fn cleanup(self, executor: &dyn CommandExecutor) {
+            match self {
+                Self::NftChnroute(cfg) => cleanup_nft_chnroute(executor, &cfg),
+                Self::Dynamic32(mgr) => {
+                    for cmd in mgr.plan_cleanup_all() {
+                        if let Err(err) = executor.run(&cmd) {
+                            tracing::debug!(
+                                program = %cmd.program,
+                                args = ?cmd.args,
+                                error = %err,
+                                "cat_proxy dynamic_32 cleanup command returned non-zero (ignored)"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub use exec_impl::{
+    ActivePlatformRoute, CommandExecutor, OsCommandExecutor, apply_nft_chnroute,
+    cleanup_nft_chnroute,
+};

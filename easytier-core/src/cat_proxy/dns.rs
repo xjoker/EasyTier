@@ -363,7 +363,14 @@ mod net_impl {
             listen_addrs: &[SocketAddr],
             handler: SplitDnsHandler,
         ) -> anyhow::Result<Self> {
-            let cancel = CancellationToken::new();
+            Self::start_with_cancel(listen_addrs, handler, CancellationToken::new()).await
+        }
+
+        pub async fn start_with_cancel(
+            listen_addrs: &[SocketAddr],
+            handler: SplitDnsHandler,
+            cancel: CancellationToken,
+        ) -> anyhow::Result<Self> {
             let mut bound_udp_addrs = Vec::with_capacity(listen_addrs.len());
             let mut bound_tcp_addrs = Vec::with_capacity(listen_addrs.len());
             let mut tasks = Vec::with_capacity(listen_addrs.len() * 2);
@@ -443,6 +450,13 @@ mod net_impl {
 
         pub fn shutdown(&self) {
             self.cancel.cancel();
+        }
+
+        pub async fn shutdown_and_wait(mut self) {
+            self.cancel.cancel();
+            for task in self.tasks.drain(..) {
+                let _ = task.await;
+            }
         }
     }
 
