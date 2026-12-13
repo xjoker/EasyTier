@@ -1,4 +1,4 @@
-use std::io::{self, Read};
+use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
@@ -7,7 +7,7 @@ use rand::Rng;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use uuid::Uuid;
 
-use crate::transport::VisionTlsStream;
+use crate::transport::VisionIo;
 
 use super::{ClientRespState, poll_fill};
 
@@ -196,7 +196,7 @@ fn application_record_len(bytes: &[u8]) -> Option<usize> {
 }
 
 pub(super) struct VisionStream {
-    tls: VisionTlsStream,
+    tls: Box<dyn VisionIo>,
     uuid: Uuid,
     response: ClientRespState,
     read_state: ReadState,
@@ -207,7 +207,7 @@ pub(super) struct VisionStream {
 
 impl VisionStream {
     pub(super) async fn start(
-        mut tls: VisionTlsStream,
+        mut tls: Box<dyn VisionIo>,
         uuid: Uuid,
         mut header: BytesMut,
     ) -> io::Result<Self> {
@@ -329,17 +329,7 @@ impl AsyncRead for VisionStream {
                 }
                 ReadState::Tls => return Pin::new(&mut this.tls).poll_read(cx, out),
                 ReadState::Direct => {
-                    let (wire, session) = this.tls.get_mut();
-                    match session.reader().read(out.initialize_unfilled()) {
-                        Ok(n) if n > 0 => {
-                            out.advance(n);
-                            return Poll::Ready(Ok(()));
-                        }
-                        Ok(_) => (),
-                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => (),
-                        Err(err) => return Poll::Ready(Err(err)),
-                    }
-                    return Pin::new(&mut wire.raw).poll_read(cx, out);
+                    return this.tls.poll_direct_read(cx, out);
                 }
             }
         }
@@ -356,7 +346,7 @@ impl AsyncWrite for VisionStream {
         match self.write_state {
             WriteState::Tls => return Pin::new(&mut self.tls).poll_write(cx, buf),
             WriteState::Direct => {
-                return Pin::new(&mut self.tls.get_mut().0.raw).poll_write(cx, buf);
+                return Pin::new(self.tls.raw()).poll_write(cx, buf);
             }
             WriteState::Padding => (),
             WriteState::FlushBeforeDirect => unreachable!("pending flush completed"),
@@ -395,7 +385,7 @@ impl AsyncWrite for VisionStream {
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         ready!(self.poll_pending(cx))?;
         if self.write_state == WriteState::Direct {
-            Pin::new(&mut self.tls.get_mut().0.raw).poll_flush(cx)
+            Pin::new(self.tls.raw()).poll_flush(cx)
         } else {
             Pin::new(&mut self.tls).poll_flush(cx)
         }
@@ -404,7 +394,7 @@ impl AsyncWrite for VisionStream {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         ready!(self.as_mut().poll_flush(cx))?;
         if self.write_state == WriteState::Direct || matches!(self.read_state, ReadState::Direct) {
-            Pin::new(&mut self.tls.get_mut().0.raw).poll_shutdown(cx)
+            Pin::new(self.tls.raw()).poll_shutdown(cx)
         } else {
             Pin::new(&mut self.tls).poll_shutdown(cx)
         }

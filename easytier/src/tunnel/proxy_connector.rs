@@ -30,7 +30,6 @@ use easytier_proxy::{
     protocol::{
         ss_aead::SsAeadCipher,
         ss2022::{Ss2022Cipher, Ss2022Connector},
-        vless::VlessConnector,
     },
 };
 use percent_encoding::percent_decode_str;
@@ -144,7 +143,7 @@ pub(crate) fn wrap_box_stream_as_tunnel(
     Box::new(TunnelWrapper::new(reader, writer, Some(info)))
 }
 
-/// Strips sensitive userinfo (passwords, PSKs, UUIDs) from a URL before storing
+/// Strips proxy credentials and REALITY parameters from a URL before storing
 /// it in `TunnelInfo` or emitting it in diagnostics.
 pub(crate) fn sanitize_url_for_info(url: &Url) -> Url {
     let mut sanitized = url.clone();
@@ -153,6 +152,19 @@ pub(crate) fn sanitize_url_for_info(url: &Url) -> Url {
     }
     if sanitized.password().is_some() {
         let _ = sanitized.set_password(None);
+    }
+    let reality_param = |key: &str| {
+        matches!(
+            key,
+            "pbk" | "sid" | "reality_public_key" | "reality_short_id"
+        )
+    };
+    if url.scheme() == "vless" && url.query_pairs().any(|(key, _)| reality_param(&key)) {
+        let public_pairs = url.query_pairs().filter(|(key, _)| !reality_param(key));
+        sanitized.set_query(None);
+        if public_pairs.clone().next().is_some() {
+            sanitized.query_pairs_mut().extend_pairs(public_pairs);
+        }
     }
     sanitized
 }
@@ -207,6 +219,44 @@ fn query_bool(url: &Url, key: &str) -> bool {
     query_param(url, key)
         .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
         .unwrap_or(false)
+}
+
+fn vless_url_hop(url: &Url) -> anyhow::Result<ProxyHopConfig> {
+    let security = query_param(url, "security");
+    let public_key = query_param(url, "pbk").or_else(|| query_param(url, "reality_public_key"));
+    match security.as_deref() {
+        Some("reality") if public_key.is_none() => bail!("VLESS REALITY URL requires pbk"),
+        None | Some("" | "none" | "tls" | "reality") => (),
+        Some(_) => bail!("unsupported VLESS URL security"),
+    }
+    let network = query_param(url, "type");
+    if public_key.is_some() && !matches!(network.as_deref(), None | Some("" | "tcp" | "raw")) {
+        bail!("VLESS REALITY URL requires raw TCP");
+    }
+    let fingerprint = public_key
+        .as_ref()
+        .and_then(|_| query_param(url, "fp").or_else(|| query_param(url, "fingerprint")));
+    let ws_path = query_param(url, "ws_path");
+    Ok(ProxyHopConfig {
+        server: url_to_proxy_target(url, 443)?.to_string(),
+        protocol: ProxyHopProtocolConfig::Vless {
+            uuid: parse_vless_url_uuid(url)?,
+            flow: query_param(url, "flow"),
+        },
+        transport: TransportConfig {
+            tls: query_bool(url, "tls") || security.as_deref() == Some("tls"),
+            sni: query_param(url, "sni"),
+            insecure_skip_verify: query_bool(url, "insecure"),
+            ws: query_bool(url, "ws") || ws_path.is_some(),
+            ws_path,
+            ws_host: query_param(url, "ws_host"),
+            reality_public_key: public_key,
+            reality_short_id: query_param(url, "sid")
+                .or_else(|| query_param(url, "reality_short_id")),
+            fingerprint,
+            ..Default::default()
+        },
+    })
 }
 
 /// Converts a URL's host and port into a [`ProxyTarget`] WITHOUT performing local DNS resolution.
@@ -560,8 +610,7 @@ fn profile_chain(
             .find(|p| p.name == profile_name)
             .cloned()
     });
-    let profile = core_profile
-        .with_context(|| format!("unknown proxy profile: {profile_name}"))?;
+    let profile = core_profile.with_context(|| format!("unknown proxy profile: {profile_name}"))?;
     Ok(ProxyChain::from_config(
         &convert_profile_config(&profile)?,
         dialer,
@@ -969,32 +1018,19 @@ impl ProxyTunnelConnector {
     }
 
     async fn connect_direct_vless(&self, url: &Url) -> anyhow::Result<Box<dyn Tunnel>> {
-        let uuid = parse_vless_url_uuid(url)?;
-        let server_target = url_to_proxy_target(url, 443)?;
         let inner_target = match query_param(url, "target") {
             Some(raw) if !raw.is_empty() => ProxyTarget::parse_host_port(&raw)?,
             _ => ProxyTarget::SocketAddr(SocketAddr::from(([127, 0, 0, 1], 11010))),
         };
 
-        let ws_path = query_param(url, "ws_path");
-        let transport_cfg = TransportConfig {
-            tls: query_bool(url, "tls"),
-            sni: query_param(url, "sni"),
-            alpn: Vec::new(),
-            insecure_skip_verify: query_bool(url, "insecure"),
-            ws: query_bool(url, "ws") || ws_path.is_some(),
-            ws_path,
-            ws_host: query_param(url, "ws_host"),
-            ..Default::default()
-        };
-
-        let mut connector = VlessConnector::new(uuid);
-        if let Some(transport) = transport_cfg.build(&server_target.host())? {
-            connector = connector.with_transport(transport);
-        }
-
-        let raw_stream = self.base_dialer().dial(&server_target).await?;
-        let stream = connector.connect(raw_stream, &inner_target).await?;
+        let chain = ProxyChain::from_config(
+            &ProxyProfileConfig {
+                name: "vless".into(),
+                hops: vec![vless_url_hop(url)?],
+            },
+            self.base_dialer(),
+        )?;
+        let stream = chain.connect(&inner_target).await?;
         Ok(wrap_box_stream_as_tunnel(
             stream,
             "vless".to_owned(),
@@ -1028,7 +1064,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vless_profile_preserves_vision_flow_and_rejects_reality() {
+    fn vless_profile_preserves_vision_flow_and_builds_reality() {
         let profile = r#"
 [[proxy_profile]]
 name = "vision"
@@ -1065,10 +1101,56 @@ tls = true
             assert!(!redacted.contains(short_id));
         }
         let converted = convert_profile_config(&profiles[0]).unwrap();
+        assert_eq!(
+            converted.hops[0].transport.reality_public_key.as_deref(),
+            Some(public_key.as_str())
+        );
+        assert_eq!(
+            converted.hops[0].transport.reality_short_id.as_deref(),
+            Some(short_id)
+        );
+        assert!(ProxyChain::from_config(&converted, dialer).is_ok());
+    }
+
+    #[test]
+    fn vless_url_builds_reality_and_redacts_credentials() {
+        let uuid = Uuid::new_v4();
+        let public_key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x42; 32]);
+        let short_id = "abcd";
+        let mut url = Url::parse(&format!("vless://{uuid}@example.test?security=reality")).unwrap();
+        assert!(vless_url_hop(&url).is_err());
+        url.query_pairs_mut().extend_pairs([
+            ("pbk", public_key.as_str()),
+            ("sid", short_id),
+            ("fp", "chrome"),
+            ("sni", "cover.example.test"),
+            ("type", "tcp"),
+            ("flow", "xtls-rprx-vision"),
+        ]);
+        let hop = vless_url_hop(&url).unwrap();
         assert!(matches!(
-            ProxyChain::from_config(&converted, dialer),
-            Err(ProxyError::Config(message)) if message.contains("REALITY is unsupported")
+            &hop.protocol,
+            ProxyHopProtocolConfig::Vless { uuid: parsed, flow: Some(flow) }
+                if *parsed == uuid && flow == "xtls-rprx-vision"
         ));
+        assert!(
+            ProxyChain::from_config(
+                &ProxyProfileConfig {
+                    name: "vless".into(),
+                    hops: vec![hop]
+                },
+                Arc::new(easytier_proxy::TcpBaseDialer::default()),
+            )
+            .is_ok()
+        );
+        let sanitized = sanitize_url_for_info(&url);
+        assert!(!sanitized.as_str().contains(&uuid.to_string()));
+        assert!(!sanitized.as_str().contains(&public_key));
+        assert!(!sanitized.as_str().contains(short_id));
+        assert_eq!(
+            query_param(&sanitized, "sni").as_deref(),
+            Some("cover.example.test")
+        );
     }
 
     /// Minimal loopback SOCKS5h server that asserts the client sent a DOMAIN target

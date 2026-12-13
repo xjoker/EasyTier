@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::dialer::{BoxStream, PrefixedStream, ProxyConnector};
 use crate::error::{ProxyError, ProxyResult};
 use crate::target::ProxyTarget;
-use crate::transport::{StreamTransport, TlsClientTransport};
+use crate::transport::{StreamTransport, TlsClientTransport, VisionTransport};
 
 mod vision;
 
@@ -45,7 +45,7 @@ pub struct VlessConnector {
 #[derive(Clone)]
 enum VlessTransport {
     Regular(Option<Arc<dyn StreamTransport>>),
-    Vision(TlsClientTransport),
+    Vision(VisionTransport),
 }
 
 impl VlessConnector {
@@ -63,7 +63,11 @@ impl VlessConnector {
     }
 
     /// Enable XTLS Vision over a raw TLS 1.3 transport.
-    pub fn with_vision(mut self, transport: TlsClientTransport) -> Self {
+    pub fn with_vision(self, transport: TlsClientTransport) -> Self {
+        self.with_vision_transport(VisionTransport::Tls(transport))
+    }
+
+    pub(crate) fn with_vision_transport(mut self, transport: VisionTransport) -> Self {
         self.transport = VlessTransport::Vision(transport);
         self
     }
@@ -129,7 +133,7 @@ impl ProxyConnector for VlessConnector {
         }
 
         if let VlessTransport::Vision(transport) = &self.transport {
-            let tls = transport.connect_vision(stream).await?;
+            let tls = transport.connect(stream).await?;
             return Ok(Box::new(
                 vision::VisionStream::start(tls, self.uuid, hdr).await?,
             ));
