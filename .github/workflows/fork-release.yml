@@ -110,9 +110,6 @@ jobs:
           cache-on-failure: true
           save-if: 'true'
 
-      - uses: mozilla-actions/sccache-action@v0.0.9
-        if: matrix.target != 'mipsel-unknown-linux-musl' && matrix.target != 'armv7-unknown-linux-musleabihf'
-
       - uses: mlugg/setup-zig@v2
         if: matrix.target == 'armv7-unknown-linux-musleabihf'
         with:
@@ -127,12 +124,8 @@ jobs:
       - name: Build release binaries
         env:
           CARGO_TARGET_DIR: target
-          SCCACHE_GHA_ENABLED: 'true'
         run: |
           export EASYTIER_RELEASE_VERSION="$RELEASE_TAG+$(git rev-parse --short=8 HEAD)"
-          if [[ "$TARGET" != "mipsel-unknown-linux-musl" && "$TARGET" != "armv7-unknown-linux-musleabihf" ]]; then
-            export RUSTC_WRAPPER=sccache
-          fi
           build=(--release --target "$TARGET" -p easytier --bins)
           case "$TARGET" in
             mipsel-unknown-linux-musl)
@@ -160,9 +153,6 @@ jobs:
               done
               ;;
           esac
-          if [[ "${RUSTC_WRAPPER:-}" == "sccache" ]]; then
-            sccache --show-stats || true
-          fi
 
       - name: Package release archives
         env:
