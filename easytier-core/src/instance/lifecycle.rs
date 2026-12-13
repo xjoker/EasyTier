@@ -180,10 +180,18 @@ where
             self.socks5_adapter.start().await?;
             self.port_forward_adapter.start().await?;
         }
+        if let Some(cat_proxy) = &self.cat_proxy {
+            cat_proxy.start(self.cancel.child_token()).await?;
+        }
         Ok(())
     }
 
     async fn stop_components(&self) {
+        if let Some(cat_proxy) = &self.cat_proxy {
+            cat_proxy.stop().await;
+            self.peer_manager.set_cat_proxy(None);
+        }
+
         if !self.peer_manager.withdraw_routes_before_stop().await {
             tracing::warn!(
                 instance = %self.instance_name,

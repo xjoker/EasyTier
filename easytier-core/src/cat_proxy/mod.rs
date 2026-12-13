@@ -272,3 +272,236 @@ fn dns_upstream_for_target(
         ),
     }
 }
+
+#[cfg(not(target_family = "wasm"))]
+mod service_impl {
+    use super::*;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::cat_proxy::{
+        config::ResolvedRouteMode,
+        dns::{DnsUpstream, ProxyIpHook, SocketDnsUpstream, SplitDnsHandler, SplitDnsServer},
+        platform_route::{
+            ActivePlatformRoute, CommandExecutor, DynamicRoutePlatform, NftChnrouteConfig,
+            OsCommandExecutor,
+        },
+    };
+
+    /// Runtime lifecycle owner for `cat_proxy`: manages the UDP+TCP split DNS server
+    /// and platform route installation/cleanup, bound to `CoreInstance` start/stop.
+    pub struct CatProxyService {
+        runtime: Arc<CatProxyRuntime>,
+        tun_iface: String,
+        bypass_socket_mark: u32,
+        no_tun: bool,
+        upstream: Arc<dyn DnsUpstream>,
+        executor: Arc<dyn CommandExecutor>,
+        dns_handler: parking_lot::Mutex<Option<SplitDnsHandler>>,
+        dns_server: tokio::sync::Mutex<Option<SplitDnsServer>>,
+        platform_route: parking_lot::Mutex<Option<ActivePlatformRoute>>,
+    }
+
+    impl CatProxyService {
+        pub fn new(
+            runtime: Arc<CatProxyRuntime>,
+            tun_iface: String,
+            bypass_socket_mark: u32,
+            no_tun: bool,
+        ) -> Self {
+            Self::new_with_backends(
+                runtime,
+                tun_iface,
+                bypass_socket_mark,
+                no_tun,
+                Arc::new(SocketDnsUpstream::default()),
+                Arc::new(OsCommandExecutor),
+            )
+        }
+
+        pub fn new_with_backends(
+            runtime: Arc<CatProxyRuntime>,
+            tun_iface: String,
+            bypass_socket_mark: u32,
+            no_tun: bool,
+            upstream: Arc<dyn DnsUpstream>,
+            executor: Arc<dyn CommandExecutor>,
+        ) -> Self {
+            Self {
+                runtime,
+                tun_iface,
+                bypass_socket_mark,
+                no_tun,
+                upstream,
+                executor,
+                dns_handler: parking_lot::Mutex::new(None),
+                dns_server: tokio::sync::Mutex::new(None),
+                platform_route: parking_lot::Mutex::new(None),
+            }
+        }
+
+        pub fn runtime(&self) -> &Arc<CatProxyRuntime> {
+            &self.runtime
+        }
+
+        pub fn dns_handler(&self) -> Option<SplitDnsHandler> {
+            self.dns_handler.lock().clone()
+        }
+
+        fn effective_tun_iface(&self) -> String {
+            let trimmed = self.tun_iface.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+            #[cfg(target_os = "linux")]
+            {
+                if std::path::Path::new("/sys/class/net/easytier0").exists() {
+                    return "easytier0".to_owned();
+                }
+                if std::path::Path::new("/sys/class/net/tun0").exists() {
+                    return "tun0".to_owned();
+                }
+            }
+            "easytier0".to_owned()
+        }
+
+        pub async fn start(&self, cancel: CancellationToken) -> anyhow::Result<()> {
+            let cfg = self.runtime.config();
+            let mut on_proxy_ip: Option<ProxyIpHook> = None;
+
+            if cfg.apply_routes && !self.no_tun {
+                let tun_iface = self.effective_tun_iface();
+                let active = match cfg.route_mode.resolve_for_current_os() {
+                    ResolvedRouteMode::NftChnroute => {
+                        let nft_cfg = NftChnrouteConfig {
+                            tun_iface: tun_iface.clone(),
+                            bypass_socket_mark: self.bypass_socket_mark,
+                            ..NftChnrouteConfig::default()
+                        };
+                        let cn_v4_cidrs = self.runtime.rules().load().geoip_cn().v4_cidrs().to_vec();
+                        tracing::info!(
+                            %tun_iface,
+                            cn_cidrs = cn_v4_cidrs.len(),
+                            bypass_mark = format_args!("0x{:x}", self.bypass_socket_mark),
+                            "applying cat_proxy nft_chnroute platform routes"
+                        );
+                        ActivePlatformRoute::start_nft_chnroute(
+                            self.executor.as_ref(),
+                            nft_cfg,
+                            &cn_v4_cidrs,
+                        )?
+                    }
+                    ResolvedRouteMode::Dynamic32 => {
+                        let static_cidrs = self.runtime.rules().load().static_proxy_v4_cidrs();
+                        tracing::info!(
+                            %tun_iface,
+                            static_cidrs = static_cidrs.len(),
+                            "applying cat_proxy dynamic_32 platform routes"
+                        );
+                        let (active, hook) = ActivePlatformRoute::start_dynamic_32(
+                            self.executor.clone(),
+                            DynamicRoutePlatform::current(),
+                            tun_iface,
+                            &static_cidrs,
+                        )?;
+                        on_proxy_ip = Some(hook);
+                        active
+                    }
+                };
+                *self.platform_route.lock() = Some(active);
+            }
+
+            let handler = SplitDnsHandler::new(
+                self.runtime.rules().clone(),
+                self.runtime.cache().clone(),
+                cfg.dns.domestic.clone(),
+                cfg.dns.overseas.clone(),
+                self.upstream.clone(),
+                on_proxy_ip,
+            );
+            *self.dns_handler.lock() = Some(handler.clone());
+
+            if !cfg.dns.listen.is_empty() {
+                match SplitDnsServer::start_with_cancel(&cfg.dns.listen, handler, cancel).await {
+                    Ok(server) => {
+                        tracing::info!(
+                            udp = ?server.bound_udp_addrs(),
+                            tcp = ?server.bound_tcp_addrs(),
+                            "cat_proxy split DNS server started"
+                        );
+                        *self.dns_server.lock().await = Some(server);
+                    }
+                    Err(err) => {
+                        *self.dns_handler.lock() = None;
+                        if let Some(route) = self.platform_route.lock().take() {
+                            route.cleanup(self.executor.as_ref());
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+
+            Ok(())
+        }
+
+        pub async fn stop(&self) {
+            *self.dns_handler.lock() = None;
+            if let Some(server) = self.dns_server.lock().await.take() {
+                server.shutdown_and_wait().await;
+                tracing::info!("cat_proxy split DNS server stopped");
+            }
+            if let Some(route) = self.platform_route.lock().take() {
+                route.cleanup(self.executor.as_ref());
+                tracing::info!("cat_proxy platform routes cleaned up");
+            }
+        }
+
+        pub async fn bound_dns_addrs(&self) -> (Vec<SocketAddr>, Vec<SocketAddr>) {
+            let guard = self.dns_server.lock().await;
+            match guard.as_ref() {
+                Some(server) => (
+                    server.bound_udp_addrs().to_vec(),
+                    server.bound_tcp_addrs().to_vec(),
+                ),
+                None => (Vec::new(), Vec::new()),
+            }
+        }
+    }
+
+    impl Drop for CatProxyService {
+        fn drop(&mut self) {
+            if let Some(route) = self.platform_route.get_mut().take() {
+                route.cleanup(self.executor.as_ref());
+            }
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub use service_impl::CatProxyService;
+
+#[cfg(target_family = "wasm")]
+pub struct CatProxyService {
+    runtime: Arc<CatProxyRuntime>,
+}
+
+#[cfg(target_family = "wasm")]
+impl CatProxyService {
+    pub fn new(
+        runtime: Arc<CatProxyRuntime>,
+        _tun_iface: String,
+        _bypass_socket_mark: u32,
+        _no_tun: bool,
+    ) -> Self {
+        Self { runtime }
+    }
+
+    pub fn runtime(&self) -> &Arc<CatProxyRuntime> {
+        &self.runtime
+    }
+
+    pub async fn start(&self, _cancel: tokio_util::sync::CancellationToken) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    pub async fn stop(&self) {}
+}

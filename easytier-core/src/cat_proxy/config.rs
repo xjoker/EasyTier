@@ -127,11 +127,12 @@ pub struct InlineRuleEntry {
     pub line: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatProxyConfig {
     pub source_file: String,
     pub base_dir: PathBuf,
     pub enabled: bool,
+    pub apply_routes: bool,
     pub route_mode: RouteMode,
     pub default_exit: Vec<Ipv4Addr>,
     pub exits: BTreeMap<String, ExitGroupConfig>,
@@ -140,6 +141,25 @@ pub struct CatProxyConfig {
     pub rules: Vec<InlineRuleEntry>,
     pub geoip_cn_file: Option<PathBuf>,
     pub geosite_cn_file: Option<PathBuf>,
+}
+
+impl Default for CatProxyConfig {
+    fn default() -> Self {
+        Self {
+            source_file: String::new(),
+            base_dir: PathBuf::new(),
+            enabled: false,
+            apply_routes: true,
+            route_mode: RouteMode::default(),
+            default_exit: Vec::new(),
+            exits: BTreeMap::new(),
+            dns: DnsConfig::default(),
+            rule_files: Vec::new(),
+            rules: Vec::new(),
+            geoip_cn_file: None,
+            geosite_cn_file: None,
+        }
+    }
 }
 
 impl CatProxyConfig {
@@ -178,6 +198,9 @@ impl CatProxyConfig {
             match k.text.as_str() {
                 "enabled" => {
                     cfg.enabled = v.as_bool(file)?;
+                }
+                "apply-routes" => {
+                    cfg.apply_routes = v.as_bool(file)?;
                 }
                 "route-mode" => {
                     cfg.route_mode = RouteMode::parse(file, v.line, v.as_str(file)?)?;
@@ -231,6 +254,11 @@ impl CatProxyConfig {
             && let Some(parsed) = parse_env_bool(&raw)
         {
             self.enabled = parsed;
+        }
+        if let Ok(raw) = std::env::var("ET_CAT_PROXY_APPLY_ROUTES")
+            && let Some(parsed) = parse_env_bool(&raw)
+        {
+            self.apply_routes = parsed;
         }
         self
     }

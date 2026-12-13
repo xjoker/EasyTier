@@ -537,3 +537,251 @@ fn enabled_false_and_absent_toml_config_have_zero_impact() {
         CatProxyIpv4Action::Direct
     );
 }
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test]
+async fn cat_proxy_service_lifecycle_dynamic_32_dns_and_zero_residue_cleanup() {
+    use parking_lot::Mutex;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio_util::sync::CancellationToken;
+
+    use crate::cat_proxy::{
+        CatProxyService,
+        dns::serve_tcp_stream,
+        platform_route::{CommandExecutor, CommandSpec},
+    };
+
+    #[derive(Default)]
+    struct RecordingExecutor {
+        commands: Mutex<Vec<CommandSpec>>,
+    }
+
+    impl CommandExecutor for RecordingExecutor {
+        fn run(&self, spec: &CommandSpec) -> anyhow::Result<()> {
+            self.commands.lock().push(spec.clone());
+            Ok(())
+        }
+
+        fn run_with_stdin(&self, spec: &CommandSpec, _stdin_data: &str) -> anyhow::Result<()> {
+            self.commands.lock().push(spec.clone());
+            Ok(())
+        }
+    }
+
+    let domestic_addr: SocketAddr = "198.51.100.53:53".parse().unwrap();
+    let overseas_addr: SocketAddr = "10.126.126.10:53".parse().unwrap();
+    let upstream = Arc::new(MockDnsUpstream {
+        domestic_addr,
+        overseas_addr,
+        domestic_calls: AtomicUsize::new(0),
+        overseas_calls: AtomicUsize::new(0),
+    });
+    let executor = Arc::new(RecordingExecutor::default());
+
+    let yaml = format!(
+        r#"
+enabled: true
+route-mode: dynamic_32
+default-exit: ["10.126.126.10"]
+exits:
+  ai:
+    nodes: ["10.126.126.11"]
+    fail-action: reject
+dns:
+  domestic: ["{domestic_addr}"]
+  overseas: ["{overseas_addr}"]
+rules:
+  - DOMAIN-SUFFIX,cn.example.com,DIRECT
+  - DOMAIN-SUFFIX,ai.example.org,ai
+  - IP-CIDR,203.0.113.128/25,ai,no-resolve
+  - MATCH,default
+"#
+    );
+    let cfg = CatProxyConfig::parse_str("svc.yaml", Path::new("."), &yaml).unwrap();
+    let runtime = Arc::new(CatProxyRuntime::from_config(cfg).unwrap());
+    let service = CatProxyService::new_with_backends(
+        runtime.clone(),
+        "easytier0".to_owned(),
+        0x51a0,
+        false,
+        upstream.clone(),
+        executor.clone(),
+    );
+
+    let cancel = CancellationToken::new();
+    service.start(cancel.child_token()).await.unwrap();
+    let handler = service.dns_handler().expect("dns_handler must be active");
+
+    // Static CIDR pre-installed on start.
+    assert!(
+        executor
+            .commands
+            .lock()
+            .iter()
+            .any(|c| c.args.iter().any(|a| a.contains("203.0.113.128/25")))
+    );
+
+    // 1. Wire query for ai.example.org -> overseas DNS + IpDecisionCache + dynamic /32 route.
+    let q_ai = build_dns_query("ai.example.org.", RecordType::A);
+    let resp_ai = handler.handle_query_wire(&q_ai).await.unwrap();
+    let resp_msg = Message::from_bytes(&resp_ai).unwrap();
+    assert_eq!(resp_msg.response_code(), ResponseCode::NoError);
+    assert_eq!(resp_msg.answers().len(), 1);
+    assert_eq!(upstream.overseas_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        runtime.resolve_ipv4(Ipv4Addr::new(203, 0, 113, 10)),
+        CatProxyIpv4Action::ExitNodes {
+            group: "ai".to_owned(),
+            nodes: vec![Ipv4Addr::new(10, 126, 126, 11)],
+            fail_action: FailAction::Reject,
+        }
+    );
+    assert!(
+        executor
+            .commands
+            .lock()
+            .iter()
+            .any(|c| c.args.iter().any(|a| a.contains("203.0.113.10")))
+    );
+
+    // 2. TCP-framed query for cn.example.com AAAA -> domestic DNS, AAAA preserved, no new route.
+    let cmds_before_cn = executor.commands.lock().len();
+    let (mut client_stream, server_stream) = tokio::io::duplex(4096);
+    let srv_task = tokio::spawn(serve_tcp_stream(server_stream, handler));
+    let q_cn = build_dns_query("cn.example.com.", RecordType::AAAA);
+    client_stream
+        .write_all(&(q_cn.len() as u16).to_be_bytes())
+        .await
+        .unwrap();
+    client_stream.write_all(&q_cn).await.unwrap();
+    let mut len_buf = [0u8; 2];
+    client_stream.read_exact(&mut len_buf).await.unwrap();
+    let mut resp_buf = vec![0u8; u16::from_be_bytes(len_buf) as usize];
+    client_stream.read_exact(&mut resp_buf).await.unwrap();
+    drop(client_stream);
+    srv_task.await.unwrap();
+
+    let cn_msg = Message::from_bytes(&resp_buf).unwrap();
+    assert_eq!(cn_msg.response_code(), ResponseCode::NoError);
+    assert_eq!(cn_msg.answers().len(), 1);
+    assert_eq!(upstream.domestic_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(executor.commands.lock().len(), cmds_before_cn);
+
+    // 3. Stop cleans up dynamic /32 host route AND static CIDR route, and clears DNS handler.
+    let cmds_before_stop = executor.commands.lock().len();
+    service.stop().await;
+    assert!(service.dns_handler().is_none());
+    let cleanup_cmds = executor.commands.lock()[cmds_before_stop..].to_vec();
+    assert!(
+        cleanup_cmds
+            .iter()
+            .any(|c| c.args.iter().any(|a| a.contains("203.0.113.10")))
+    );
+    assert!(
+        cleanup_cmds
+            .iter()
+            .any(|c| c.args.iter().any(|a| a.contains("203.0.113.128/25")))
+    );
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test]
+async fn cat_proxy_service_lifecycle_nft_chnroute_and_linux_dynamic_32_commands() {
+    use parking_lot::Mutex;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::cat_proxy::{
+        CatProxyService,
+        platform_route::{CommandExecutor, CommandSpec},
+    };
+
+    #[derive(Default)]
+    struct RecordingExecutor {
+        commands: Mutex<Vec<CommandSpec>>,
+        stdins: Mutex<Vec<String>>,
+    }
+
+    impl CommandExecutor for RecordingExecutor {
+        fn run(&self, spec: &CommandSpec) -> anyhow::Result<()> {
+            self.commands.lock().push(spec.clone());
+            Ok(())
+        }
+
+        fn run_with_stdin(&self, spec: &CommandSpec, stdin_data: &str) -> anyhow::Result<()> {
+            self.commands.lock().push(spec.clone());
+            self.stdins.lock().push(stdin_data.to_owned());
+            Ok(())
+        }
+    }
+
+    // Verify Linux dynamic_32 commands use `ip route replace` / `ip route del`.
+    let linux_mgr = Dynamic32RouteManager::new(DynamicRoutePlatform::Linux, "easytier0");
+    let linux_startup = linux_mgr.plan_startup_commands(&["203.0.113.0/24".parse().unwrap()]);
+    assert_eq!(linux_startup.len(), 1);
+    assert_eq!(linux_startup[0].program, "ip");
+    assert_eq!(
+        linux_startup[0].args,
+        vec!["route", "replace", "203.0.113.0/24", "dev", "easytier0"]
+    );
+    let linux_host = linux_mgr
+        .plan_install_host(Ipv4Addr::new(203, 0, 113, 9))
+        .unwrap();
+    assert_eq!(
+        linux_host.args,
+        vec!["route", "replace", "203.0.113.9/32", "dev", "easytier0"]
+    );
+    let linux_cleanup = linux_mgr.plan_cleanup_all();
+    assert_eq!(linux_cleanup.len(), 2);
+    assert!(linux_cleanup.iter().all(|c| c.program == "ip" && c.args[1] == "del"));
+
+    // Verify nft_chnroute start + stop emits ruleset, ip rule/route apply, and full cleanup.
+    let yaml = r#"
+enabled: true
+route-mode: nft_chnroute
+default-exit: ["10.126.126.10"]
+rules:
+  - MATCH,default
+"#;
+    let cfg = CatProxyConfig::parse_str("nft.yaml", Path::new("."), yaml).unwrap();
+    let runtime = Arc::new(CatProxyRuntime::from_config(cfg).unwrap());
+    let executor = Arc::new(RecordingExecutor::default());
+    let upstream = Arc::new(MockDnsUpstream {
+        domestic_addr: "198.51.100.53:53".parse().unwrap(),
+        overseas_addr: "10.126.126.10:53".parse().unwrap(),
+        domestic_calls: AtomicUsize::new(0),
+        overseas_calls: AtomicUsize::new(0),
+    });
+    let service = CatProxyService::new_with_backends(
+        runtime,
+        "easytier0".to_owned(),
+        0x51a0,
+        false,
+        upstream,
+        executor.clone(),
+    );
+
+    service.start(CancellationToken::new()).await.unwrap();
+    assert_eq!(executor.stdins.lock().len(), 1);
+    assert!(executor.stdins.lock()[0].contains(&format!("table inet {NFT_TABLE_NAME}")));
+    assert!(
+        executor
+            .commands
+            .lock()
+            .iter()
+            .any(|c| c.program == "ip" && c.args.contains(&"100".to_owned()))
+    );
+
+    let before_stop = executor.commands.lock().len();
+    service.stop().await;
+    let stop_cmds = executor.commands.lock()[before_stop..].to_vec();
+    assert!(
+        stop_cmds
+            .iter()
+            .any(|c| c.program == "nft" && c.args.contains(&NFT_TABLE_NAME.to_owned()))
+    );
+    assert!(
+        stop_cmds
+            .iter()
+            .any(|c| c.program == "ip" && c.args.contains(&"flush".to_owned()))
+    );
+}
