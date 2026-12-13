@@ -57,7 +57,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {runner: windows-2022, platform: windows, target: x86_64-pc-windows-msvc}
+          - {runner: windows-2025, platform: windows, target: x86_64-pc-windows-msvc}
           - {runner: macos-15, platform: macos, target: aarch64-apple-darwin}
           - {runner: macos-15, platform: macos, target: x86_64-apple-darwin}
           - {runner: ubuntu-24.04, platform: linux, target: x86_64-unknown-linux-gnu}
@@ -74,14 +74,28 @@ jobs:
       CARGO_INCREMENTAL: '0'
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: lld-link
     defaults:
       run:
         shell: bash
     steps:
+      - name: Exclude build paths from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE", "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup", "$env:RUNNER_TEMP"
+
       - uses: actions/checkout@v5
         with:
           ref: ${{ needs.validate.outputs.commit }}
           persist-credentials: false
+
+      - name: Cache MIPS musl cross toolchain
+        if: matrix.target == 'mipsel-unknown-linux-musl'
+        uses: actions/cache@v4
+        with:
+          path: musl_gcc
+          key: musl-cross-20250520-${{ matrix.target }}
 
       - uses: ./.github/actions/prepare-build
         with:
