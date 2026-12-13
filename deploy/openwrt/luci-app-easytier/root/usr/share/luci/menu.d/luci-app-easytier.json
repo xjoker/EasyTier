@@ -1,0 +1,44 @@
+{
+	"admin/services/easytier": {
+		"title": "EasyTier",
+		"order": 45,
+		"action": {
+			"type": "firstchild"
+		},
+		"depends": {
+			"acl": [ "luci-app-easytier" ]
+		}
+	},
+	"admin/services/easytier/overview": {
+		"title": "Overview",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "easytier/overview"
+		}
+	},
+	"admin/services/easytier/catproxy": {
+		"title": "CatProxy",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "easytier/catproxy"
+		}
+	},
+	"admin/services/easytier/mesh": {
+		"title": "Mesh & Proxy",
+		"order": 30,
+		"action": {
+			"type": "view",
+			"path": "easytier/mesh"
+		}
+	},
+	"admin/services/easytier/logs": {
+		"title": "Logs & Guard",
+		"order": 40,
+		"action": {
+			"type": "view",
+			"path": "easytier/logs"
+		}
+	}
+}

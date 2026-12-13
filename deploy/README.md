@@ -116,3 +116,29 @@ easytier-cli cat-proxy explain --config /etc/easytier/cat-proxy/config.yaml open
 easytier-cli cat-proxy explain --config /etc/easytier/cat-proxy/config.yaml github.com
 easytier-cli cat-proxy explain --config /etc/easytier/cat-proxy/config.yaml 198.51.100.42
 ```
+
+---
+
+## 4. OpenWrt 25 APKv3 & LuCI Workbench (`openwrt/`)
+
+Every GitHub Release attaches 5 genuine OpenWrt 25 APKv3 packages verified in `SHA256SUMS`:
+
+- **All-in-one bundle** (static `easytier-core` + `easytier-cli` + LuCI workbench + `rpcd` + init + updater):
+  - `easytier-openwrt-<TAG>-aarch64.apk`
+  - `easytier-openwrt-<TAG>-x86_64.apk`
+  - `easytier-openwrt-<TAG>-armv7.apk`
+  - `easytier-openwrt-<TAG>-mipsel.apk`
+- **Standalone LuCI frontend** (updates UI/rpcd/scripts without touching binaries or dropping tunnels):
+  - `luci-app-easytier-<TAG>-noarch.apk`
+
+Install on OpenWrt 25 (`apk`):
+
+```sh
+# All-in-one install (replace <TAG> and <ARCH>, e.g. aarch64 / x86_64)
+apk add --allow-untrusted easytier-openwrt-<TAG>-<ARCH>.apk
+
+# Or upgrade only the LuCI frontend later
+apk add --allow-untrusted luci-app-easytier-<TAG>-noarch.apk
+```
+
+After installation, open **Services → EasyTier** in LuCI (`Overview`, `CatProxy`, `Mesh & Proxy`, `Logs & Guard`). Future upgrades can be triggered directly from the **Overview** page against GitHub Releases (with SHA256 verification).

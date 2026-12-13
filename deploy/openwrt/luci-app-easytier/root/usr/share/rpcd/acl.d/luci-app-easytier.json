@@ -1,0 +1,36 @@
+{
+	"luci-app-easytier": {
+		"description": "Grant access to EasyTier OpenWrt 25 LuCI workbench",
+		"read": {
+			"ubus": {
+				"luci.easytier": [
+					"status",
+					"peers",
+					"routes",
+					"link_stats",
+					"link_events",
+					"vpn_portal",
+					"get_config",
+					"get_catproxy",
+					"list_rule_files",
+					"get_rule_file",
+					"explain_target",
+					"logs",
+					"check_update",
+					"security_audit"
+				]
+			}
+		},
+		"write": {
+			"ubus": {
+				"luci.easytier": [
+					"service_action",
+					"save_config",
+					"save_catproxy",
+					"save_rule_file",
+					"apply_update"
+				]
+			}
+		}
+	}
+}

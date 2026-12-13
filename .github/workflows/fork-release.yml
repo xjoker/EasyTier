@@ -203,10 +203,26 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.validate.outputs.commit }}
+          persist-credentials: false
+
       - uses: actions/download-artifact@v5
         with:
           path: dist
           merge-multiple: true
+
+      - name: Build OpenWrt 25 APKv3 packages
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          docker run --rm \
+            -v "$PWD:/work" \
+            -w /work \
+            alpine:3.23 \
+            sh deploy/openwrt/build-apk.sh --version "$RELEASE_TAG" --dist-dir /work/dist --repo-root /work
 
       - name: Generate SHA256SUMS and publish
         shell: bash
@@ -217,9 +233,10 @@ jobs:
         run: |
           cd dist
           shopt -s nullglob
-          archives=( *.tar.gz *.zip )
-          if [[ ${#archives[@]} -ne 11 ]]; then
-            echo '::error::Expected 11 release archives.'
+          archives=( *.tar.gz *.zip *.apk )
+          if [[ ${#archives[@]} -ne 16 ]]; then
+            echo "::error::Expected 16 release assets (11 archives + 5 OpenWrt 25 APKs), got ${#archives[@]}."
+            ls -la
             exit 1
           fi
           sha256sum "${archives[@]}" > SHA256SUMS

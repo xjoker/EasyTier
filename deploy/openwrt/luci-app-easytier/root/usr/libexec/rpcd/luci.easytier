@@ -1,0 +1,621 @@
+#!/bin/sh
+# OpenWrt 25 rpcd ubus backend for luci-app-easytier.
+# Pure POSIX sh (BusyBox ash compatible), zero Lua, zero raw shell exec from browser.
+
+set -u
+
+CONFIG_DIR="${EASYTIER_CONFIG_DIR:-/etc/easytier}"
+CONFIG_FILE="$CONFIG_DIR/easytier.toml"
+CATPROXY_DIR="$CONFIG_DIR/cat-proxy"
+CATPROXY_FILE="$CATPROXY_DIR/config.yaml"
+RULES_DIR="$CATPROXY_DIR/rules"
+CORE_BIN="${EASYTIER_BIN_CORE:-/usr/bin/easytier-core}"
+CLI_BIN="${EASYTIER_BIN_CLI:-/usr/bin/easytier-cli}"
+UPGRADE_BIN="${EASYTIER_UPGRADE_BIN:-/usr/bin/easytier-upgrade}"
+VNSTAT_GUARD_BIN="${EASYTIER_VNSTAT_BIN:-/usr/bin/easytier-vnstat-guard}"
+INIT_SCRIPT="${EASYTIER_INIT_SCRIPT:-/etc/init.d/easytier}"
+DEFAULT_REPO="xjoker/EasyTier"
+
+json_escape() {
+    awk '
+        BEGIN { ORS = "" }
+        {
+            if (NR > 1) printf "\\n"
+            line = $0
+            gsub(/\\/, "\\\\", line)
+            gsub(/"/, "\\\"", line)
+            gsub(/\r/, "\\r", line)
+            gsub(/\t/, "\\t", line)
+            printf "%s", line
+        }
+    '
+}
+
+json_str() {
+    printf '"%s"' "$(printf '%s' "$1" | json_escape)"
+}
+
+json_err() {
+    printf '{"ok":false,"error":%s}\n' "$(json_str "$1")"
+}
+
+read_req_field() {
+    _payload="$1"
+    _field="$2"
+    if command -v jsonfilter >/dev/null 2>&1; then
+        printf '%s' "$_payload" | jsonfilter -e "@.$_field" 2>/dev/null || true
+    elif command -v python3 >/dev/null 2>&1; then
+        printf '%s' "$_payload" | python3 -c "import sys,json; d=json.load(sys.stdin); v=d.get(sys.argv[1],''); print('true' if v is True else ('false' if v is False else ('' if v is None else v)))" "$_field" 2>/dev/null || true
+    elif command -v node >/dev/null 2>&1; then
+        printf '%s' "$_payload" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')||'{}'); const v=d[process.argv[1]]; process.stdout.write(v===undefined||v===null?'':String(v));" "$_field" 2>/dev/null || true
+    fi
+}
+
+valid_rule_name() {
+    case "$1" in
+        ''|*/*|*..*) return 1 ;;
+    esac
+    printf '%s\n' "$1" | grep -Eq '^[A-Za-z0-9._-]+\.(list|yaml|yml|txt)$'
+}
+
+valid_target() {
+    printf '%s\n' "$1" | grep -Eq '^[A-Za-z0-9.:_-]{1,253}$'
+}
+
+valid_repo() {
+    printf '%s\n' "$1" | grep -Eq '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'
+}
+
+valid_version() {
+    printf '%s\n' "$1" | grep -Eq '^(latest|v?[0-9]{8}\.[0-9]+)$'
+}
+
+detect_arch() {
+    case "$(uname -m)" in
+        x86_64|amd64) printf 'x86_64' ;;
+        aarch64|arm64) printf 'aarch64' ;;
+        armv7*|armhf) printf 'armv7' ;;
+        mipsel|mips*el) printf 'mipsel' ;;
+        *) uname -m ;;
+    esac
+}
+
+http_get() {
+    _url="$1"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --connect-timeout 10 --max-time 60 -H "User-Agent: luci-app-easytier" "$_url"
+    elif command -v uclient-fetch >/dev/null 2>&1; then
+        uclient-fetch -q -O - "$_url"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -O - "$_url"
+    else
+        return 127
+    fi
+}
+
+http_download() {
+    _url="$1"
+    _out="$2"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --connect-timeout 10 --max-time 180 -H "User-Agent: luci-app-easytier" -o "$_out" "$_url"
+    elif command -v uclient-fetch >/dev/null 2>&1; then
+        uclient-fetch -q -O "$_out" "$_url"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -O "$_out" "$_url"
+    else
+        return 127
+    fi
+}
+
+mask_toml_secrets() {
+    awk '
+        /^[[:space:]]*(network_secret|password|uuid|private_key|short_id|secret_key|token|psk|key)[[:space:]]*=/ {
+            idx = index($0, "=")
+            lhs = substr($0, 1, idx)
+            print lhs " \"********\""
+            next
+        }
+        { print }
+    ' "$1"
+}
+
+ensure_config_dir() {
+    umask 077
+    mkdir -p "$CONFIG_DIR" "$CATPROXY_DIR" "$RULES_DIR"
+    chmod 0700 "$CONFIG_DIR" 2>/dev/null || true
+    chmod 0700 "$CATPROXY_DIR" "$RULES_DIR" 2>/dev/null || true
+}
+
+run_cli_json() {
+    if [ ! -x "$CLI_BIN" ]; then
+        printf '{"ok":false,"error":"easytier-cli not installed","data":null}\n'
+        return 0
+    fi
+    _out="$("$CLI_BIN" "$@" 2>&1)"
+    _rc=$?
+    if [ "$_rc" -ne 0 ]; then
+        printf '{"ok":false,"error":%s,"data":null}\n' "$(json_str "$_out")"
+        return 0
+    fi
+    printf '{"ok":true,"data":%s}\n' "${_out:-null}"
+}
+
+method_status() {
+    _running="false"
+    _pid=""
+    _rss_kb="0"
+    _core_ver=""
+    _ui_ver=""
+    _enabled="false"
+    _config_exists="false"
+    _catproxy_exists="false"
+
+    if command -v pidof >/dev/null 2>&1; then
+        _pid="$(pidof easytier-core 2>/dev/null | awk '{print $1}')"
+    fi
+    if [ -n "$_pid" ]; then
+        _running="true"
+        if [ -r "/proc/$_pid/status" ]; then
+            _rss_kb="$(awk '/^VmRSS:/ {print $2; exit}' "/proc/$_pid/status" 2>/dev/null || echo 0)"
+        fi
+    fi
+    [ -x "$CORE_BIN" ] && _core_ver="$("$CORE_BIN" --version 2>/dev/null | head -n 1 | tr -d '\r')"
+    if command -v apk >/dev/null 2>&1; then
+        _ui_ver="$(apk info -e easytier-openwrt 2>/dev/null | head -n 1 || true)"
+        [ -z "$_ui_ver" ] && _ui_ver="$(apk info -e luci-app-easytier 2>/dev/null | head -n 1 || true)"
+    fi
+    [ -x "$INIT_SCRIPT" ] && "$INIT_SCRIPT" enabled >/dev/null 2>&1 && _enabled="true"
+    [ -f "$CONFIG_FILE" ] && _config_exists="true"
+    [ -f "$CATPROXY_FILE" ] && _catproxy_exists="true"
+
+    _node_json="null"
+    if [ "$_running" = "true" ] && [ -x "$CLI_BIN" ]; then
+        _raw="$("$CLI_BIN" -o json node 2>/dev/null || true)"
+        case "$_raw" in
+            \{*|\[*) _node_json="$_raw" ;;
+        esac
+    fi
+
+    _arch="$(detect_arch)"
+    printf '{"ok":true,"running":%s,"enabled":%s,"pid":%s,"rss_kb":%s,"core_version":%s,"ui_package":%s,"arch":%s,"config_exists":%s,"catproxy_exists":%s,"node":%s}\n' \
+        "$_running" "$_enabled" "$(json_str "$_pid")" "${_rss_kb:-0}" \
+        "$(json_str "$_core_ver")" "$(json_str "$_ui_ver")" "$(json_str "$_arch")" \
+        "$_config_exists" "$_catproxy_exists" "$_node_json"
+}
+
+method_service_action() {
+    _action="$(read_req_field "$1" action)"
+    case "$_action" in
+        start|stop|restart|reload|enable|disable) ;;
+        *) json_err "Unsupported service action: $_action"; return 0 ;;
+    esac
+    if [ ! -x "$INIT_SCRIPT" ]; then
+        json_err "Init script not found: $INIT_SCRIPT"
+        return 0
+    fi
+    _out="$("$INIT_SCRIPT" "$_action" 2>&1)"
+    _rc=$?
+    if [ "$_rc" -ne 0 ]; then
+        json_err "${_out:-service $_action failed}"
+        return 0
+    fi
+    printf '{"ok":true,"action":%s,"output":%s}\n' "$(json_str "$_action")" "$(json_str "$_out")"
+}
+
+method_get_config() {
+    _reveal="$(read_req_field "$1" reveal)"
+    if [ ! -f "$CONFIG_FILE" ]; then
+        printf '{"ok":true,"exists":false,"masked":true,"path":%s,"content":""}\n' "$(json_str "$CONFIG_FILE")"
+        return 0
+    fi
+    if [ "$_reveal" = "true" ] || [ "$_reveal" = "1" ]; then
+        _content="$(cat "$CONFIG_FILE")"
+        _masked="false"
+    else
+        _content="$(mask_toml_secrets "$CONFIG_FILE")"
+        _masked="true"
+    fi
+    printf '{"ok":true,"exists":true,"masked":%s,"path":%s,"content":%s}\n' \
+        "$_masked" "$(json_str "$CONFIG_FILE")" "$(json_str "$_content")"
+}
+
+method_save_config() {
+    _content="$(read_req_field "$1" content)"
+    _restart="$(read_req_field "$1" restart)"
+    if [ -z "$_content" ]; then
+        json_err "Config content cannot be empty."
+        return 0
+    fi
+    ensure_config_dir
+    _tmp="$CONFIG_DIR/.easytier.toml.tmp.$$"
+    (umask 077 && printf '%s\n' "$_content" > "$_tmp")
+    chmod 0600 "$_tmp" 2>/dev/null || true
+
+    if [ -x "$CORE_BIN" ]; then
+        _check="$( (umask 077 && cd "$CONFIG_DIR" && "$CORE_BIN" --check-config --config-file "$_tmp") 2>&1 )"
+        if [ $? -ne 0 ]; then
+            rm -f "$_tmp"
+            json_err "Config validation failed: $_check"
+            return 0
+        fi
+    fi
+
+    mv -f "$_tmp" "$CONFIG_FILE"
+    chmod 0600 "$CONFIG_FILE" 2>/dev/null || true
+
+    _restarted="false"
+    if [ "$_restart" = "true" ] || [ "$_restart" = "1" ]; then
+        if [ -x "$INIT_SCRIPT" ]; then
+            "$INIT_SCRIPT" restart >/dev/null 2>&1 && _restarted="true"
+        fi
+    fi
+    printf '{"ok":true,"saved":true,"restarted":%s,"path":%s}\n' "$_restarted" "$(json_str "$CONFIG_FILE")"
+}
+
+method_get_catproxy() {
+    if [ ! -f "$CATPROXY_FILE" ]; then
+        printf '{"ok":true,"exists":false,"path":%s,"content":""}\n' "$(json_str "$CATPROXY_FILE")"
+        return 0
+    fi
+    _content="$(cat "$CATPROXY_FILE")"
+    printf '{"ok":true,"exists":true,"path":%s,"content":%s}\n' "$(json_str "$CATPROXY_FILE")" "$(json_str "$_content")"
+}
+
+method_save_catproxy() {
+    _content="$(read_req_field "$1" content)"
+    _reload="$(read_req_field "$1" reload)"
+    if [ -z "$_content" ]; then
+        json_err "CatProxy YAML cannot be empty."
+        return 0
+    fi
+    ensure_config_dir
+    _tmp="$CATPROXY_DIR/.config.yaml.tmp.$$"
+    (umask 077 && printf '%s\n' "$_content" > "$_tmp")
+    chmod 0600 "$_tmp" 2>/dev/null || true
+
+    if [ -x "$CLI_BIN" ]; then
+        _check="$("$CLI_BIN" cat-proxy explain --config "$_tmp" example.com 2>&1)"
+        if [ $? -ne 0 ]; then
+            rm -f "$_tmp"
+            json_err "CatProxy YAML validation failed: $_check"
+            return 0
+        fi
+    fi
+
+    mv -f "$_tmp" "$CATPROXY_FILE"
+    chmod 0600 "$CATPROXY_FILE" 2>/dev/null || true
+
+    _reloaded="false"
+    if [ "$_reload" = "true" ] || [ "$_reload" = "1" ]; then
+        if [ -x "$INIT_SCRIPT" ]; then
+            "$INIT_SCRIPT" reload >/dev/null 2>&1 && _reloaded="true"
+        fi
+    fi
+    printf '{"ok":true,"saved":true,"reloaded":%s,"path":%s}\n' "$_reloaded" "$(json_str "$CATPROXY_FILE")"
+}
+
+method_list_rule_files() {
+    printf '{"ok":true,"dir":%s,"files":[' "$(json_str "$RULES_DIR")"
+    _first=1
+    if [ -d "$RULES_DIR" ]; then
+        for _f in "$RULES_DIR"/*; do
+            [ -f "$_f" ] || continue
+            _base="$(basename "$_f")"
+            valid_rule_name "$_base" || continue
+            _lines="$(wc -l < "$_f" 2>/dev/null | tr -d ' ')"
+            _bytes="$(wc -c < "$_f" 2>/dev/null | tr -d ' ')"
+            [ "$_first" -eq 0 ] && printf ','
+            _first=0
+            printf '{"name":%s,"lines":%s,"bytes":%s}' "$(json_str "$_base")" "${_lines:-0}" "${_bytes:-0}"
+        done
+    fi
+    printf ']}\n'
+}
+
+method_get_rule_file() {
+    _name="$(read_req_field "$1" name)"
+    if ! valid_rule_name "$_name"; then
+        json_err "Invalid rule filename."
+        return 0
+    fi
+    _path="$RULES_DIR/$_name"
+    if [ ! -f "$_path" ]; then
+        printf '{"ok":true,"exists":false,"name":%s,"content":""}\n' "$(json_str "$_name")"
+        return 0
+    fi
+    _content="$(cat "$_path")"
+    printf '{"ok":true,"exists":true,"name":%s,"content":%s}\n' "$(json_str "$_name")" "$(json_str "$_content")"
+}
+
+method_save_rule_file() {
+    _name="$(read_req_field "$1" name)"
+    _content="$(read_req_field "$1" content)"
+    _reload="$(read_req_field "$1" reload)"
+    if ! valid_rule_name "$_name"; then
+        json_err "Invalid rule filename. Use [A-Za-z0-9._-]+.(list|yaml|yml|txt)."
+        return 0
+    fi
+    ensure_config_dir
+    _path="$RULES_DIR/$_name"
+    _backup=""
+    if [ -f "$_path" ]; then
+        _backup="$RULES_DIR/.$_name.bak.$$"
+        cp -p "$_path" "$_backup"
+    fi
+    (umask 077 && printf '%s\n' "$_content" > "$_path")
+    chmod 0600 "$_path" 2>/dev/null || true
+
+    if [ -f "$CATPROXY_FILE" ] && [ -x "$CLI_BIN" ]; then
+        _check="$("$CLI_BIN" cat-proxy explain --config "$CATPROXY_FILE" example.com 2>&1)"
+        if [ $? -ne 0 ]; then
+            if [ -n "$_backup" ]; then
+                mv -f "$_backup" "$_path"
+            else
+                rm -f "$_path"
+            fi
+            json_err "Rule file failed CatProxy compile check: $_check"
+            return 0
+        fi
+    fi
+    [ -n "$_backup" ] && rm -f "$_backup"
+
+    _reloaded="false"
+    if [ "$_reload" = "true" ] || [ "$_reload" = "1" ]; then
+        if [ -x "$INIT_SCRIPT" ]; then
+            "$INIT_SCRIPT" reload >/dev/null 2>&1 && _reloaded="true"
+        fi
+    fi
+    printf '{"ok":true,"saved":true,"reloaded":%s,"name":%s}\n' "$_reloaded" "$(json_str "$_name")"
+}
+
+method_explain_target() {
+    _target="$(read_req_field "$1" target)"
+    if ! valid_target "$_target"; then
+        json_err "Invalid target domain or IP."
+        return 0
+    fi
+    if [ ! -f "$CATPROXY_FILE" ]; then
+        json_err "CatProxy config not found at $CATPROXY_FILE"
+        return 0
+    fi
+    if [ ! -x "$CLI_BIN" ]; then
+        json_err "easytier-cli not installed"
+        return 0
+    fi
+    _out="$("$CLI_BIN" cat-proxy explain --config "$CATPROXY_FILE" -- "$_target" 2>&1)"
+    if [ $? -ne 0 ]; then
+        json_err "$_out"
+        return 0
+    fi
+    printf '{"ok":true,"target":%s,"output":%s}\n' "$(json_str "$_target")" "$(json_str "$_out")"
+}
+
+method_logs() {
+    _lines="$(read_req_field "$1" lines)"
+    case "$_lines" in
+        ''|*[!0-9]*) _lines=120 ;;
+    esac
+    [ "$_lines" -gt 500 ] && _lines=500
+    if command -v logread >/dev/null 2>&1; then
+        _out="$(logread -e easytier 2>/dev/null | tail -n "$_lines")"
+    else
+        _out="logread is not available on this host."
+    fi
+    printf '{"ok":true,"lines":%s,"output":%s}\n' "$_lines" "$(json_str "$_out")"
+}
+
+method_check_update() {
+    _repo="$(read_req_field "$1" repo)"
+    [ -z "$_repo" ] && _repo="$DEFAULT_REPO"
+    if ! valid_repo "$_repo"; then
+        json_err "Invalid repository format."
+        return 0
+    fi
+    _arch="$(detect_arch)"
+    _core_ver=""
+    [ -x "$CORE_BIN" ] && _core_ver="$("$CORE_BIN" --version 2>/dev/null | head -n 1 | tr -d '\r')"
+
+    _api_json="$(http_get "https://api.github.com/repos/$_repo/releases/latest" 2>&1)"
+    if [ $? -ne 0 ]; then
+        json_err "Failed to query GitHub releases: $_api_json"
+        return 0
+    fi
+    _tag="$(printf '%s' "$_api_json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+    if [ -z "$_tag" ]; then
+        json_err "Could not parse latest release tag from GitHub."
+        return 0
+    fi
+    _clean_tag="${_tag#v}"
+    _bundle_asset="easytier-openwrt-${_clean_tag}-${_arch}.apk"
+    _frontend_asset="luci-app-easytier-${_clean_tag}-noarch.apk"
+    _update_avail="true"
+    case "$_core_ver" in
+        *"$_clean_tag"*) _update_avail="false" ;;
+    esac
+    printf '{"ok":true,"repo":%s,"arch":%s,"current_version":%s,"latest_tag":%s,"update_available":%s,"bundle_asset":%s,"frontend_asset":%s}\n' \
+        "$(json_str "$_repo")" "$(json_str "$_arch")" "$(json_str "$_core_ver")" \
+        "$(json_str "$_tag")" "$_update_avail" "$(json_str "$_bundle_asset")" "$(json_str "$_frontend_asset")"
+}
+
+method_apply_update() {
+    _mode="$(read_req_field "$1" mode)"
+    _version="$(read_req_field "$1" version)"
+    _repo="$(read_req_field "$1" repo)"
+    [ -z "$_mode" ] && _mode="bundle"
+    [ -z "$_version" ] && _version="latest"
+    [ -z "$_repo" ] && _repo="$DEFAULT_REPO"
+
+    if ! valid_repo "$_repo"; then
+        json_err "Invalid repository format."
+        return 0
+    fi
+    if ! valid_version "$_version"; then
+        json_err "Invalid version format."
+        return 0
+    fi
+
+    if [ "$_mode" = "binary" ]; then
+        if [ ! -x "$UPGRADE_BIN" ]; then
+            json_err "Upgrade script not found at $UPGRADE_BIN"
+            return 0
+        fi
+        _out="$("$UPGRADE_BIN" --repo "$_repo" --version "$_version" 2>&1)"
+        if [ $? -ne 0 ]; then
+            json_err "$_out"
+            return 0
+        fi
+        printf '{"ok":true,"mode":"binary","output":%s}\n' "$(json_str "$_out")"
+        return 0
+    fi
+
+    case "$_mode" in
+        bundle|frontend) ;;
+        *) json_err "Unsupported update mode: $_mode"; return 0 ;;
+    esac
+
+    if ! command -v apk >/dev/null 2>&1; then
+        json_err "apk package manager not found (OpenWrt 25+ required for APK updates)."
+        return 0
+    fi
+
+    _tag="$_version"
+    if [ "$_tag" = "latest" ]; then
+        _api_json="$(http_get "https://api.github.com/repos/$_repo/releases/latest" 2>&1)" || {
+            json_err "Failed to query latest release."
+            return 0
+        }
+        _tag="$(printf '%s' "$_api_json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+    fi
+    [ -n "$_tag" ] || { json_err "Could not resolve release tag."; return 0; }
+
+    _clean_tag="${_tag#v}"
+    _arch="$(detect_arch)"
+    if [ "$_mode" = "bundle" ]; then
+        _asset="easytier-openwrt-${_clean_tag}-${_arch}.apk"
+    else
+        _asset="luci-app-easytier-${_clean_tag}-noarch.apk"
+    fi
+
+    _tmp="$(mktemp -d /tmp/easytier-apk-update.XXXXXX)"
+    _base="https://github.com/$_repo/releases/download/$_tag"
+    if ! http_download "$_base/SHA256SUMS" "$_tmp/SHA256SUMS"; then
+        rm -rf "$_tmp"
+        json_err "Failed to download SHA256SUMS for $_tag."
+        return 0
+    fi
+    if ! http_download "$_base/$_asset" "$_tmp/$_asset"; then
+        rm -rf "$_tmp"
+        json_err "Failed to download $_asset from $_tag."
+        return 0
+    fi
+
+    _expected="$(awk -v f="$_asset" '$2 == f || $2 == ("*" f) { print $1; exit }' "$_tmp/SHA256SUMS")"
+    _actual="$(sha256sum "$_tmp/$_asset" | awk '{print $1}')"
+    if [ -z "$_expected" ] || [ "$_expected" != "$_actual" ]; then
+        rm -rf "$_tmp"
+        json_err "SHA256 mismatch for $_asset (expected=${_expected:-missing} actual=$_actual)."
+        return 0
+    fi
+
+    _install_out="$(apk add --allow-untrusted "$_tmp/$_asset" 2>&1)"
+    _rc=$?
+    rm -rf "$_tmp"
+    if [ "$_rc" -ne 0 ]; then
+        json_err "apk install failed: $_install_out"
+        return 0
+    fi
+    rm -f /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null || true
+    if [ "$_mode" = "bundle" ] && [ -x "$INIT_SCRIPT" ]; then
+        "$INIT_SCRIPT" restart >/dev/null 2>&1 || true
+    fi
+    printf '{"ok":true,"mode":%s,"tag":%s,"asset":%s,"output":%s}\n' \
+        "$(json_str "$_mode")" "$(json_str "$_tag")" "$(json_str "$_asset")" "$(json_str "$_install_out")"
+}
+
+method_security_audit() {
+    _dir_ok="false"
+    _cfg_ok="false"
+    _cat_ok="true"
+    _vnstat_avail="false"
+    _dir_mode="missing"
+    _cfg_mode="missing"
+    _cat_mode="missing"
+
+    if [ -d "$CONFIG_DIR" ] && [ ! -L "$CONFIG_DIR" ]; then
+        _dir_mode="$(stat -c '%u:%a' "$CONFIG_DIR" 2>/dev/null || stat -f '%u:%Lp' "$CONFIG_DIR" 2>/dev/null || echo unknown)"
+        [ "$_dir_mode" = "0:700" ] && _dir_ok="true"
+    fi
+    if [ -f "$CONFIG_FILE" ] && [ ! -L "$CONFIG_FILE" ]; then
+        _cfg_mode="$(stat -c '%u:%a' "$CONFIG_FILE" 2>/dev/null || stat -f '%u:%Lp' "$CONFIG_FILE" 2>/dev/null || echo unknown)"
+        [ "$_cfg_mode" = "0:600" ] && _cfg_ok="true"
+    fi
+    if [ -f "$CATPROXY_FILE" ]; then
+        _cat_mode="$(stat -c '%u:%a' "$CATPROXY_FILE" 2>/dev/null || stat -f '%u:%Lp' "$CATPROXY_FILE" 2>/dev/null || echo unknown)"
+        [ "$_cat_mode" = "0:600" ] || _cat_ok="false"
+    fi
+    [ -x "$VNSTAT_GUARD_BIN" ] && _vnstat_avail="true"
+
+    printf '{"ok":true,"config_dir":{"path":%s,"mode":%s,"compliant":%s},"config_file":{"path":%s,"mode":%s,"compliant":%s},"catproxy_file":{"path":%s,"mode":%s,"compliant":%s},"vnstat_guard_installed":%s}\n' \
+        "$(json_str "$CONFIG_DIR")" "$(json_str "$_dir_mode")" "$_dir_ok" \
+        "$(json_str "$CONFIG_FILE")" "$(json_str "$_cfg_mode")" "$_cfg_ok" \
+        "$(json_str "$CATPROXY_FILE")" "$(json_str "$_cat_mode")" "$_cat_ok" \
+        "$_vnstat_avail"
+}
+
+case "${1:-}" in
+    list)
+        cat <<'EOF'
+{
+	"status": {},
+	"peers": {},
+	"routes": {},
+	"link_stats": {},
+	"link_events": {},
+	"vpn_portal": {},
+	"service_action": { "action": "string" },
+	"get_config": { "reveal": true },
+	"save_config": { "content": "string", "restart": true },
+	"get_catproxy": {},
+	"save_catproxy": { "content": "string", "reload": true },
+	"list_rule_files": {},
+	"get_rule_file": { "name": "string" },
+	"save_rule_file": { "name": "string", "content": "string", "reload": true },
+	"explain_target": { "target": "string" },
+	"logs": { "lines": 120 },
+	"check_update": { "repo": "string" },
+	"apply_update": { "mode": "string", "version": "string", "repo": "string" },
+	"security_audit": {}
+}
+EOF
+        ;;
+    call)
+        _payload="$(cat)"
+        [ -z "$_payload" ] && _payload="{}"
+        case "${2:-}" in
+            status) method_status ;;
+            peers) run_cli_json -o json peer ;;
+            routes) run_cli_json -o json route ;;
+            link_stats) run_cli_json link-stats --json ;;
+            link_events) run_cli_json link-events --json ;;
+            vpn_portal) run_cli_json -o json vpn-portal ;;
+            service_action) method_service_action "$_payload" ;;
+            get_config) method_get_config "$_payload" ;;
+            save_config) method_save_config "$_payload" ;;
+            get_catproxy) method_get_catproxy ;;
+            save_catproxy) method_save_catproxy "$_payload" ;;
+            list_rule_files) method_list_rule_files ;;
+            get_rule_file) method_get_rule_file "$_payload" ;;
+            save_rule_file) method_save_rule_file "$_payload" ;;
+            explain_target) method_explain_target "$_payload" ;;
+            logs) method_logs "$_payload" ;;
+            check_update) method_check_update "$_payload" ;;
+            apply_update) method_apply_update "$_payload" ;;
+            security_audit) method_security_audit ;;
+            *) json_err "Unknown method: ${2:-}" ;;
+        esac
+        ;;
+    *)
+        echo "Usage: $0 {list|call <method>}" >&2
+        exit 1
+        ;;
+esac
