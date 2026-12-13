@@ -1,0 +1,30 @@
+# Example Clash-format classical rule list for EasyTier cat_proxy.
+#
+# Copy to `rules/10-custom.list` and reference it from `config.yaml` under `rule-files:`.
+# Supported classical rule types (evaluated in strict First-Match-Wins order):
+#   DOMAIN,<host>,<TARGET>
+#   DOMAIN-SUFFIX,<suffix>,<TARGET>
+#   DOMAIN-KEYWORD,<keyword>,<TARGET>
+#   IP-CIDR,<ipv4/prefix>,<TARGET>[,no-resolve]
+#   IP-CIDR6,<ipv6/prefix>,<TARGET>[,no-resolve]
+#   GEOIP,PRIVATE|CN,<TARGET>[,no-resolve]
+#   GEOSITE,cn,<TARGET>
+#   MATCH,<TARGET>  (or FINAL,<TARGET>)
+#
+# Targets: DIRECT, REJECT, default, or any group name declared under `exits:`.
+# When `target:` is set on the `rule-files` entry, the target column may be omitted.
+
+# Reject known telemetry / example blocked host
+DOMAIN,ads.example.com,REJECT
+
+# Route AI services to dedicated `ai` exit group
+DOMAIN-SUFFIX,openai.com,ai
+DOMAIN-SUFFIX,anthropic.com,ai
+DOMAIN-KEYWORD,chatgpt,ai
+
+# Route specific bare IPv4/IPv6 documentation CIDRs via default exit without DNS resolution
+IP-CIDR,198.51.100.0/24,default,no-resolve
+IP-CIDR6,2001:db8:abcd::/48,default,no-resolve
+
+# Keep corporate / LAN example suffix direct
+DOMAIN-SUFFIX,internal.example.com,DIRECT
