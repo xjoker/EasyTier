@@ -37,6 +37,7 @@ pub const UDP_QOS_TRAIN_LEN: usize = 4;
 pub const UDP_QOS_INFLATION_THRESHOLD: f64 = 2.5;
 /// Minimum packet delta before trusting in-band data-plane loss ratio.
 const MIN_DATA_LOSS_PKT_DELTA: u64 = 8;
+const MIN_EMERGENCY_LOSS_PKT_DELTA: u64 = 32;
 
 /// Fast sliding window (rapid anomaly / spike detection).
 pub const WINDOW_FAST: Duration = Duration::from_secs(5);
@@ -299,6 +300,16 @@ struct TimedSample {
     goodput_bps: Option<f64>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct QualitySample {
+    pub at: Instant,
+    pub rtt_ms: Option<f64>,
+    pub lost: bool,
+    pub loss_rate: f64,
+    pub dropped_packets: u64,
+    pub goodput_bps: Option<f64>,
+}
+
 /// Time-bounded sliding window accumulating RTT, loss, and goodput samples.
 #[derive(Clone, Debug)]
 pub struct SlidingWindow {
@@ -499,6 +510,14 @@ impl PathQualitySnapshot {
             || (self.baseline_rtt_ms > 0.0
                 && self.fast_5s.rtt_p95_ms > self.baseline_rtt_ms * 1.25)
             || tail_spread_ms >= 3.0
+    }
+
+    pub(super) fn is_goodput_cliff(&self, bps: f64) -> bool {
+        bps >= super::cost::ACTIVE_LOAD_GOODPUT_THRESHOLD_BPS
+            && self
+                .capacity
+                .is_some_and(|peak| bps < peak.conservative_bps() * 0.25)
+            && (self.fast_5s.loss_rate > 0.005 || self.rtt_inflation_ratio() >= 1.5)
     }
 }
 
@@ -706,6 +725,25 @@ impl PathQualityTracker {
             self.medium.push(sample);
             self.long.push(sample);
         }
+    }
+
+    pub(super) fn latest_sample(&self) -> Option<QualitySample> {
+        let sample = self.fast.samples.back()?;
+        let (counter_loss, dropped_packets) = sample
+            .delivery
+            .filter(|(sent, _)| *sent >= MIN_EMERGENCY_LOSS_PKT_DELTA)
+            .map_or((0.0, 0), |(sent, received)| {
+                let dropped = sent.saturating_sub(received);
+                (dropped as f64 / sent as f64, dropped)
+            });
+        Some(QualitySample {
+            at: sample.at,
+            rtt_ms: sample.rtt_ms,
+            lost: sample.lost,
+            loss_rate: counter_loss.max(sample.data_loss_rate.unwrap_or(0.0)),
+            dropped_packets,
+            goodput_bps: sample.goodput_bps,
+        })
     }
 
     pub fn snapshot(&self, now: Instant) -> PathQualitySnapshot {

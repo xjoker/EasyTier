@@ -1009,7 +1009,7 @@ class BenchmarkSuite:
                 ipv4="10.144.0.1",
                 listeners=["udp://0.0.0.0:11010"],
                 peers=["tcp://172.30.21.3:11010"],
-                flags={"latency_first": True},
+                flags={"latency_first": True, "bind_device": False},
             ),
         )
         self.env.start_easytier(
@@ -1019,7 +1019,7 @@ class BenchmarkSuite:
                 ipv4="10.144.0.2",
                 listeners=["udp://0.0.0.0:11010"],
                 peers=["udp://172.30.20.2:11010", "tcp://172.30.22.3:11010"],
-                flags={"latency_first": True},
+                flags={"latency_first": True, "bind_device": False},
             ),
         )
         self.env.wait_peer_connected(c_b, "10.144.0.1")
