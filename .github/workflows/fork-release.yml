@@ -59,7 +59,7 @@ jobs:
         include:
           - {runner: windows-2022, platform: windows, target: x86_64-pc-windows-msvc}
           - {runner: macos-15, platform: macos, target: aarch64-apple-darwin}
-          - {runner: macos-15-intel, platform: macos, target: x86_64-apple-darwin}
+          - {runner: macos-15, platform: macos, target: x86_64-apple-darwin}
           - {runner: ubuntu-24.04, platform: linux, target: x86_64-unknown-linux-gnu}
           - {runner: ubuntu-24.04-arm, platform: linux, target: aarch64-unknown-linux-gnu}
           - {runner: ubuntu-24.04, platform: linux, target: x86_64-unknown-linux-musl, openwrt: true}
@@ -69,6 +69,11 @@ jobs:
     env:
       RELEASE_TAG: ${{ needs.validate.outputs.tag }}
       TARGET: ${{ matrix.target }}
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_INCREMENTAL: '0'
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
     defaults:
       run:
         shell: bash
@@ -85,10 +90,20 @@ jobs:
           gui: 'false'
           token: ${{ github.token }}
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: fork-release-${{ matrix.target }}-thinlto
+          cache-on-failure: true
+          save-if: 'true'
+
+      - uses: mozilla-actions/sccache-action@v0.0.9
+        if: matrix.target != 'mipsel-unknown-linux-musl' && matrix.target != 'armv7-unknown-linux-musleabihf'
+
       - uses: mlugg/setup-zig@v2
         if: matrix.target == 'armv7-unknown-linux-musleabihf'
         with:
           version: 0.16.0
+          use-cache: true
 
       - uses: taiki-e/install-action@v2
         if: matrix.target == 'armv7-unknown-linux-musleabihf'
@@ -98,8 +113,12 @@ jobs:
       - name: Build release binaries
         env:
           CARGO_TARGET_DIR: target
+          SCCACHE_GHA_ENABLED: 'true'
         run: |
           export EASYTIER_RELEASE_VERSION="$RELEASE_TAG+$(git rev-parse --short=8 HEAD)"
+          if [[ "$TARGET" != "mipsel-unknown-linux-musl" && "$TARGET" != "armv7-unknown-linux-musleabihf" ]]; then
+            export RUSTC_WRAPPER=sccache
+          fi
           build=(--release --target "$TARGET" -p easytier --bins)
           case "$TARGET" in
             mipsel-unknown-linux-musl)
@@ -116,12 +135,20 @@ jobs:
               for binary in easytier-core easytier-cli; do
                 executable="target/$TARGET/release/$binary"
                 if [[ "$RUNNER_OS" == Windows ]]; then executable+=.exe; fi
-                ver_out=$("$executable" --version | tr -d '\r')
-                echo "$ver_out"
-                grep -Fq "$EASYTIER_RELEASE_VERSION" <<< "$ver_out"
+                if [[ "$TARGET" == "x86_64-apple-darwin" && "$(uname -m)" != "x86_64" ]]; then
+                  file "$executable" | grep -Fq 'x86_64'
+                  strings "$executable" | grep -Fq "$EASYTIER_RELEASE_VERSION"
+                else
+                  ver_out=$("$executable" --version | tr -d '\r')
+                  echo "$ver_out"
+                  grep -Fq "$EASYTIER_RELEASE_VERSION" <<< "$ver_out"
+                fi
               done
               ;;
           esac
+          if [[ "${RUSTC_WRAPPER:-}" == "sccache" ]]; then
+            sccache --show-stats || true
+          fi
 
       - name: Package release archives
         env:
