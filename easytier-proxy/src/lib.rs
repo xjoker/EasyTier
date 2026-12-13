@@ -25,6 +25,6 @@ pub use dialer::{
 pub use error::{ProxyError, ProxyResult};
 pub use target::ProxyTarget;
 pub use transport::{
-    LayeredTransport, StreamTransport, TlsClientTransport, TlsServerTransport, WsClientTransport,
-    WsServerTransport,
+    LayeredTransport, RealityClientTransport, StreamTransport, TlsClientTransport,
+    TlsServerTransport, WsClientTransport, WsServerTransport,
 };

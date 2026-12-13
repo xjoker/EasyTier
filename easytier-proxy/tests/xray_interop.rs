@@ -9,15 +9,18 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use easytier_proxy::{
-    BoxStream, ProxyChain, ProxyHopConfig, ProxyHopProtocolConfig, ProxyProfileConfig, ProxyTarget,
-    StreamTransport, TcpBaseDialer, TlsClientTransport, TlsServerTransport, TransportConfig,
+    BoxStream, ProxyChain, ProxyError, ProxyHopConfig, ProxyHopProtocolConfig, ProxyProfileConfig,
+    ProxyTarget, StreamTransport, TcpBaseDialer, TlsClientTransport, TlsServerTransport,
+    TransportConfig,
 };
 use rand::{RngCore, SeedableRng, rngs::StdRng};
 use serde_json::{Value, json};
 use tempfile::tempdir;
 use tokio::io::{self, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
+use tokio_rustls::TlsAcceptor;
 use uuid::Uuid;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -68,7 +71,7 @@ impl Xray {
         inbound["listen"] = json!(addr.ip());
         inbound["port"] = json!(addr.port());
         let config = json!({
-            "log": { "loglevel": "info" },
+            "log": { "loglevel": "debug" },
             "inbounds": [inbound],
             "outbounds": [{
                 "protocol": "socks",
@@ -261,7 +264,8 @@ async fn run_case(
     let echo_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     drop(reservation);
     let mut xray = Xray::start(&bin, dir, addr, inbound, relay.local_addr()?)?;
-    let result = async {
+    let expect_direct = echo.tls;
+    let result: Result<()> = async {
         xray.wait_until_listening(addr).await?;
         let protocol = serde_json::from_value(protocol).context("loading the client protocol")?;
         timeout(
@@ -269,7 +273,27 @@ async fn run_case(
             echo_round_trip(case, addr, protocol, transport, echo, relay, echo_listener),
         )
         .await
-        .context("waiting for the echo round trip")?
+        .context("waiting for the echo round trip")??;
+        if expect_direct {
+            timeout(TEST_TIMEOUT, async {
+                loop {
+                    let log = xray.log();
+                    let uplink = log.lines().any(|line| {
+                        line.contains("Xtls Unpadding new block,") && line.ends_with(" command 2")
+                    });
+                    let downlink = log
+                        .lines()
+                        .any(|line| line.contains("XtlsPadding ") && line.ends_with(" 2"));
+                    if uplink && downlink {
+                        break;
+                    }
+                    sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .context("waiting for Xray's Vision Direct frames in both directions")?;
+        }
+        Ok(())
     }
     .await;
     result.with_context(|| format!("Xray log:\n{}", xray.log()))
@@ -434,6 +458,250 @@ async fn vless_ws_early_data() -> Result<()> {
 #[tokio::test]
 async fn vless_wss() -> Result<()> {
     vless("vless-wss", true, true, None, None).await
+}
+
+fn xray_reality_keypair(bin: &OsStr) -> Result<(String, String)> {
+    let output = Command::new(bin).arg("x25519").output()?;
+    ensure!(output.status.success(), "Xray x25519 failed");
+    let output = String::from_utf8(output.stdout)?;
+    let key = |labels: &[&str]| {
+        output
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(label, _)| labels.contains(&label.trim()))
+            .map(|(_, value)| value.trim().to_owned())
+            .context("Xray x25519 output is missing a key")
+    };
+    Ok((
+        key(&["PrivateKey", "Private key"])?,
+        key(&[
+            "Password (PublicKey)",
+            "PublicKey",
+            "Public key",
+            "Password",
+        ])?,
+    ))
+}
+
+struct RealityTarget {
+    addr: SocketAddr,
+    _tasks: JoinSet<()>,
+}
+
+impl RealityTarget {
+    async fn start(suite: rustls::CipherSuite, hybrid: bool) -> Result<Self> {
+        // Xray accepts a target that coalesces the encrypted handshake into a record over 512 B.
+        let mut names = vec!["localhost".to_owned()];
+        names.extend((0..12).map(|n| format!("tls-target-{n}.example.test")));
+        let cert = rcgen::generate_simple_self_signed(names)?;
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        use rustls::crypto::aws_lc_rs::kx_group::{X25519, X25519MLKEM768};
+        provider.kx_groups = vec![if hybrid { X25519MLKEM768 } else { X25519 }];
+        provider
+            .cipher_suites
+            .retain(|entry| entry.suite() == suite);
+        let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.cert.der().clone()], key.into())?;
+        config.send_tls13_tickets = 0;
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let addr = listener.local_addr()?;
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async move {
+            let mut connections = JoinSet::new();
+            loop {
+                tokio::select! {
+                    result = listener.accept() => {
+                        let Ok((stream, _)) = result else { break };
+                        let acceptor = acceptor.clone();
+                        connections.spawn(async move {
+                            // Xray aborts an incomplete REALITY handshake if the target closes first.
+                            if let Ok(mut tls) = acceptor.accept(stream).await {
+                                let _ = io::copy(&mut tls, &mut io::sink()).await;
+                            }
+                        });
+                    }
+                    _ = connections.join_next(), if !connections.is_empty() => {}
+                }
+            }
+        });
+        Ok(Self {
+            addr,
+            _tasks: tasks,
+        })
+    }
+}
+
+fn reality_inbound(
+    uuid: Uuid,
+    vision: bool,
+    target: SocketAddr,
+    private_key: &str,
+    short_id: &str,
+) -> Value {
+    let mut client = json!({ "id": uuid });
+    if vision {
+        client["flow"] = json!("xtls-rprx-vision");
+    }
+    json!({
+        "protocol": "vless",
+        "settings": { "clients": [client], "decryption": "none" },
+        "streamSettings": {
+            "network": "raw",
+            "security": "reality",
+            "realitySettings": {
+                "target": target,
+                "serverNames": ["localhost"],
+                "privateKey": private_key,
+                "shortIds": [short_id],
+                "minClientVer": "26.11.9",
+                "maxClientVer": "26.11.9",
+                "maxTimeDiff": 15000
+            }
+        }
+    })
+}
+
+fn random_short_id() -> String {
+    let mut bytes = [0; 8];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn reality_transport(public_key: String, short_id: String) -> TransportConfig {
+    TransportConfig {
+        sni: Some("localhost".into()),
+        reality_public_key: Some(public_key),
+        reality_short_id: Some(short_id),
+        ..TransportConfig::default()
+    }
+}
+
+async fn vless_reality(vision: Option<VisionTarget>) -> Result<()> {
+    let Some(bin) = xray_bin() else { return Ok(()) };
+    use rustls::CipherSuite::*;
+    let (case, cases) = match vision {
+        None => (
+            "vless-reality",
+            [
+                (true, TLS13_AES_128_GCM_SHA256, false),
+                (false, TLS13_AES_256_GCM_SHA384, true),
+            ],
+        ),
+        Some(VisionTarget::Plain) => (
+            "vless-reality-vision",
+            [
+                (true, TLS13_CHACHA20_POLY1305_SHA256, true),
+                (false, TLS13_AES_128_GCM_SHA256, false),
+            ],
+        ),
+        Some(VisionTarget::Tls) => (
+            "vless-reality-vision-direct",
+            [
+                (true, TLS13_AES_256_GCM_SHA384, false),
+                (false, TLS13_CHACHA20_POLY1305_SHA256, true),
+            ],
+        ),
+    };
+    for (domain_target, suite, hybrid) in cases {
+        let dir = tempdir()?;
+        let uuid = Uuid::new_v4();
+        let short_id = random_short_id();
+        let (private_key, public_key) = xray_reality_keypair(&bin)?;
+        let target = RealityTarget::start(suite, hybrid).await?;
+        let inbound = reality_inbound(uuid, vision.is_some(), target.addr, &private_key, &short_id);
+        let mut protocol = json!({ "protocol": "vless", "uuid": uuid });
+        if vision.is_some() {
+            protocol["flow"] = json!("xtls-rprx-vision");
+        }
+        run_case(
+            case,
+            bin.clone(),
+            dir.path(),
+            inbound,
+            protocol,
+            reality_transport(public_key, short_id),
+            EchoOptions {
+                domain_target,
+                tls: matches!(vision, Some(VisionTarget::Tls)),
+            },
+        )
+        .await
+        .with_context(|| {
+            format!("{case} domain={domain_target} suite={suite:?} hybrid={hybrid}")
+        })?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn vless_reality_tls13() -> Result<()> {
+    vless_reality(None).await
+}
+
+#[tokio::test]
+async fn vless_reality_vision_tls13() -> Result<()> {
+    vless_reality(Some(VisionTarget::Plain)).await
+}
+
+#[tokio::test]
+async fn vless_reality_vision_direct_tls13() -> Result<()> {
+    vless_reality(Some(VisionTarget::Tls)).await
+}
+
+#[tokio::test]
+async fn vless_reality_rejects_wrong_public_key_and_short_id() -> Result<()> {
+    let Some(bin) = xray_bin() else { return Ok(()) };
+    let dir = tempdir()?;
+    let uuid = Uuid::new_v4();
+    let short_id = random_short_id();
+    let mut wrong_short_id = short_id.clone();
+    wrong_short_id.replace_range(..1, if short_id.starts_with('0') { "1" } else { "0" });
+    let (private_key, public_key) = xray_reality_keypair(&bin)?;
+    let (_, wrong_key) = xray_reality_keypair(&bin)?;
+    let target = RealityTarget::start(rustls::CipherSuite::TLS13_AES_128_GCM_SHA256, false).await?;
+    let reservation = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let addr = reservation.local_addr()?;
+    let relay = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let inbound = reality_inbound(uuid, false, target.addr, &private_key, &short_id);
+    drop(reservation);
+    let mut xray = Xray::start(&bin, dir.path(), addr, inbound, relay.local_addr()?)?;
+    let result = async {
+        xray.wait_until_listening(addr).await?;
+        for (case, key, id) in [
+            ("wrong public key", wrong_key, short_id),
+            ("wrong short ID", public_key, wrong_short_id),
+        ] {
+            let mut transport = reality_transport(key, id);
+            transport.insecure_skip_verify = true;
+            let chain = ProxyChain::from_config(
+                &ProxyProfileConfig {
+                    name: "xray-interop".into(),
+                    hops: vec![ProxyHopConfig {
+                        server: addr.to_string(),
+                        protocol: ProxyHopProtocolConfig::Vless { uuid, flow: None },
+                        transport,
+                    }],
+                },
+                Arc::new(TcpBaseDialer::default()),
+            )?;
+            let destination = ProxyTarget::domain("localhost", target.addr.port())?;
+            let result = timeout(TEST_TIMEOUT, chain.connect(&destination)).await?;
+            ensure!(
+                matches!(result, Err(ProxyError::Tls(ref error))
+                    if error.contains("REALITY server certificate authentication failed")),
+                "{case} did not fail REALITY certificate authentication: {:?}",
+                result.err()
+            );
+            eprintln!("PASS vless-reality {case} rejected");
+        }
+        Ok(())
+    }
+    .await;
+    result.with_context(|| format!("Xray log:\n{}", xray.log()))
 }
 
 #[tokio::test]

@@ -13,7 +13,8 @@ use crate::protocol::ss2022::{Ss2022Cipher, Ss2022Connector};
 use crate::protocol::vless::{VISION_FLOW, VlessConnector};
 use crate::target::ProxyTarget;
 use crate::transport::{
-    LayeredTransport, StreamTransport, TlsClientTransport, WsClientTransport, validate_reality,
+    LayeredTransport, RealityClientTransport, StreamTransport, TlsClientTransport, VisionTransport,
+    WsClientTransport,
 };
 
 /// Optional stream transport configuration (TLS, WebSocket, or WSS).
@@ -28,7 +29,7 @@ pub struct TransportConfig {
     /// ALPN override. Defaults to HTTP/1.1 for WSS and to none for raw TLS.
     #[serde(default)]
     pub alpn: Vec<String>,
-    /// Skip server TLS certificate verification (intended for self-signed tests).
+    /// Skip ordinary TLS trust verification (intended for self-signed tests).
     #[serde(default)]
     pub insecure_skip_verify: bool,
     /// Enable WebSocket framing (combine with `tls = true` for WSS).
@@ -40,12 +41,13 @@ pub struct TransportConfig {
     /// WebSocket `Host` override. Defaults to TLS SNI for WSS or the hop host.
     #[serde(default)]
     pub ws_host: Option<String>,
-    /// X25519 public key as unpadded base64url. REALITY requires a ClientHello hook.
+    /// Enable REALITY with this X25519 public key in unpadded base64url.
     #[serde(default, alias = "pbk", skip_serializing_if = "Option::is_none")]
     pub reality_public_key: Option<String>,
     /// Up to eight bytes encoded as hex, with an empty value allowed.
     #[serde(default, alias = "sid", skip_serializing_if = "Option::is_none")]
     pub reality_short_id: Option<String>,
+    /// REALITY ClientHello profile. Both `native` and imported `chrome` use the native hello.
     #[serde(default, alias = "fp", skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
 }
@@ -81,12 +83,32 @@ impl TransportConfig {
             .unwrap_or(default_host)
     }
 
-    fn check_reality(&self) -> ProxyResult<()> {
-        validate_reality(
-            self.reality_public_key.as_deref(),
-            self.reality_short_id.as_deref(),
+    fn build_reality(&self, sni: &str) -> ProxyResult<Option<RealityClientTransport>> {
+        let Some(public_key) = self.reality_public_key.as_deref() else {
+            if self.reality_short_id.is_some() || self.fingerprint.is_some() {
+                return Err(ProxyError::Config(
+                    "REALITY parameters require reality_public_key (pbk)".into(),
+                ));
+            }
+            return Ok(None);
+        };
+        if self.ws {
+            return Err(ProxyError::Config("REALITY requires raw TCP".into()));
+        }
+        if !matches!(
             self.fingerprint.as_deref(),
+            None | Some("native" | "chrome")
+        ) {
+            return Err(ProxyError::Config("unsupported REALITY fingerprint".into()));
+        }
+        let alpn = self.alpn.iter().map(|s| s.as_bytes().to_vec()).collect();
+        RealityClientTransport::new(
+            sni,
+            public_key,
+            self.reality_short_id.as_deref().unwrap_or_default(),
+            alpn,
         )
+        .map(Some)
     }
 
     fn build_tls(&self, sni: &str) -> ProxyResult<TlsClientTransport> {
@@ -99,23 +121,28 @@ impl TransportConfig {
         TlsClientTransport::new(sni, alpn, Vec::new(), self.insecure_skip_verify)
     }
 
-    fn build_vision(&self, default_host: &str) -> ProxyResult<TlsClientTransport> {
-        self.check_reality()?;
+    fn build_vision(&self, default_host: &str) -> ProxyResult<VisionTransport> {
+        let sni = self.sni(default_host);
+        if let Some(transport) = self.build_reality(sni)? {
+            return Ok(VisionTransport::Reality(transport));
+        }
         if !self.tls || self.ws {
             return Err(ProxyError::Config(
-                "XTLS Vision requires raw TCP with TLS".into(),
+                "XTLS Vision requires raw TCP with TLS or REALITY".into(),
             ));
         }
-        self.build_tls(self.sni(default_host))
+        self.build_tls(sni).map(VisionTransport::Tls)
     }
 
     pub fn build(&self, default_host: &str) -> ProxyResult<Option<Arc<dyn StreamTransport>>> {
-        self.check_reality()?;
+        let sni = self.sni(default_host);
+        if let Some(transport) = self.build_reality(sni)? {
+            return Ok(Some(Arc::new(transport)));
+        }
         if !self.tls && !self.ws {
             return Ok(None);
         }
         let mut layered = LayeredTransport::new();
-        let sni = self.sni(default_host);
         if self.tls {
             layered = layered.push(Arc::new(self.build_tls(sni)?));
         }
@@ -276,6 +303,11 @@ impl ProxyChain {
         let mut hops = Vec::with_capacity(config.hops.len());
         for hop_cfg in &config.hops {
             let addr = ProxyTarget::parse_host_port(&hop_cfg.server)?;
+            if hop_cfg.transport.reality_public_key.is_some()
+                && !matches!(&hop_cfg.protocol, ProxyHopProtocolConfig::Vless { .. })
+            {
+                return Err(ProxyError::Config("REALITY requires a VLESS hop".into()));
+            }
             if let ProxyHopProtocolConfig::Vless {
                 uuid,
                 flow: Some(flow),
@@ -288,7 +320,7 @@ impl ProxyChain {
                 let tls = hop_cfg.transport.build_vision(&addr.host())?;
                 hops.push(ProxyHop::new(
                     addr,
-                    Arc::new(VlessConnector::new(*uuid).with_vision(tls)),
+                    Arc::new(VlessConnector::new(*uuid).with_vision_transport(tls)),
                 ));
                 continue;
             }

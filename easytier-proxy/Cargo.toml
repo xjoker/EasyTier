@@ -9,20 +9,27 @@ rust-version.workspace = true
 license-file = "../LICENSE"
 
 [dependencies]
+aes-gcm = { version = "0.10.3", features = ["zeroize"] }
 anyhow.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 bytes.workspace = true
+chacha20poly1305 = "0.10.1"
+ed25519-dalek = "2.2.0"
 futures = { workspace = true, features = ["std", "async-await"] }
+hkdf = "0.12.4"
+hmac.workspace = true
 http = { version = "1", default-features = false, features = ["std"] }
 lru = "0.7.8"
 md5 = "0.7"
+ml-kem = { version = "0.3.7", features = ["zeroize"] }
 parking_lot.workspace = true
 prost.workspace = true
 rand.workspace = true
 ring = "0.17"
 rustls = { workspace = true, features = ["ring", "std", "tls12"] }
 serde = { workspace = true, features = ["derive"] }
+sha2.workspace = true
 socket2 = { version = "0.6.5", features = ["all"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = [
@@ -46,9 +53,13 @@ tracing.workspace = true
 url = { workspace = true, features = ["serde"] }
 uuid = { workspace = true, features = ["v4", "serde"] }
 webpki-roots = "1.0"
+x25519-dalek = { workspace = true, features = ["static_secrets"] }
+x509-parser = "0.18.1"
+zeroize = "1.9"
 
 [dev-dependencies]
 rcgen = "0.14.10"
+rustls = { workspace = true, features = ["aws_lc_rs"] }
 serde_json.workspace = true
 tempfile.workspace = true
 toml.workspace = true

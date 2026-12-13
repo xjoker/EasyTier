@@ -1,5 +1,5 @@
 use std::future::Future;
-use std::io;
+use std::io::{self, Read};
 use std::net::Ipv6Addr;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -22,39 +22,12 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tokio_websockets::{ClientBuilder, Limits, Message, ServerBuilder, WebSocketStream};
 use url::form_urlencoded;
 
-use crate::dialer::BoxStream;
+use crate::dialer::{AsyncStream, BoxStream};
 use crate::error::{ProxyError, ProxyResult};
 
-pub(crate) fn validate_reality(
-    public_key: Option<&str>,
-    short_id: Option<&str>,
-    fingerprint: Option<&str>,
-) -> ProxyResult<()> {
-    let Some(public_key) = public_key else {
-        if short_id.is_some() || fingerprint.is_some() {
-            return Err(ProxyError::Config(
-                "REALITY parameters require reality_public_key (pbk)".into(),
-            ));
-        }
-        return Ok(());
-    };
-    let mut decoded = [0; 32];
-    if URL_SAFE_NO_PAD.decode_slice(public_key, &mut decoded) != Ok(32) {
-        return Err(ProxyError::Config(
-            "REALITY public key must be 32 bytes in unpadded base64url".into(),
-        ));
-    }
-    if short_id.is_some_and(|id| {
-        id.len() > 16 || id.len() % 2 != 0 || !id.bytes().all(|b| b.is_ascii_hexdigit())
-    }) {
-        return Err(ProxyError::Config(
-            "REALITY short ID must be 0 to 8 bytes in hex".into(),
-        ));
-    }
-    Err(ProxyError::Config(
-        "REALITY is unsupported because the locked TLS stack has no pre-transcript ClientHello session ID hook".into(),
-    ))
-}
+mod reality;
+
+pub use reality::RealityClientTransport;
 
 /// Transport layer that wraps a raw [`BoxStream`] before a proxy protocol runs over it
 /// (e.g., TLS, WebSocket, or TLS + WebSocket).
@@ -128,12 +101,12 @@ impl TlsClientTransport {
             .map_err(|e| ProxyError::Tls(e.to_string()))
     }
 
-    pub(crate) async fn connect_vision(&self, stream: BoxStream) -> ProxyResult<VisionTlsStream> {
+    pub(crate) async fn connect_vision(&self, stream: BoxStream) -> ProxyResult<Box<dyn VisionIo>> {
         let tls = self.connect(TlsRecordStream::new(stream)).await?;
         if tls.get_ref().1.protocol_version() != Some(ProtocolVersion::TLSv1_3) {
             return Err(ProxyError::Tls("XTLS Vision requires TLS 1.3".into()));
         }
-        Ok(tls)
+        Ok(Box::new(tls))
     }
 }
 
@@ -144,11 +117,58 @@ impl StreamTransport for TlsClientTransport {
     }
 }
 
-pub(crate) type VisionTlsStream = tokio_rustls::client::TlsStream<TlsRecordStream>;
+#[derive(Clone)]
+pub(crate) enum VisionTransport {
+    Tls(TlsClientTransport),
+    Reality(RealityClientTransport),
+}
+
+impl VisionTransport {
+    pub(crate) async fn connect(&self, stream: BoxStream) -> ProxyResult<Box<dyn VisionIo>> {
+        match self {
+            Self::Tls(transport) => transport.connect_vision(stream).await,
+            Self::Reality(transport) => Ok(Box::new(transport.connect(stream).await?)),
+        }
+    }
+}
+
+pub(crate) trait VisionIo: AsyncStream {
+    fn raw(&mut self) -> &mut BoxStream;
+
+    fn poll_direct_read(
+        &mut self,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>>;
+}
+
+impl VisionIo for tokio_rustls::client::TlsStream<TlsRecordStream> {
+    fn raw(&mut self) -> &mut BoxStream {
+        &mut self.get_mut().0.raw
+    }
+
+    fn poll_direct_read(
+        &mut self,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let (wire, session) = self.get_mut();
+        match session.reader().read(out.initialize_unfilled()) {
+            Ok(n) if n > 0 => {
+                out.advance(n);
+                return Poll::Ready(Ok(()));
+            }
+            Ok(_) => (),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => (),
+            Err(err) => return Poll::Ready(Err(err)),
+        }
+        Pin::new(&mut wire.raw).poll_read(cx, out)
+    }
+}
 
 /// Bounds each rustls read to one outer record so Vision can resume at the raw wire boundary.
-pub(crate) struct TlsRecordStream {
-    pub(crate) raw: BoxStream,
+struct TlsRecordStream {
+    raw: BoxStream,
     header: [u8; 5],
     header_len: usize,
     body_remaining: usize,

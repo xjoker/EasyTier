@@ -227,34 +227,37 @@ fp = "chrome"
         ))
         .unwrap()
     };
-    for (key, short_id, expected) in [
+    for (key, short_id, expected_error) in [
+        (public_key.as_str(), "0123456789abcdef", None),
+        (public_key.as_str(), "", None),
         (
-            public_key.as_str(),
-            "0123456789abcdef",
-            "REALITY is unsupported",
+            "invalid-key",
+            "",
+            Some("REALITY public key must be 32 bytes"),
         ),
-        (public_key.as_str(), "", "REALITY is unsupported"),
-        ("invalid-key", "", "REALITY public key must be 32 bytes"),
         (
             public_key.as_str(),
             "abc",
-            "REALITY short ID must be 0 to 8 bytes in hex",
+            Some("REALITY short ID must be 0 to 8 bytes in hex"),
         ),
     ] {
         let profile = config(key, short_id);
         let debug = format!("{profile:?}");
-        let Err(ProxyError::Config(message)) =
-            ProxyChain::from_config(&profile, Arc::new(TcpBaseDialer::default()))
-        else {
-            panic!("expected a REALITY configuration error");
-        };
-        assert!(message.contains(expected), "{message}");
+        let chain = ProxyChain::from_config(&profile, Arc::new(TcpBaseDialer::default()));
+        match (expected_error, chain) {
+            (None, Ok(_)) => (),
+            (Some(expected), Err(ProxyError::Config(message))) => {
+                assert!(message.contains(expected), "{message}");
+                assert!(!message.contains(key));
+                assert!(short_id.is_empty() || !message.contains(short_id));
+            }
+            _ => panic!("unexpected REALITY configuration result"),
+        }
         for value in [key, short_id]
             .into_iter()
             .filter(|value| !value.is_empty())
         {
             assert!(!debug.contains(value));
-            assert!(!message.contains(value));
         }
     }
 }
@@ -374,7 +377,10 @@ async fn run_ss2022_echo_test(cipher: Ss2022Cipher) {
     let server_task = tokio::spawn(async move {
         let (sock, _) = listener.accept().await.unwrap();
         let (target, mut stream) = srv_clone.accept(Box::new(sock)).await.unwrap();
-        assert_eq!(target, ProxyTarget::domain("ss2022.target.test", 8443).unwrap());
+        assert_eq!(
+            target,
+            ProxyTarget::domain("ss2022.target.test", 8443).unwrap()
+        );
         let mut buf = vec![0u8; 4096];
         loop {
             let n = stream.read(&mut buf).await.unwrap();
@@ -438,7 +444,10 @@ async fn ss2022_replay_and_expired_timestamp_rejection() {
     let raw1 = TcpStream::connect(server_addr).await.unwrap();
     let _s1 = c1.connect(Box::new(raw1), &target).await.unwrap();
     let (listener, res1) = accept1.await.unwrap();
-    assert!(res1.is_ok(), "first connection with fresh salt must succeed");
+    assert!(
+        res1.is_ok(),
+        "first connection with fresh salt must succeed"
+    );
 
     // 2. Replayed salt must be rejected with ReplayDetected (after drain)
     let srv2 = server.clone();
@@ -718,7 +727,10 @@ async fn two_hop_proxy_chain_socks5h_to_ss2022_to_target() {
         .expect("2-hop chain connect");
 
     assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(socks_rx.recv().await.unwrap(), ProxyTarget::SocketAddr(ss_addr));
+    assert_eq!(
+        socks_rx.recv().await.unwrap(),
+        ProxyTarget::SocketAddr(ss_addr)
+    );
 
     let msg = b"end-to-end through socks5h -> ss2022 -> echo target!";
     tunnel.write_all(msg).await.unwrap();
