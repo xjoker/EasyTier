@@ -12,11 +12,14 @@ use super::{
     LinkKey, LinkMonitor,
     capacity::{CapacityFilter, CapacitySample, CapacitySource},
     config::{LinkMonitorConfig, PROBE_HARD_CAP_BYTES},
-    damper::{AdvertDamper, AdvertReason},
+    damper::{AdvertDamper, AdvertReason, AdvertSample, Degradation},
     history::Observation,
     probe::{PROBE_CONTROL_BYTES, ProbeCandidate, ProbeOutcome, ProbeResponder, ProbeVerdict},
 };
-use crate::peers::path::cost::{EffectiveCost, EffectiveCostInput, TrafficClass};
+use crate::peers::path::{
+    cost::{EffectiveCost, EffectiveCostInput, TrafficClass},
+    fsm::PathState,
+};
 
 const NEIGHBORS: u32 = 250;
 const SIM_SECS: u64 = 3600;
@@ -53,6 +56,7 @@ struct Report {
     probe_bytes: u64,
     max_concurrent: u32,
     adverts: u64,
+    expedited_adverts: u64,
     noise_only_extra_adverts: u64,
     min_advert_gap: Option<Duration>,
     max_stock_requests: u32,
@@ -150,23 +154,40 @@ fn simulate(bulk_flow: bool, seed: u64) -> Report {
             };
             let noise = rng.gen_range(-0.06..0.06);
             let rtt = base * (1.0 + noise);
+            let blip = sec >= 60 && (sec + n.phase_secs) % 60 == 0;
+            let loss = if blip { 0.10 } else { 0.0 };
             let capacity = n.capacity.estimate(now);
             let cost = EffectiveCost::compute(EffectiveCostInput {
                 rtt_p50_ms: rtt,
                 rtt_p95_ms: rtt * 1.05,
                 // The tracker's baseline follows a sustained level shift.
                 baseline_rtt_ms: base,
+                loss_rate: loss,
                 capacity_bps: capacity.map(|c| c.conservative_bps()),
                 reference_bytes: model.reference_bytes(TrafficClass::Latency),
                 assumed_capacity_bps: model.assumed_capacity_bps,
                 ..Default::default()
             });
-            // The capacity term moves only when a probe lands, which is a real change;
-            // everything else here is +-6% measurement noise.
+            let sample = AdvertSample {
+                cost: cost.total,
+                state: if blip {
+                    PathState::Degraded
+                } else {
+                    PathState::Healthy
+                },
+                degradation: Some(if blip {
+                    Degradation::Severe
+                } else {
+                    Degradation::Ordinary
+                }),
+            };
             if let Some(change) =
                 n.damper
-                    .observe(&damper_cfg, now, cost.total, false, rng.r#gen::<f64>())
+                    .observe_with_expedite(&damper_cfg, now, sample, rng.r#gen::<f64>(), || {
+                        monitor.reserve_expedited_advert(now)
+                    })
             {
+                report.expedited_adverts += u64::from(change.reason == AdvertReason::Expedited);
                 n.advert_times.push((now, change.reason));
                 monitor.record_advert(n.link, now, change);
             }
@@ -177,7 +198,7 @@ fn simulate(bulk_flow: bool, seed: u64) -> Report {
                     rtt_p50_ms: rtt,
                     rtt_p95_ms: rtt * 1.05,
                     jitter_ms: rtt * 0.02,
-                    loss_rate: 0.0,
+                    loss_rate: loss,
                     capacity_bps: capacity.map(|c| c.bps),
                     confidence: capacity.map(|c| c.confidence).unwrap_or(0.0),
                     source: capacity.map(|c| c.source),
@@ -273,37 +294,51 @@ fn storm_250_neighbors_one_hour_no_bulk_flow_sends_zero_probes() {
     println!("storm sim (no bulk flow): {r:?}");
     assert_eq!(r.probes_started, 0);
     assert_eq!(r.probe_bytes, 0);
+    assert_eq!(r.expedited_adverts, 0);
     assert_eq!(
         r.noise_only_extra_adverts, 0,
         "noise caused re-advertisements"
     );
     assert!(r.adverts > NEIGHBORS as u64 + NEIGHBORS as u64 / 10);
+    assert!(r.adverts <= u64::from(NEIGHBORS) + 100);
     assert!(r.min_advert_gap.unwrap() < Duration::from_secs(60));
 }
 
 #[test]
 fn storm_250_neighbors_with_simultaneous_degradation_limits_expedited_adverts() {
-    let now = Instant::now();
-    let monitor = LinkMonitor::new(LinkMonitorConfig::default(), now);
-    let cfg = monitor.damper_config();
-    let mut neighbors = vec![AdvertDamper::default(); NEIGHBORS as usize];
-    for damper in &mut neighbors {
-        damper.observe(&cfg, now, 20.0, false, 0.0).unwrap();
-    }
-
-    let mut expedited = 0;
-    for second in 1..=10 {
-        let now = now + Duration::from_secs(second);
+    for (degradation, first_advert) in [(Degradation::Severe, 2), (Degradation::Confirmed, 1)] {
+        let now = Instant::now();
+        let monitor = LinkMonitor::new(LinkMonitorConfig::default(), now);
+        let cfg = monitor.damper_config();
+        let mut neighbors = vec![AdvertDamper::default(); NEIGHBORS as usize];
         for damper in &mut neighbors {
-            let change = damper.observe_with_expedite(&cfg, now, 300.0, false, 0.0, || {
-                monitor.reserve_expedited_advert(now)
-            });
-            if let Some(change) = change {
-                assert_eq!(change.reason, AdvertReason::Expedited);
-                expedited += 1;
-            }
+            damper.observe(&cfg, now, 20.0, false, 0.0).unwrap();
         }
-        assert_eq!(expedited, 4 + second - 1);
+
+        let sample = AdvertSample {
+            cost: 300.0,
+            state: PathState::Degraded,
+            degradation: Some(degradation),
+        };
+        let mut expedited = 0;
+        for second in 1..=10 {
+            let now = now + Duration::from_secs(second);
+            for damper in &mut neighbors {
+                let change = damper.observe_with_expedite(&cfg, now, sample, 0.0, || {
+                    monitor.reserve_expedited_advert(now)
+                });
+                if let Some(change) = change {
+                    assert_eq!(change.reason, AdvertReason::Expedited);
+                    expedited += 1;
+                }
+            }
+            let expected = if second < first_advert {
+                0
+            } else {
+                4 + second - first_advert
+            };
+            assert_eq!(expedited, expected);
+        }
     }
 }
 
@@ -315,6 +350,8 @@ fn storm_250_neighbors_one_hour_with_bulk_flows_stays_in_budget() {
     let bucket_bound = PROBE_HARD_CAP_BYTES + cfg.probe_rate_bytes_per_sec * SIM_SECS;
     assert!(r.probe_bytes <= bucket_bound);
     assert!(r.probe_bytes > 0, "eligible links should be probed");
+    assert_eq!(r.expedited_adverts, 0);
+    assert!(r.adverts <= u64::from(NEIGHBORS) + 200);
     // 63 eligible links, 13 of them stock. Each answering link is probed at most once per
     // capacity_max_age (1800 s), so at most twice in one hour, 128 KiB per probe.
     assert_eq!(r.eligible_fork_links, 50);

@@ -3792,11 +3792,9 @@ pub(crate) async fn send_msg_internal(
     let msg_len = msg.batch_buf_len() as u64;
     let packet_count = msg.batch_len() as u64;
     let is_local_origin = from_peer_id == peers.my_peer_id();
+    let path_quality = crate::peers::path::PathQualityRegistry::global();
     let link_eval = (!p2p_only)
-        .then(|| {
-            crate::peers::path::PathQualityRegistry::global()
-                .evaluate_link(peers.my_peer_id(), dst_peer_id)
-        })
+        .then(|| path_quality.evaluate_link(peers.my_peer_id(), dst_peer_id))
         .flatten();
     let direct_path_warning = link_eval.is_some_and(|eval| {
         !matches!(eval.state, crate::peers::path::fsm::PathState::Healthy)
@@ -3808,7 +3806,9 @@ pub(crate) async fn send_msg_internal(
         // so switching to a 2-hop relay never stalls an active flow on Noise_IK.
         let _ = relay_peer_map.warm_session(dst_peer_id, NextHopPolicy::LeastCost);
     }
-    let direct_path_degraded = !is_latency_first && direct_path_warning;
+    let direct_path_degraded = !is_latency_first
+        && (direct_path_warning
+            || (!p2p_only && path_quality.holding_link_recovery(peers.my_peer_id(), dst_peer_id)));
     let effective_policy = if direct_path_degraded {
         NextHopPolicy::LeastCost
     } else {

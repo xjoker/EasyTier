@@ -12,7 +12,7 @@ use std::{
         OnceLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use dashmap::DashMap;
@@ -21,17 +21,20 @@ use crate::{config::PeerId, peers::conn::peer_conn::PeerConnId};
 
 use self::{
     cost::{
-        ACTIVE_LOAD_GOODPUT_THRESHOLD_BPS, ClassCosts, CostModel, EffectiveCost, TrafficClass,
-        TransportKind,
+        ACTIVE_LOAD_GOODPUT_THRESHOLD_BPS, CAR_GOODPUT_CEILING_BPS, ClassCosts, CostModel,
+        EffectiveCost, TrafficClass, TransportKind,
     },
     fsm::{PathFsm, PathFsmConfig, PathState},
     link_monitor::{
         LinkMonitor,
         capacity::{CapacityEstimate, CapacitySample},
-        damper::AdvertDamper,
+        damper::{AdvertDamper, AdvertSample, Degradation},
         transport::{TransportDelta, TransportReading},
     },
-    quality::{PathQualitySnapshot, PathQualityTracker, PingTelemetryTail, UdpQosMicroTrainResult},
+    quality::{
+        PathQualitySnapshot, PathQualityTracker, PingTelemetryTail, QualitySample,
+        UdpQosMicroTrainResult,
+    },
 };
 use crate::tunnel::TransportSample;
 
@@ -65,7 +68,9 @@ impl TrackedPath {
         if let Some(loss) = self.transport_loss {
             snapshot.fast_5s.loss_rate = snapshot.fast_5s.loss_rate.max(loss);
         }
-        if self.transport == TransportKind::Udp && snapshot.is_active_car_throttled() {
+        if (self.transport == TransportKind::Udp && snapshot.is_active_car_throttled())
+            || snapshot.is_goodput_cliff(snapshot.fast_5s.delivered_goodput_bps)
+        {
             snapshot.qos_throttled = true;
         }
         snapshot
@@ -75,8 +80,17 @@ impl TrackedPath {
         let snapshot = self.quality_snapshot(now);
         let state = self.fsm.state();
         let model = CostModel::current();
+        let mut scoring = snapshot;
+        if self.outbound_data_rate.is_some_and(|(_, bps)| bps == 0.0)
+            && snapshot.consecutive_probe_losses == 0
+            && self.transport_loss.is_none()
+        {
+            // Sparse keepalive and control packets are a reachability signal.
+            scoring.fast_5s.loss_rate = 0.0;
+            scoring.medium_60s.loss_rate = 0.0;
+        }
         let cost = EffectiveCost::from_snapshot_for_class(
-            &snapshot,
+            &scoring,
             state,
             self.transport,
             &model,
@@ -86,7 +100,7 @@ impl TrackedPath {
             snapshot,
             state,
             cost,
-            class_costs: EffectiveCost::class_costs(&snapshot, state, self.transport, &model),
+            class_costs: EffectiveCost::class_costs(&scoring, state, self.transport, &model),
             transport: self.transport,
             transport_loss: self.transport_loss,
         }
@@ -107,6 +121,43 @@ pub struct PathEvaluation {
 }
 
 impl PathEvaluation {
+    fn degradation(&self, sample: QualitySample) -> Degradation {
+        let loss = sample.loss_rate.max(self.transport_loss.unwrap_or(0.0));
+        let recent_loss = self.snapshot.fast_5s.loss_rate;
+        let baseline = self.snapshot.baseline_rtt_ms;
+        let inflated = baseline > 0.0 && sample.rtt_ms.is_some_and(|rtt| rtt > baseline * 1.25);
+        let pressured = (loss > 0.005 && recent_loss > 0.005) || inflated;
+        let slow_delivery = self.snapshot.qos_throttled
+            && pressured
+            && sample.goodput_bps.is_some_and(|bps| {
+                self.snapshot.is_goodput_cliff(bps)
+                    || (self.transport == TransportKind::Udp
+                        && (ACTIVE_LOAD_GOODPUT_THRESHOLD_BPS..CAR_GOODPUT_CEILING_BPS)
+                            .contains(&bps))
+            });
+
+        let severe_loss = loss >= 0.05 && recent_loss >= 0.05;
+        let confirmed_data_loss = sample.dropped_packets >= 2
+            && sample
+                .goodput_bps
+                .is_some_and(|bps| bps >= ACTIVE_LOAD_GOODPUT_THRESHOLD_BPS)
+            && (severe_loss || slow_delivery);
+        if self.state.is_unusable() || confirmed_data_loss {
+            Degradation::Confirmed
+        } else if severe_loss || slow_delivery || self.snapshot.consecutive_probe_losses >= 3 {
+            Degradation::Severe
+        } else if self.state == PathState::Degraded
+            && ((loss >= 0.02 && recent_loss >= 0.02)
+                || (inflated && self.snapshot.rtt_inflation_ratio() >= 2.5)
+                || (sample.lost && self.snapshot.consecutive_probe_losses >= 2)
+                || self.snapshot.mtu_blackhole)
+        {
+            Degradation::Degraded
+        } else {
+            Degradation::Ordinary
+        }
+    }
+
     pub fn has_signal(&self) -> bool {
         self.snapshot.effective_rtt_p50_ms() > 0.0
             || self.snapshot.effective_loss_rate() > 0.0
@@ -168,24 +219,14 @@ impl PathQualityRegistry {
         let Some((src, dst)) = link else {
             return;
         };
-        let Some(eval) = self
+        let Some((eval, latest_sample)) = self
             .evaluate_link_at(src, dst, now)
-            .filter(PathEvaluation::has_signal)
+            .filter(|(eval, _)| eval.has_signal())
         else {
             return;
         };
         let monitor = LinkMonitor::global();
         let cfg = monitor.damper_config();
-        let recent = eval.snapshot.fast_5s;
-        let delivery_collapsed = eval.snapshot.capacity.is_some_and(|peak| {
-            recent.delivered_goodput_bps < peak.conservative_bps() * 0.5
-                && recent.loss_rate >= 0.05
-        });
-        let severe = eval.snapshot.consecutive_probe_losses >= 3
-            || (recent.delivered_goodput_bps >= ACTIVE_LOAD_GOODPUT_THRESHOLD_BPS
-                && (delivery_collapsed
-                    || (eval.transport == TransportKind::Udp
-                        && eval.snapshot.is_active_car_throttled())));
         let change = self
             .dampers
             .entry((src, dst))
@@ -193,10 +234,15 @@ impl PathQualityRegistry {
             .observe_with_expedite(
                 &cfg,
                 now,
-                eval.cost.total,
-                eval.state.is_unusable(),
+                AdvertSample {
+                    cost: eval.cost.total,
+                    state: eval.state,
+                    degradation: latest_sample
+                        .filter(|sample| sample.at == now)
+                        .map(|sample| eval.degradation(sample)),
+                },
                 rand::random::<f64>(),
-                || severe && monitor.reserve_expedited_advert(now),
+                || monitor.reserve_expedited_advert(now),
             );
         if let Some(change) = change {
             self.version.fetch_add(1, Ordering::Release);
@@ -207,6 +253,12 @@ impl PathQualityRegistry {
     /// Damped OSPF cost currently advertised for a directed link, if it has signal.
     pub fn advertised_link_cost(&self, src: PeerId, dst: PeerId) -> Option<i32> {
         self.dampers.get(&(src, dst)).and_then(|d| d.advertised())
+    }
+
+    pub(crate) fn holding_link_recovery(&self, src: PeerId, dst: PeerId) -> bool {
+        self.dampers
+            .get(&(src, dst))
+            .is_some_and(|d| d.holding_recovery())
     }
 
     fn attach_conn_to_link(&self, conn_id: PeerConnId, link: (PeerId, PeerId)) {
@@ -448,7 +500,7 @@ impl PathQualityRegistry {
                 .get(&other)
                 .and_then(|path| path.outbound_data_rate)
                 .is_some_and(|(at, bps)| {
-                    now.saturating_duration_since(at) <= std::time::Duration::from_secs(5)
+                    now.saturating_duration_since(at) <= Duration::from_secs(5)
                         && bps >= threshold_bps
                 })
         })
@@ -548,9 +600,15 @@ impl PathQualityRegistry {
     /// to `by_link` if no connection-scoped entries exist).
     pub fn evaluate_link(&self, src: PeerId, dst: PeerId) -> Option<PathEvaluation> {
         self.evaluate_link_at(src, dst, Instant::now())
+            .map(|(eval, _)| eval)
     }
 
-    fn evaluate_link_at(&self, src: PeerId, dst: PeerId, now: Instant) -> Option<PathEvaluation> {
+    fn evaluate_link_at(
+        &self,
+        src: PeerId,
+        dst: PeerId,
+        now: Instant,
+    ) -> Option<(PathEvaluation, Option<QualitySample>)> {
         let conn_ids: Vec<PeerConnId> = self
             .link_conns
             .get(&(src, dst))
@@ -558,14 +616,15 @@ impl PathQualityRegistry {
             .unwrap_or_default();
 
         if !conn_ids.is_empty() {
-            let mut best: Option<PathEvaluation> = None;
+            let mut best: Option<(PathEvaluation, Option<QualitySample>)> = None;
             for conn_id in conn_ids {
-                let Some(eval) = self.by_conn.get(&conn_id).map(|e| e.summary(now)) else {
+                let Some(path) = self.by_conn.get(&conn_id) else {
                     continue;
                 };
+                let eval = path.summary(now);
                 best = match best {
-                    None => Some(eval),
-                    Some(cur) => {
+                    None => Some((eval, path.tracker.latest_sample())),
+                    Some((cur, sample)) => {
                         let cur_key = (
                             !cur.has_signal(),
                             cur.state.is_unusable(),
@@ -577,9 +636,9 @@ impl PathQualityRegistry {
                             eval.cost.as_selection_cost_us(),
                         );
                         if new_key < cur_key {
-                            Some(eval)
+                            Some((eval, path.tracker.latest_sample()))
                         } else {
-                            Some(cur)
+                            Some((cur, sample))
                         }
                     }
                 };
@@ -589,7 +648,9 @@ impl PathQualityRegistry {
             }
         }
 
-        self.by_link.get(&(src, dst)).map(|e| e.summary(now))
+        self.by_link
+            .get(&(src, dst))
+            .map(|path| (path.summary(now), path.tracker.latest_sample()))
     }
 
     /// Removes a directed link entry (primarily for tests / teardown).
@@ -611,6 +672,86 @@ mod tests {
 
     use super::*;
     use crate::peers::path::quality::TELEMETRY_FLAG_REMOTE_COUNTERS;
+
+    #[test]
+    fn sustained_data_loss_readvertises_while_an_isolated_loss_sample_does_not() {
+        let reg = PathQualityRegistry::default();
+        let conn = PeerConnId::new_v4();
+        let t0 = Instant::now();
+        let mut tx = 0;
+        let mut rx = 0;
+        let mut pong = |seconds, dropped: u64| {
+            tx += 100;
+            rx += 100 - dropped;
+            reg.record_conn_pong(
+                conn,
+                1,
+                2,
+                TransportKind::Udp,
+                t0 + Duration::from_secs(seconds),
+                15_000,
+                tx,
+                tx * 1_000,
+                0,
+                Some(PingTelemetryTail::new(
+                    TELEMETRY_FLAG_REMOTE_COUNTERS,
+                    0,
+                    0,
+                    rx,
+                    rx * 1_000,
+                )),
+            );
+            reg.advertised_link_cost(1, 2).unwrap()
+        };
+
+        let clean_cost = pong(0, 0);
+        assert_eq!(pong(1, 20), clean_cost);
+        assert_eq!(pong(2, 0), clean_cost);
+        assert_eq!(pong(8, 0), clean_cost);
+        assert_eq!(pong(9, 10), clean_cost);
+        assert!(pong(10, 10) > 500);
+        assert!(reg.holding_link_recovery(1, 2));
+    }
+
+    #[test]
+    fn idle_control_loss_keeps_a_relay_available_and_low_rate_payload_loss_still_counts() {
+        let reg = PathQualityRegistry::default();
+        let conn = PeerConnId::new_v4();
+        let t0 = Instant::now();
+        let mut advertised = None;
+        reg.register_conn_for_link(conn, 1, 2, TransportKind::Udp);
+        for i in 0..8 {
+            let now = t0 + Duration::from_secs(i * 10);
+            let idle = i < 5;
+            reg.record_outbound_data_rate(conn, now, if idle { 0.0 } else { 40_000.0 });
+            let eval = reg.record_conn_pong(
+                conn,
+                1,
+                2,
+                TransportKind::Udp,
+                now,
+                60_000,
+                i * 100,
+                i * 5_000,
+                0,
+                Some(PingTelemetryTail::new(
+                    TELEMETRY_FLAG_REMOTE_COUNTERS,
+                    0,
+                    0,
+                    i * 50,
+                    i * 2_500,
+                )),
+            );
+            if idle {
+                let cost = reg.advertised_link_cost(1, 2).unwrap();
+                assert_eq!(*advertised.get_or_insert(cost), cost);
+            }
+            if i > 0 {
+                assert!(eval.snapshot.effective_loss_rate() >= 0.05);
+            }
+        }
+        assert!(reg.advertised_link_cost(1, 2).unwrap() > advertised.unwrap());
+    }
 
     #[test]
     fn reconnect_cannot_reset_cost_advertisement_interval() {
@@ -842,6 +983,7 @@ mod tests {
 
         let impaired_cost = reg.advertised_link_cost(src, dst).unwrap();
         assert!(impaired_cost > 200);
+        assert!(reg.holding_link_recovery(src, dst));
 
         // 4. Sustained CAR remains degraded while keepalives can still reach the peer.
         let eval_car_2 = reg.record_conn_pong(
@@ -858,8 +1000,8 @@ mod tests {
                 TELEMETRY_FLAG_REMOTE_COUNTERS,
                 0,
                 0,
-                1_502,
-                1_876_000,
+                1_494,
+                1_866_000,
             )),
         );
         assert_eq!(eval_car_2.state, PathState::Degraded);
@@ -879,8 +1021,8 @@ mod tests {
                 TELEMETRY_FLAG_REMOTE_COUNTERS,
                 0,
                 0,
-                1_507,
-                1_876_500,
+                1_499,
+                1_866_500,
             )),
         );
         assert!(!eval_idle.snapshot.qos_throttled);

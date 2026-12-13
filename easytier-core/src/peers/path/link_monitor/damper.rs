@@ -12,7 +12,13 @@
 
 use std::time::{Duration, Instant};
 
+use super::super::fsm::PathState;
 use super::config::LinkMonitorConfig;
+
+const EXPEDITED_COOLDOWN: Duration = Duration::from_secs(5);
+const MAX_DEGRADATION_SAMPLE_GAP: Duration = Duration::from_secs(10);
+const DEGRADED_COST_DELTA_MS: f64 = 50.0;
+const DEGRADED_COST_RATIO: f64 = 1.5;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DamperConfig {
@@ -81,6 +87,21 @@ pub struct AdvertChange {
     pub reason: AdvertReason,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::peers::path) enum Degradation {
+    Ordinary,
+    Degraded,
+    Severe,
+    Confirmed,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(in crate::peers::path) struct AdvertSample {
+    pub cost: f64,
+    pub state: PathState,
+    pub degradation: Option<Degradation>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct AdvertDamper {
     advertised: Option<i32>,
@@ -92,6 +113,8 @@ pub struct AdvertDamper {
     streak: Option<(i8, u32)>,
     next_allowed_at: Option<Instant>,
     next_expedited_at: Option<Instant>,
+    last_degradation: Option<(Instant, bool)>,
+    holding_recovery: bool,
     detached: bool,
 }
 
@@ -100,13 +123,20 @@ impl AdvertDamper {
         if self.detached { None } else { self.advertised }
     }
 
+    pub(in crate::peers::path) fn holding_recovery(&self) -> bool {
+        self.holding_recovery && !self.detached
+    }
+
     pub(in crate::peers::path) fn detach(&mut self) {
         self.detached = true;
         self.streak = None;
+        self.last_degradation = None;
     }
 
     pub(in crate::peers::path) fn expired(&self, now: Instant) -> bool {
-        self.detached && self.next_allowed_at.is_none_or(|at| now >= at)
+        self.detached
+            && self.next_allowed_at.is_none_or(|at| now >= at)
+            && self.next_expedited_at.is_none_or(|at| now >= at)
     }
 
     /// Feeds one raw cost sample. `jitter` is uniform in `[0, 1)`.
@@ -118,38 +148,79 @@ impl AdvertDamper {
         unusable: bool,
         jitter: f64,
     ) -> Option<AdvertChange> {
-        self.observe_with_expedite(cfg, now, raw_cost, unusable, jitter, || false)
+        let state = if unusable {
+            PathState::Failed
+        } else {
+            PathState::Healthy
+        };
+        self.observe_with_expedite(
+            cfg,
+            now,
+            AdvertSample {
+                cost: raw_cost,
+                state,
+                degradation: None,
+            },
+            jitter,
+            || false,
+        )
     }
 
-    /// Reserve an expedited advertisement only when a worsening cost would
-    /// otherwise have to wait. Each link can use this path once per hold interval.
     pub(in crate::peers::path) fn observe_with_expedite(
         &mut self,
         cfg: &DamperConfig,
         now: Instant,
-        raw_cost: f64,
-        unusable: bool,
+        sample: AdvertSample,
         jitter: f64,
         reserve_expedited: impl FnOnce() -> bool,
     ) -> Option<AdvertChange> {
+        let AdvertSample {
+            cost: raw_cost,
+            state,
+            degradation,
+        } = sample;
         if !raw_cost.is_finite() {
             return None;
         }
         self.detached = false;
+        let unusable = state.is_unusable();
         let target = cfg.quantize(raw_cost);
+        let reference = self.reference.max(1.0);
+        let significant = self.advertised.is_some_and(|adv| target != adv)
+            && (raw_cost - reference).abs() >= cfg.min_delta_ms
+            && (raw_cost.max(1.0) / reference).ln().abs() >= cfg.bucket_ratio.ln_1p();
+        let worsening = significant && raw_cost > reference;
+        let mut confirmed = false;
+        if let Some(degradation) = degradation
+            && self.last_degradation.is_none_or(|(at, _)| now > at)
+        {
+            let severe = worsening
+                && match degradation {
+                    Degradation::Ordinary => false,
+                    Degradation::Severe | Degradation::Confirmed => true,
+                    Degradation::Degraded => {
+                        raw_cost - reference >= DEGRADED_COST_DELTA_MS
+                            && raw_cost >= reference * DEGRADED_COST_RATIO
+                    }
+                };
+            confirmed = severe
+                && (degradation == Degradation::Confirmed
+                    || self.last_degradation.is_some_and(|(at, severe)| {
+                        severe && now - at <= MAX_DEGRADATION_SAMPLE_GAP
+                    }));
+            self.last_degradation = Some((now, severe));
+        }
 
         let reason = match self.advertised {
             None => AdvertReason::Initial,
-            Some(adv) => {
-                let reference = self.reference.max(1.0);
-                let significant = target != adv
-                    && (raw_cost - reference).abs() >= cfg.min_delta_ms
-                    && (raw_cost.max(1.0) / reference).ln().abs() >= cfg.bucket_ratio.ln_1p();
-                if !significant {
+            Some(_) => {
+                if !significant
+                    || (!worsening && self.holding_recovery && state != PathState::Healthy)
+                {
                     self.streak = None;
                     return None;
                 }
-                let dir: i8 = if raw_cost > reference { 1 } else { -1 };
+                let dir: i8 = if worsening { 1 } else { -1 };
                 let count = match self.streak {
                     Some((d, n)) if d == dir => n.saturating_add(1),
                     _ => 1,
@@ -162,7 +233,7 @@ impl AdvertDamper {
                     } else {
                         AdvertReason::Sustained
                     }
-                } else if dir > 0
+                } else if confirmed
                     && self.next_expedited_at.is_none_or(|t| now >= t)
                     && reserve_expedited()
                 {
@@ -182,12 +253,14 @@ impl AdvertDamper {
         self.unusable = unusable;
         self.reference = raw_cost;
         self.streak = None;
+        self.last_degradation = None;
         let hold = cfg
             .min_interval
             .mul_f64(1.0 + cfg.jitter_ratio * jitter.clamp(0.0, 1.0));
         self.next_allowed_at = Some(now + hold);
+        self.holding_recovery = worsening && (confirmed || self.holding_recovery || unusable);
         if reason == AdvertReason::Expedited {
-            self.next_expedited_at = self.next_allowed_at;
+            self.next_expedited_at = Some(now + EXPEDITED_COOLDOWN);
         }
         Some(change)
     }
@@ -260,6 +333,61 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn emergency_needs_two_fresh_samples_and_holds_recovery() {
+        let c = cfg();
+        let t0 = Instant::now();
+        let mut d = AdvertDamper::default();
+        d.observe(&c, t0, 20.0, false, 0.0).unwrap();
+        let mut observe = |secs, cost, state, degradation| {
+            d.observe_with_expedite(
+                &c,
+                t0 + Duration::from_secs(secs),
+                AdvertSample {
+                    cost,
+                    state,
+                    degradation,
+                },
+                0.0,
+                || true,
+            )
+        };
+        let severe = Some(Degradation::Severe);
+        let clean = Some(Degradation::Ordinary);
+        assert_eq!(observe(1, 300.0, PathState::Degraded, severe), None);
+        assert_eq!(observe(1, 300.0, PathState::Degraded, severe), None);
+        assert_eq!(observe(2, 300.0, PathState::Degraded, None), None);
+        assert_eq!(observe(3, 20.0, PathState::Healthy, clean), None);
+        assert_eq!(observe(4, 300.0, PathState::Degraded, severe), None);
+        assert_eq!(
+            observe(5, 300.0, PathState::Degraded, severe)
+                .unwrap()
+                .reason,
+            AdvertReason::Expedited,
+        );
+        assert_eq!(observe(6, 800.0, PathState::Degraded, severe), None);
+        assert_eq!(observe(7, 800.0, PathState::Degraded, severe), None);
+        assert_eq!(
+            observe(10, 800.0, PathState::Degraded, severe)
+                .unwrap()
+                .reason,
+            AdvertReason::Expedited,
+        );
+        for secs in [37, 38, 39] {
+            assert_eq!(observe(secs, 20.0, PathState::Healthy, clean), None);
+        }
+        for secs in [40, 41, 42] {
+            assert_eq!(observe(secs, 20.0, PathState::Degraded, clean), None);
+        }
+        assert_eq!(observe(43, 20.0, PathState::Healthy, clean), None);
+        assert_eq!(observe(44, 20.0, PathState::Healthy, clean), None);
+        assert_eq!(
+            observe(45, 20.0, PathState::Healthy, clean).unwrap().reason,
+            AdvertReason::Sustained,
+        );
+        assert!(!d.holding_recovery());
     }
 
     #[test]

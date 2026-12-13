@@ -116,7 +116,9 @@ def scenarios() -> list[Scenario]:
 
     direct = COMBOS["LH"]
     relay = replace(COMBOS["HH"], mbps=100)
-    paths = candidates(direct, relay, COMBOS["HL"])
+    # Keep an observable cost difference before either relay has carried data.
+    backup = replace(COMBOS["HL"], rtt_ms=240)
+    paths = candidates(direct, relay, backup)
     cases.extend([
         Scenario("dynamic-rate2", paths, replace(direct, mbps=2)),
         Scenario("dynamic-loss10", paths, replace(direct, loss_pct=10)),
@@ -203,6 +205,7 @@ class Topology:
                 listeners=listeners[node], peers=peers[node],
                 flags={
                     "latency_first": True,
+                    "bind_device": False,
                     "disable_p2p": True,
                     "disable_udp_hole_punching": True,
                     "disable_tcp_hole_punching": True,
@@ -312,11 +315,12 @@ class Topology:
             "received": len(rtts), "loss_pct": (count - len(rtts)) * 100 / count,
         }
 
-    def iperf(self, streams: int, seconds: int) -> dict:
+    def iperf(self, streams: int, seconds: int, *, rate_mbps: int | None = None) -> dict:
+        pacing = ["-b", f"{rate_mbps}M"] if rate_mbps is not None else []
         result = self.env.exec(self.nodes["src"], [
             "timeout", "-k", "1s", f"{seconds + 20}s",
             "iperf3", "-c", VPN_IP["dst"], "-M", str(MSS), "-C", "reno", "-P", str(streams),
-            "-t", str(seconds), "-J", "--connect-timeout", "5000", "--snd-timeout", "12000",
+            *pacing, "-t", str(seconds), "-J", "--connect-timeout", "5000", "--snd-timeout", "12000",
         ], check=False, timeout=seconds + 25)
         try:
             data = json.loads(result.stdout)
@@ -394,7 +398,8 @@ def dynamic(topology: Topology, scenario: Scenario, window: int) -> dict:
     results = {}
     previous = None
     with ThreadPoolExecutor(max_workers=1) as pool:
-        traffic = pool.submit(topology.iperf, 4, 2 * window + 14)
+        # Keep the offered load below the healthy relay's capacity during failover.
+        traffic = pool.submit(topology.iperf, 4, 2 * window + 14, rate_mbps=8)
         while_running = time.monotonic()
         for phase, path, duration in phases:
             if phase != "baseline":
@@ -451,6 +456,9 @@ def variant_run(variant: str, bin_dir: Path, scenario: Scenario, args, expected:
         result = measure(topology, 5 if args.quick else 10, expected)
         event = None
         if scenario.degraded_direct:
+            env.reset_topology()
+            topology = Topology(env, scenario.paths, bin_dir)
+            topology.ready(settle=3 if args.quick else 8)
             print(f"  {variant} degrading and restoring direct link", flush=True)
             event = dynamic(topology, scenario, 25 if args.quick else 60)
         print(f"  {variant} sampling idle route for {IDLE_SECONDS}s", flush=True)
