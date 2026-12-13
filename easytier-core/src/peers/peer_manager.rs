@@ -772,6 +772,7 @@ pub struct PeerManagerCore {
     encryptor: Arc<dyn Encryptor + 'static>,
     data_compress_algo: CompressorAlgo,
     exit_nodes: Arc<RwLock<Vec<IpAddr>>>,
+    cat_proxy: Arc<arc_swap::ArcSwapOption<crate::cat_proxy::CatProxyRuntime>>,
     acl_filter: Arc<AclFilter>,
     context: Arc<CorePeerContext>,
     runtime_config: CoreRuntimeConfigStore,
@@ -1105,6 +1106,7 @@ impl PeerManagerCore {
             recent_traffic.clone(),
         );
         let route = route_algo_inst.route_arc();
+        let cat_proxy = Arc::new(arc_swap::ArcSwapOption::empty());
         let outbound_packet_router = PeerOutboundPacketRouter::new(
             my_peer_id,
             context.clone(),
@@ -1116,6 +1118,7 @@ impl PeerManagerCore {
             encryptor.clone(),
             data_compress_algo,
             exit_nodes.clone(),
+            cat_proxy.clone(),
             recent_traffic.clone(),
             traffic_metrics.clone(),
             acl_filter.clone(),
@@ -1147,6 +1150,7 @@ impl PeerManagerCore {
             encryptor,
             data_compress_algo,
             exit_nodes,
+            cat_proxy,
             acl_filter,
             runtime_config: core_context.runtime_config_store(),
             runtime_config_update: Mutex::new(()),
@@ -1804,6 +1808,14 @@ impl PeerManagerCore {
         self.outbound_packet_router
             .send_msg_for_proxy(msg, dst_peer_id)
             .await
+    }
+
+    pub fn set_cat_proxy(&self, runtime: Option<Arc<crate::cat_proxy::CatProxyRuntime>>) {
+        self.cat_proxy.store(runtime);
+    }
+
+    pub fn cat_proxy(&self) -> Option<Arc<crate::cat_proxy::CatProxyRuntime>> {
+        self.cat_proxy.load_full()
     }
 
     pub async fn get_msg_dst_peer(&self, addr: &IpAddr) -> (Vec<PeerId>, bool) {
@@ -2526,17 +2538,16 @@ struct ExitFlowBinding {
 
 #[derive(Default)]
 pub(crate) struct ExitFlowBindings {
-    hash: std::collections::hash_map::RandomState,
-    buckets: std::collections::HashMap<usize, ExitFlowBinding>,
+    entries: std::collections::HashMap<crate::packet::FlowKey, ExitFlowBinding>,
 }
 
 impl ExitFlowBindings {
-    pub const BUCKETS: usize = 4096;
+    pub const MAX_ENTRIES: usize = 8192;
     pub const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
-    fn bucket(&self, key: crate::packet::FlowKey) -> usize {
-        use std::hash::BuildHasher;
-        self.hash.hash_one(key) as usize % Self::BUCKETS
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
     }
 
     pub fn get_active(
@@ -2544,19 +2555,40 @@ impl ExitFlowBindings {
         key: crate::packet::FlowKey,
         now: std::time::Instant,
     ) -> Option<PeerId> {
-        let bucket = self.bucket(key);
-        let binding = self.buckets.get_mut(&bucket)?;
-        if now.saturating_duration_since(binding.last_active) < Self::IDLE_TIMEOUT {
-            Some(binding.peer_id)
-        } else {
-            None
+        let is_active = self
+            .entries
+            .get(&key)
+            .map(|binding| now.saturating_duration_since(binding.last_active) < Self::IDLE_TIMEOUT);
+        match is_active {
+            Some(true) => self.entries.get(&key).map(|binding| binding.peer_id),
+            Some(false) => {
+                self.entries.remove(&key);
+                None
+            }
+            None => None,
         }
     }
 
+    pub fn remove(&mut self, key: crate::packet::FlowKey) -> Option<PeerId> {
+        self.entries.remove(&key).map(|binding| binding.peer_id)
+    }
+
     pub fn touch(&mut self, key: crate::packet::FlowKey, peer_id: PeerId, now: std::time::Instant) {
-        let bucket = self.bucket(key);
-        self.buckets.insert(
-            bucket,
+        if !self.entries.contains_key(&key) && self.entries.len() >= Self::MAX_ENTRIES {
+            self.entries
+                .retain(|_, b| now.saturating_duration_since(b.last_active) < Self::IDLE_TIMEOUT);
+            if self.entries.len() >= Self::MAX_ENTRIES
+                && let Some(oldest_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, b)| b.last_active)
+                    .map(|(k, _)| *k)
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.entries.insert(
+            key,
             ExitFlowBinding {
                 peer_id,
                 last_active: now,
@@ -2580,6 +2612,9 @@ pub(crate) fn select_sticky_exit_peer(
     now: std::time::Instant,
 ) -> Option<PeerId> {
     if candidates.is_empty() {
+        if let Some(key) = flow_key {
+            bindings.remove(key);
+        }
         return None;
     }
 
@@ -2588,10 +2623,16 @@ pub(crate) fn select_sticky_exit_peer(
 
     if let Some(key) = flow_key
         && let Some(bound_peer) = bindings.get_active(key, now)
-        && candidates.iter().filter(eligible).any(|c| c.peer_id == bound_peer)
     {
-        bindings.touch(key, bound_peer, now);
-        return Some(bound_peer);
+        if candidates
+            .iter()
+            .filter(eligible)
+            .any(|c| c.peer_id == bound_peer)
+        {
+            bindings.touch(key, bound_peer, now);
+            return Some(bound_peer);
+        }
+        bindings.remove(key);
     }
 
     let chosen = candidates
@@ -2618,6 +2659,7 @@ pub(crate) struct PeerOutboundPacketRouter {
     encryptor: Arc<dyn Encryptor>,
     data_compress_algo: CompressorAlgo,
     exit_nodes: Arc<RwLock<Vec<IpAddr>>>,
+    cat_proxy: Arc<arc_swap::ArcSwapOption<crate::cat_proxy::CatProxyRuntime>>,
     exit_flow_bindings: parking_lot::Mutex<ExitFlowBindings>,
     recent_traffic: RecentTrafficTracker,
     traffic_metrics: Arc<TrafficMetricRecorder>,
@@ -2639,6 +2681,7 @@ impl PeerOutboundPacketRouter {
         encryptor: Arc<dyn Encryptor>,
         data_compress_algo: CompressorAlgo,
         exit_nodes: Arc<RwLock<Vec<IpAddr>>>,
+        cat_proxy: Arc<arc_swap::ArcSwapOption<crate::cat_proxy::CatProxyRuntime>>,
         recent_traffic: RecentTrafficTracker,
         traffic_metrics: Arc<TrafficMetricRecorder>,
         acl_filter: Arc<AclFilter>,
@@ -2661,6 +2704,7 @@ impl PeerOutboundPacketRouter {
             encryptor,
             data_compress_algo,
             exit_nodes,
+            cat_proxy,
             exit_flow_bindings: parking_lot::Mutex::new(ExitFlowBindings::default()),
             recent_traffic,
             traffic_metrics,
@@ -2927,6 +2971,22 @@ impl PeerOutboundPacketRouter {
         select_sticky_exit_peer(&candidates, flow_key, &mut bindings, std::time::Instant::now())
     }
 
+    async fn select_exit_peer_from_ipv4_list(
+        &self,
+        exit_ips: &[Ipv4Addr],
+        flow_key: Option<crate::packet::FlowKey>,
+    ) -> Option<PeerId> {
+        let mut candidate_peers = Vec::new();
+        for exit_ip in exit_ips {
+            if let Some(peer_id) = self.peers.get_peer_id_by_ipv4(exit_ip).await
+                && !candidate_peers.contains(&peer_id)
+            {
+                candidate_peers.push(peer_id);
+            }
+        }
+        self.select_best_exit_peer(candidate_peers, flow_key).await
+    }
+
     pub async fn get_msg_dst_peer_ipv4(&self, ipv4_addr: &Ipv4Addr) -> (Vec<PeerId>, bool) {
         self.get_msg_dst_peer_ipv4_for_flow(ipv4_addr, None).await
     }
@@ -2938,6 +2998,7 @@ impl PeerOutboundPacketRouter {
     ) -> (Vec<PeerId>, bool) {
         let mut is_exit_node = false;
         let mut dst_peers = vec![];
+        let cat_proxy = self.cat_proxy.load_full();
         if self.is_all_peers_broadcast_ipv4(ipv4_addr) {
             dst_peers.extend(Self::select_ipv4_broadcast_peers(
                 &self.peers.list_route_infos().await,
@@ -2949,23 +3010,50 @@ impl PeerOutboundPacketRouter {
             .context
             .is_ip_in_same_network(&std::net::IpAddr::V4(*ipv4_addr))
         {
-            let mut candidate_peers = Vec::new();
-            for exit_node in self.exit_nodes.read().await.iter() {
-                let IpAddr::V4(exit_node) = exit_node else {
-                    continue;
-                };
-                if let Some(peer_id) = self.peers.get_peer_id_by_ipv4(exit_node).await
-                    && !candidate_peers.contains(&peer_id)
+            if let Some(cat_proxy) = cat_proxy.as_ref() {
+                if let crate::cat_proxy::CatProxyIpv4Action::ExitNodes {
+                    nodes,
+                    fail_action,
+                    ..
+                } = cat_proxy.resolve_ipv4(*ipv4_addr)
                 {
-                    candidate_peers.push(peer_id);
+                    let mut best = self.select_exit_peer_from_ipv4_list(&nodes, flow_key).await;
+                    if best.is_none()
+                        && fail_action == crate::cat_proxy::config::FailAction::Default
+                    {
+                        best = self
+                            .select_exit_peer_from_ipv4_list(
+                                cat_proxy.default_exit_nodes(),
+                                flow_key,
+                            )
+                            .await;
+                    }
+                    if let Some(best_peer) = best {
+                        dst_peers.push(best_peer);
+                        is_exit_node = true;
+                    }
                 }
-            }
-            if let Some(best_peer) = self.select_best_exit_peer(candidate_peers, flow_key).await {
-                dst_peers.push(best_peer);
-                is_exit_node = true;
+            } else {
+                let mut candidate_peers = Vec::new();
+                for exit_node in self.exit_nodes.read().await.iter() {
+                    let IpAddr::V4(exit_node) = exit_node else {
+                        continue;
+                    };
+                    if let Some(peer_id) = self.peers.get_peer_id_by_ipv4(exit_node).await
+                        && !candidate_peers.contains(&peer_id)
+                    {
+                        candidate_peers.push(peer_id);
+                    }
+                }
+                if let Some(best_peer) = self.select_best_exit_peer(candidate_peers, flow_key).await
+                {
+                    dst_peers.push(best_peer);
+                    is_exit_node = true;
+                }
             }
         }
         if self.host_routing.local_exit_node_fallback
+            && cat_proxy.is_none()
             && dst_peers.is_empty()
             && !self
                 .context
@@ -4820,6 +4908,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cat_proxy_disables_local_exit_node_fallback_and_leaks_zero_wan_packets() {
+        let external_ipv4 = Ipv4Addr::new(203, 0, 113, 42);
+        let mut runtime = portable_runtime_config("portable-net");
+        runtime.host_routing.local_exit_node_fallback = true;
+        let core = build_portable_for_test(runtime).unwrap();
+
+        // With cat_proxy disabled (None), local_exit_node_fallback behaves identically to stock.
+        assert_eq!(
+            core.get_msg_dst_peer_ipv4(&external_ipv4).await,
+            (vec![core.my_peer_id()], true)
+        );
+
+        // Enable cat_proxy with an `ai` exit group whose exit node is unreachable/down and fail-action: reject.
+        let yaml = r#"
+enabled: true
+route-mode: auto
+default-exit: ["10.126.126.10"]
+exits:
+  ai:
+    nodes: ["10.126.126.11"]
+    fail-action: reject
+rules:
+  - IP-CIDR,203.0.113.0/24,ai
+  - MATCH,default
+"#;
+        let cfg = crate::cat_proxy::config::CatProxyConfig::parse_str(
+            "cat-proxy.yaml",
+            std::path::Path::new("."),
+            yaml,
+        )
+        .unwrap();
+        let cat_proxy = Arc::new(crate::cat_proxy::CatProxyRuntime::from_config(cfg).unwrap());
+        core.set_cat_proxy(Some(cat_proxy));
+
+        // All exits down + fail-action: reject => MUST return empty dst_peers (0 WAN fallback leak!).
+        assert_eq!(
+            core.get_msg_dst_peer_ipv4(&external_ipv4).await,
+            (Vec::new(), false)
+        );
+
+        // Even for default exit when down, local_exit_node_fallback is forced OFF.
+        let other_external = Ipv4Addr::new(198, 51, 100, 9);
+        assert_eq!(
+            core.get_msg_dst_peer_ipv4(&other_external).await,
+            (Vec::new(), false)
+        );
+    }
+
+    #[tokio::test]
     async fn portable_peer_manager_rejects_inconsistent_network_names() {
         let mut runtime = portable_runtime_config("identity-net");
         runtime.core.node.network_name = "node-net".to_owned();
@@ -5381,6 +5518,95 @@ mod tests {
                 t0 + Duration::from_secs(20) + ExitFlowBindings::IDLE_TIMEOUT
             ),
             Some(30)
+        );
+    }
+
+    #[test]
+    fn exit_flow_bindings_zero_collisions_across_1000_concurrent_flows_and_safe_release() {
+        use crate::packet::FlowKey;
+
+        let t0 = std::time::Instant::now();
+        let mut bindings = ExitFlowBindings::default();
+        let exits = [101u32, 202, 303, 404];
+        let mut flows = Vec::with_capacity(1000);
+
+        for i in 0..1000u16 {
+            let flow = FlowKey {
+                src: std::net::SocketAddr::new(
+                    std::net::IpAddr::V4(Ipv4Addr::new(10, 126, 126, 2)),
+                    20000 + i,
+                ),
+                dst: std::net::SocketAddr::new(
+                    std::net::IpAddr::V4(Ipv4Addr::new(198, 51, 100, (i % 250) as u8 + 1)),
+                    443,
+                ),
+                protocol: if i % 2 == 0 { 6 } else { 17 },
+            };
+            let assigned = exits[(i as usize) % exits.len()];
+            let candidates = [ExitCandidate {
+                peer_id: assigned,
+                cost: 10,
+                path_len: 1,
+                unusable: false,
+            }];
+            assert_eq!(
+                select_sticky_exit_peer(&candidates, Some(flow), &mut bindings, t0),
+                Some(assigned)
+            );
+            flows.push((flow, assigned));
+        }
+
+        assert_eq!(bindings.len(), 1000);
+
+        // Even when all 4 exits are offered with different costs, every single one of
+        // the 1,000 active flows MUST stay pinned to its exact assigned exit (0 cross-flow leaks).
+        let all_candidates: Vec<ExitCandidate> = exits
+            .iter()
+            .enumerate()
+            .map(|(idx, &peer_id)| ExitCandidate {
+                peer_id,
+                cost: 10 + (idx as i32) * 5,
+                path_len: 1,
+                unusable: false,
+            })
+            .collect();
+
+        for &(flow, expected_exit) in &flows {
+            assert_eq!(
+                select_sticky_exit_peer(
+                    &all_candidates,
+                    Some(flow),
+                    &mut bindings,
+                    t0 + Duration::from_secs(5),
+                ),
+                Some(expected_exit),
+                "flow {flow:?} collided or drifted away from exit {expected_exit}"
+            );
+        }
+
+        // When a flow's bound exit disappears (empty candidates), binding is safely released.
+        let (first_flow, _) = flows[0];
+        assert_eq!(
+            select_sticky_exit_peer(&[], Some(first_flow), &mut bindings, t0 + Duration::from_secs(6)),
+            None
+        );
+        assert_eq!(bindings.get_active(first_flow, t0 + Duration::from_secs(6)), None);
+
+        // Reconnecting with a new healthy exit binds cleanly.
+        let new_exit = [ExitCandidate {
+            peer_id: 404,
+            cost: 15,
+            path_len: 1,
+            unusable: false,
+        }];
+        assert_eq!(
+            select_sticky_exit_peer(
+                &new_exit,
+                Some(first_flow),
+                &mut bindings,
+                t0 + Duration::from_secs(7)
+            ),
+            Some(404)
         );
     }
 

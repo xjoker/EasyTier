@@ -858,6 +858,22 @@ where
                 .configure(link_monitor.with_env_overrides());
         }
 
+        if let Some(cat_proxy_path) = crate::cat_proxy::config::resolve_cat_proxy_config_path(
+            toml_config
+                .as_ref()
+                .and_then(TomlConfig::cat_proxy_config)
+                .as_deref(),
+        ) {
+            let cfg = crate::cat_proxy::config::CatProxyConfig::load_from_file(&cat_proxy_path)
+                .map_err(|e| anyhow::anyhow!("failed to load cat_proxy config: {e}"))?
+                .with_env_overrides();
+            if cfg.enabled {
+                let runtime = crate::cat_proxy::CatProxyRuntime::from_config(cfg)
+                    .map_err(|e| anyhow::anyhow!("failed to compile cat_proxy rules: {e}"))?;
+                peer_manager.set_cat_proxy(Some(Arc::new(runtime)));
+            }
+        }
+
         Ok(Arc::new(Self {
             instance_name,
             management: ManagementState::new(toml_config, host_config),

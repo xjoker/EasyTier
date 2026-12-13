@@ -1,0 +1,460 @@
+//! Anti-pollution split DNS resolver and UDP/TCP local listener for `cat_proxy`.
+//!
+//! - Proxy groups (`ai` / `media` / `default`): blocks `AAAA` (28), `HTTPS` (65), and `SVCB` (64)
+//!   with empty `NOERROR` (NODATA) to prevent dual-stack and address-hint leaks; resolves IPv4 via
+//!   `overseas` DNS and populates `IpDecisionCache` **before** returning the DNS reply.
+//! - `DIRECT` / `GEOSITE,cn`: resolves directly via `domestic` DNS, preserving dual-stack A/AAAA
+//!   and never installing TUN routes.
+//! - `REJECT`: returns `NXDOMAIN`.
+
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context as _, anyhow};
+use async_trait::async_trait;
+use hickory_proto::{
+    op::{Message, MessageType, ResponseCode},
+    rr::{RData, RecordType},
+    serialize::binary::{BinDecodable as _, BinEncodable as _},
+};
+
+use super::{
+    decision::IpDecisionCache,
+    rules::{DnsEvalOutcome, PolicyTarget, RuleEngineHandle, normalize_domain},
+};
+
+pub const DEFAULT_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Returns `true` for query types that must be suppressed with NODATA on proxy groups
+/// to prevent IPv6 / HTTPS-SVCB address-hint leaks.
+pub fn is_blocked_proxy_record_type(qtype: RecordType) -> bool {
+    matches!(
+        qtype,
+        RecordType::AAAA | RecordType::HTTPS | RecordType::SVCB
+    )
+}
+
+#[async_trait]
+pub trait DnsUpstream: Send + Sync {
+    async fn exchange(&self, server: SocketAddr, query_wire: &[u8]) -> anyhow::Result<Vec<u8>>;
+}
+
+pub type ProxyIpHook = Arc<dyn Fn(Ipv4Addr) + Send + Sync>;
+
+#[derive(Clone)]
+pub struct SplitDnsHandler {
+    rules: RuleEngineHandle,
+    cache: Arc<IpDecisionCache>,
+    domestic: Vec<SocketAddr>,
+    overseas: Vec<SocketAddr>,
+    upstream: Arc<dyn DnsUpstream>,
+    on_proxy_ip: Option<ProxyIpHook>,
+}
+
+impl SplitDnsHandler {
+    pub fn new(
+        rules: RuleEngineHandle,
+        cache: Arc<IpDecisionCache>,
+        domestic: Vec<SocketAddr>,
+        overseas: Vec<SocketAddr>,
+        upstream: Arc<dyn DnsUpstream>,
+        on_proxy_ip: Option<ProxyIpHook>,
+    ) -> Self {
+        Self {
+            rules,
+            cache,
+            domestic,
+            overseas,
+            upstream,
+            on_proxy_ip,
+        }
+    }
+
+    /// Process a single raw DNS wire query and return the raw DNS wire response.
+    pub async fn handle_query_wire(&self, query_wire: &[u8]) -> anyhow::Result<Vec<u8>> {
+        let req = Message::from_bytes(query_wire).context("failed to decode DNS query")?;
+        let Some(query) = req.queries().first() else {
+            return build_empty_response(&req, ResponseCode::FormErr);
+        };
+
+        let qname = normalize_domain(&query.name().to_utf8());
+        let qtype = query.query_type();
+
+        let engine = self.rules.load();
+        match engine.eval_domain(&qname) {
+            DnsEvalOutcome::Matched(matched) => {
+                self.finish_for_target(&req, &qname, qtype, query_wire, &matched.target)
+                    .await
+            }
+            DnsEvalOutcome::NeedIpResolve {
+                resume_from,
+                skipped_no_resolve,
+                ..
+            } => {
+                let dom_resp = self
+                    .exchange_any(&self.domestic, query_wire)
+                    .await
+                    .context("domestic pre-resolve DNS query failed")?;
+                let ips = extract_all_ips(&dom_resp);
+                let final_target = engine
+                    .eval_domain_with_ips(&qname, &ips, resume_from, skipped_no_resolve)
+                    .map(|m| m.target)
+                    .unwrap_or(PolicyTarget::Direct);
+
+                match final_target {
+                    PolicyTarget::Direct => Ok(dom_resp),
+                    PolicyTarget::Reject => build_empty_response(&req, ResponseCode::NXDomain),
+                    PolicyTarget::ExitGroup(_) => {
+                        // Discard domestic pre-resolve result to prevent DNS pollution!
+                        self.finish_for_target(&req, &qname, qtype, query_wire, &final_target)
+                            .await
+                    }
+                }
+            }
+            DnsEvalOutcome::NoMatch { .. } => self
+                .exchange_any(&self.domestic, query_wire)
+                .await
+                .context("domestic fallback DNS query failed"),
+        }
+    }
+
+    async fn finish_for_target(
+        &self,
+        req: &Message,
+        qname: &str,
+        qtype: RecordType,
+        query_wire: &[u8],
+        target: &PolicyTarget,
+    ) -> anyhow::Result<Vec<u8>> {
+        match target {
+            PolicyTarget::Reject => build_empty_response(req, ResponseCode::NXDomain),
+            PolicyTarget::Direct => self
+                .exchange_any(&self.domestic, query_wire)
+                .await
+                .context("domestic DNS query failed"),
+            PolicyTarget::ExitGroup(_) => {
+                if is_blocked_proxy_record_type(qtype) {
+                    return build_empty_response(req, ResponseCode::NoError);
+                }
+
+                let resp_wire = self
+                    .exchange_any(&self.overseas, query_wire)
+                    .await
+                    .context("overseas DNS query failed")?;
+
+                // Write IP decisions & install routes BEFORE returning DNS reply to client.
+                let now = Instant::now();
+                for (ip, ttl_secs) in extract_ipv4_answers(&resp_wire) {
+                    let ttl = Duration::from_secs(u64::from(ttl_secs));
+                    let updated = self
+                        .cache
+                        .record(ip, target.clone(), Some(qname), ttl, now);
+                    if updated && let Some(hook) = &self.on_proxy_ip {
+                        hook(ip);
+                    }
+                }
+
+                Ok(resp_wire)
+            }
+        }
+    }
+
+    async fn exchange_any(
+        &self,
+        servers: &[SocketAddr],
+        query_wire: &[u8],
+    ) -> anyhow::Result<Vec<u8>> {
+        if servers.is_empty() {
+            return Err(anyhow!("no upstream DNS servers configured"));
+        }
+        let mut last_err = None;
+        for &server in servers {
+            match self.upstream.exchange(server, query_wire).await {
+                Ok(resp) => return Ok(resp),
+                Err(err) => {
+                    tracing::debug!(%server, error = %err, "cat_proxy DNS upstream attempt failed");
+                    last_err = Some(err);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("all upstream DNS servers failed")))
+    }
+}
+
+pub fn build_empty_response(req: &Message, rcode: ResponseCode) -> anyhow::Result<Vec<u8>> {
+    let mut resp = Message::new();
+    resp.set_id(req.id());
+    resp.set_message_type(MessageType::Response);
+    resp.set_op_code(req.op_code());
+    resp.set_recursion_desired(req.recursion_desired());
+    resp.set_recursion_available(true);
+    resp.set_response_code(rcode);
+    for q in req.queries() {
+        resp.add_query(q.clone());
+    }
+    resp.to_bytes().context("failed to encode DNS response")
+}
+
+fn extract_ipv4_answers(resp_wire: &[u8]) -> Vec<(Ipv4Addr, u32)> {
+    let Ok(msg) = Message::from_bytes(resp_wire) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for ans in msg.answers() {
+        if let RData::A(a) = ans.data() {
+            out.push((a.0, ans.ttl()));
+        }
+    }
+    out
+}
+
+fn extract_all_ips(resp_wire: &[u8]) -> Vec<IpAddr> {
+    let Ok(msg) = Message::from_bytes(resp_wire) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for ans in msg.answers() {
+        match ans.data() {
+            RData::A(a) => out.push(IpAddr::V4(a.0)),
+            RData::AAAA(aaaa) => out.push(IpAddr::V6(aaaa.0)),
+            _ => {}
+        }
+    }
+    out
+}
+
+#[cfg(not(target_family = "wasm"))]
+mod net_impl {
+    use super::*;
+    use tokio::{
+        io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _},
+        net::{TcpListener, TcpStream, UdpSocket},
+        task::JoinHandle,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    /// Serve RFC 1035 2-byte length-prefixed DNS messages over any async stream (TCP or in-memory duplex).
+    pub async fn serve_tcp_stream<S>(mut stream: S, handler: SplitDnsHandler)
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let mut len_buf = [0u8; 2];
+        while stream.read_exact(&mut len_buf).await.is_ok() {
+            let len = u16::from_be_bytes(len_buf) as usize;
+            if len == 0 || len > 16384 {
+                break;
+            }
+            let mut query = vec![0u8; len];
+            if stream.read_exact(&mut query).await.is_err() {
+                break;
+            }
+            let Ok(resp) = handler.handle_query_wire(&query).await else {
+                break;
+            };
+            let Ok(resp_len) = u16::try_from(resp.len()) else {
+                break;
+            };
+            let mut framed = Vec::with_capacity(2 + resp.len());
+            framed.extend_from_slice(&resp_len.to_be_bytes());
+            framed.extend_from_slice(&resp);
+            if stream.write_all(&framed).await.is_err() {
+                break;
+            }
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct SocketDnsUpstream {
+        timeout: Duration,
+    }
+
+    impl Default for SocketDnsUpstream {
+        fn default() -> Self {
+            Self {
+                timeout: DEFAULT_UPSTREAM_TIMEOUT,
+            }
+        }
+    }
+
+    impl SocketDnsUpstream {
+        pub fn new(timeout: Duration) -> Self {
+            Self { timeout }
+        }
+
+        async fn exchange_tcp(&self, server: SocketAddr, query_wire: &[u8]) -> anyhow::Result<Vec<u8>> {
+            let mut stream = tokio::time::timeout(self.timeout, TcpStream::connect(server))
+                .await
+                .context("TCP DNS upstream connect timed out")?
+                .context("TCP DNS upstream connect failed")?;
+
+            let len_u16 = u16::try_from(query_wire.len())
+                .map_err(|_| anyhow!("DNS query exceeds u16 length"))?;
+            let mut framed = Vec::with_capacity(2 + query_wire.len());
+            framed.extend_from_slice(&len_u16.to_be_bytes());
+            framed.extend_from_slice(query_wire);
+
+            tokio::time::timeout(self.timeout, stream.write_all(&framed))
+                .await
+                .context("TCP DNS upstream write timed out")?
+                .context("TCP DNS upstream write failed")?;
+
+            let mut len_buf = [0u8; 2];
+            tokio::time::timeout(self.timeout, stream.read_exact(&mut len_buf))
+                .await
+                .context("TCP DNS upstream read length timed out")?
+                .context("TCP DNS upstream read length failed")?;
+            let resp_len = u16::from_be_bytes(len_buf) as usize;
+            let mut resp = vec![0u8; resp_len];
+            tokio::time::timeout(self.timeout, stream.read_exact(&mut resp))
+                .await
+                .context("TCP DNS upstream read body timed out")?
+                .context("TCP DNS upstream read body failed")?;
+            Ok(resp)
+        }
+    }
+
+    #[async_trait]
+    impl DnsUpstream for SocketDnsUpstream {
+        async fn exchange(&self, server: SocketAddr, query_wire: &[u8]) -> anyhow::Result<Vec<u8>> {
+            let bind_addr: SocketAddr = match server {
+                SocketAddr::V4(_) => "0.0.0.0:0".parse().unwrap(),
+                SocketAddr::V6(_) => "[::]:0".parse().unwrap(),
+            };
+            let sock = UdpSocket::bind(bind_addr)
+                .await
+                .context("failed to bind UDP socket for DNS upstream")?;
+            sock.connect(server)
+                .await
+                .context("failed to connect UDP socket to DNS upstream")?;
+            sock.send(query_wire)
+                .await
+                .context("failed to send UDP DNS query")?;
+
+            let mut buf = vec![0u8; 4096];
+            let n = tokio::time::timeout(self.timeout, sock.recv(&mut buf))
+                .await
+                .context("UDP DNS upstream timed out")?
+                .context("UDP DNS upstream recv failed")?;
+            buf.truncate(n);
+
+            // If truncated (TC bit set), automatically retry over TCP.
+            if let Ok(msg) = Message::from_bytes(&buf)
+                && msg.truncated()
+            {
+                return self.exchange_tcp(server, query_wire).await;
+            }
+            Ok(buf)
+        }
+    }
+
+    /// Local UDP + TCP DNS server listening on configured `dns.listen` addresses.
+    pub struct SplitDnsServer {
+        cancel: CancellationToken,
+        bound_udp_addrs: Vec<SocketAddr>,
+        bound_tcp_addrs: Vec<SocketAddr>,
+        tasks: Vec<JoinHandle<()>>,
+    }
+
+    impl SplitDnsServer {
+        pub async fn start(
+            listen_addrs: &[SocketAddr],
+            handler: SplitDnsHandler,
+        ) -> anyhow::Result<Self> {
+            let cancel = CancellationToken::new();
+            let mut bound_udp_addrs = Vec::with_capacity(listen_addrs.len());
+            let mut bound_tcp_addrs = Vec::with_capacity(listen_addrs.len());
+            let mut tasks = Vec::with_capacity(listen_addrs.len() * 2);
+
+            for &addr in listen_addrs {
+                let udp = Arc::new(
+                    UdpSocket::bind(addr)
+                        .await
+                        .with_context(|| format!("failed to bind cat_proxy UDP DNS on {addr}"))?,
+                );
+                let udp_local = udp.local_addr()?;
+                bound_udp_addrs.push(udp_local);
+
+                let tcp_bind_addr = if addr.port() == 0 { udp_local } else { addr };
+                let tcp = TcpListener::bind(tcp_bind_addr).await.with_context(|| {
+                    format!("failed to bind cat_proxy TCP DNS on {tcp_bind_addr}")
+                })?;
+                bound_tcp_addrs.push(tcp.local_addr()?);
+
+                let h_udp = handler.clone();
+                let c_udp = cancel.clone();
+                tasks.push(tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    loop {
+                        tokio::select! {
+                            _ = c_udp.cancelled() => break,
+                            res = udp.recv_from(&mut buf) => {
+                                let Ok((n, peer)) = res else {
+                                    break;
+                                };
+                                let query = buf[..n].to_vec();
+                                let sock = udp.clone();
+                                let handler = h_udp.clone();
+                                tokio::spawn(async move {
+                                    if let Ok(resp) = handler.handle_query_wire(&query).await {
+                                        let _ = sock.send_to(&resp, peer).await;
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }));
+
+                let h_tcp = handler.clone();
+                let c_tcp = cancel.clone();
+                tasks.push(tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            _ = c_tcp.cancelled() => break,
+                            res = tcp.accept() => {
+                                let Ok((stream, _peer)) = res else {
+                                    break;
+                                };
+                                let handler = h_tcp.clone();
+                                tokio::spawn(serve_tcp_stream(stream, handler));
+                            }
+                        }
+                    }
+                }));
+            }
+
+            Ok(Self {
+                cancel,
+                bound_udp_addrs,
+                bound_tcp_addrs,
+                tasks,
+            })
+        }
+
+        pub fn bound_udp_addrs(&self) -> &[SocketAddr] {
+            &self.bound_udp_addrs
+        }
+
+        pub fn bound_tcp_addrs(&self) -> &[SocketAddr] {
+            &self.bound_tcp_addrs
+        }
+
+        pub fn shutdown(&self) {
+            self.cancel.cancel();
+        }
+    }
+
+    impl Drop for SplitDnsServer {
+        fn drop(&mut self) {
+            self.cancel.cancel();
+            for task in &self.tasks {
+                task.abort();
+            }
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub use net_impl::{SocketDnsUpstream, SplitDnsServer, serve_tcp_stream};
