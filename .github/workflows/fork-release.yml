@@ -137,7 +137,7 @@ jobs:
                 if [[ "$RUNNER_OS" == Windows ]]; then executable+=.exe; fi
                 if [[ "$TARGET" == "x86_64-apple-darwin" && "$(uname -m)" != "x86_64" ]]; then
                   file "$executable" | grep -Fq 'x86_64'
-                  strings "$executable" | grep -Fq "$EASYTIER_RELEASE_VERSION"
+                  LC_ALL=C grep -aFq "$EASYTIER_RELEASE_VERSION" "$executable"
                 else
                   ver_out=$("$executable" --version | tr -d '\r')
                   echo "$ver_out"
