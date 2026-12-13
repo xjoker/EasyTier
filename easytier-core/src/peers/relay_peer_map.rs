@@ -440,6 +440,7 @@ impl RelayPeerMap {
     ) -> Result<Arc<PeerSession>, Error> {
         let network = self.context.network_identity();
         let session_key = SessionKey::new(network.network_name.clone(), dst_peer_id);
+        let attempt = self.peer_session_store.begin()?;
         let (local_private_key, _local_public_key) = self.get_local_keypair()?;
         let remote_static = self.get_remote_static_pubkey(dst_peer_id).await?;
         let params: NoiseParams = "Noise_IK_25519_ChaChaPoly_SHA256"
@@ -457,13 +458,9 @@ impl RelayPeerMap {
             .build_initiator()
             .map_err(|e| Error::RouteError(Some(format!("build initiator failed: {e:?}"))))?;
 
-        let a_session_generation = self
-            .peer_session_store
-            .get(&session_key)
-            .map(|s| s.session_generation());
+        let a_session_generation = self.peer_session_store.generation(&session_key);
         let pqc_policy = PqcPolicy::effective(&self.context.flags().pqc_policy);
         let mlkem_kp = pqc_policy.is_enabled().then(MlKem768Keypair::generate);
-
         let a_conn_id = uuid::Uuid::new_v4();
         let msg1_pb = RelayNoiseMsg1Pb {
             version: RELAY_NOISE_VERSION,
@@ -530,13 +527,10 @@ impl RelayPeerMap {
             PeerConnSessionActionPb::Sync => PeerSessionAction::Sync,
             PeerConnSessionActionPb::Create => PeerSessionAction::Create,
         };
-        let remote_static_key = if remote_static.len() == 32 {
-            let mut key = [0u8; 32];
-            key.copy_from_slice(&remote_static);
-            Some(key)
-        } else {
-            None
-        };
+        let remote_static_key = remote_static
+            .as_slice()
+            .try_into()
+            .map_err(anyhow::Error::from)?;
         let base_root_key_bytes = msg2_pb
             .root_key_32
             .as_deref()
@@ -578,10 +572,11 @@ impl RelayPeerMap {
             }
         };
         let algo = self.context.flags().encryption_algorithm;
-        let session = self
+        let pending = self
             .peer_session_store
-            .apply_initiator_action_with_pqc(
-                &session_key,
+            .prepare_initiator_with_pqc(
+                attempt,
+                session_key,
                 session_action,
                 msg2_pb.b_session_generation,
                 root_key_bytes,
@@ -593,7 +588,9 @@ impl RelayPeerMap {
             )
             .map_err(|e| Error::RouteError(Some(format!("{e:?}"))))?;
 
-        Ok(session)
+        Ok(self
+            .peer_session_store
+            .commit(pending, remote_static_key, || Ok(None))?)
     }
 
     fn register_handshake_success(&self, dst_peer_id: PeerId) {
@@ -734,13 +731,11 @@ impl RelayPeerMap {
             .get_remote_static()
             .map(|x: &[u8]| x.to_vec())
             .unwrap_or_default();
-        let remote_static_key = if remote_static.len() == 32 {
-            let mut key = [0u8; 32];
-            key.copy_from_slice(&remote_static);
-            Some(key)
-        } else {
-            None
-        };
+        let remote_static_key = remote_static
+            .as_slice()
+            .try_into()
+            .map_err(anyhow::Error::from)?;
+        let attempt = self.peer_session_store.begin()?;
 
         // Verify initiator's static public key matches the expected key from route info
         let expected_pubkey = self.get_remote_static_pubkey(remote_peer_id).await?;
@@ -777,16 +772,19 @@ impl RelayPeerMap {
         let key = SessionKey::new(server_network_name.clone(), remote_peer_id);
         let mut pending = self
             .peer_session_store
-            .prepare_responder_session_with_pqc(
-                &key,
+            .prepare_responder_with_pqc(
+                attempt,
+                key,
                 msg1_pb.a_session_generation,
                 algo.clone(),
                 msg1_pb.client_encryption_algorithm.clone(),
+                Some(remote_static_key),
+                false,
                 handshake_is_pqc,
             )
             .map_err(|e| Error::RouteError(Some(format!("{e:?}"))))?;
 
-        let wire_root_key = pending.root_key;
+        let wire_root_key = pending.root_key();
         let mlkem768_ct = if let Some((ek_bytes, ct, ss_pq)) = pqc_encaps {
             if let Some(base_rk) = wire_root_key {
                 let hybrid_rk = derive_hybrid_root_key(
@@ -804,23 +802,15 @@ impl RelayPeerMap {
             None
         };
 
-        let action = pending.action;
-        let session_generation = pending.session_generation;
-        let initial_epoch = pending.initial_epoch;
-        let session = self
-            .peer_session_store
-            .commit_responder_session(pending, remote_static_key)
-            .map_err(|e| Error::RouteError(Some(format!("{e:?}"))))?;
-
         let msg2_pb = RelayNoiseMsg2Pb {
-            action: match action {
+            action: match pending.action {
                 PeerSessionAction::Join => PeerConnSessionActionPb::Join as i32,
                 PeerSessionAction::Sync => PeerConnSessionActionPb::Sync as i32,
                 PeerSessionAction::Create => PeerConnSessionActionPb::Create as i32,
             },
-            b_session_generation: session_generation,
-            root_key_32: wire_root_key.map(|k| k.to_vec()),
-            initial_epoch,
+            b_session_generation: pending.generation(),
+            root_key_32: pending.root_key().map(|k| k.to_vec()),
+            initial_epoch: pending.initial_epoch,
             b_conn_id: Some(uuid::Uuid::new_v4().into()),
             a_conn_id_echo: msg1_pb.a_conn_id,
             server_encryption_algorithm: algo,
@@ -832,8 +822,7 @@ impl RelayPeerMap {
             .write_message(&payload, &mut out)
             .map_err(|e| Error::RouteError(Some(format!("noise write msg2 failed: {e:?}"))))?;
 
-        self.register_handshake_success(remote_peer_id);
-
+        self.peer_session_store.reserve(&mut pending)?;
         self.send_handshake_packet(
             out[..out_len].to_vec(),
             PacketType::RelayHandshakeAck,
@@ -842,7 +831,12 @@ impl RelayPeerMap {
         )
         .await?;
 
+        let session = self
+            .peer_session_store
+            .commit(pending, remote_static_key, || Ok(None))?;
+
         // Flush any packets buffered while waiting for the handshake to complete
+        self.register_handshake_success(remote_peer_id);
         self.flush_pending_packets(remote_peer_id, session).await;
 
         Ok(())
@@ -1134,6 +1128,62 @@ mod tests {
                 .push((msg, dst_peer_id, policy));
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn failed_relay_ack_discards_the_candidate_and_allows_retry() {
+        let (client, server, _, transport) = relay_test_pair();
+        *transport.remote.lock().unwrap() = None;
+        assert!(
+            client
+                .handshake_session_once(2, NextHopPolicy::LeastCost)
+                .await
+                .is_err()
+        );
+        assert_eq!(transport.ack_policies.lock().unwrap().len(), 1);
+        let key = SessionKey::new("test".into(), 1);
+        assert!(server.peer_session_store.get(&key).is_none());
+        transport.set_remote(&client);
+        let session = client
+            .handshake_session_once(2, NextHopPolicy::LeastCost)
+            .await
+            .unwrap();
+        assert!(session.root_key() == server.peer_session_store.get(&key).unwrap().root_key());
+    }
+
+    #[tokio::test]
+    async fn inbound_capacity_does_not_block_outgoing_xx_or_relay_ik() {
+        use crate::peers::{conn::peer_conn::PeerConn, tests::admin_context};
+        let (client, _server, _, _) = relay_test_pair();
+        let store = client.peer_session_store.clone();
+        let mut inbound = Vec::new();
+        while let Ok(attempt) = store.begin_inbound() {
+            inbound.push(attempt);
+        }
+        assert!(!inbound.is_empty());
+        let (left, right) = crate::tunnel::ring::create_ring_tunnel_pair();
+        let mut outgoing = PeerConn::new(1, admin_context(1), left, store.clone());
+        let mut incoming = PeerConn::new(
+            3,
+            admin_context(3),
+            right,
+            Arc::new(PeerSessionStore::new()),
+        );
+        let (sent, received) = tokio::join!(
+            outgoing.do_handshake_as_client(),
+            incoming.do_handshake_as_server_ext(|_, _| Ok(()))
+        );
+        sent.unwrap();
+        received.unwrap();
+        outgoing.commit_session(&admin_context(1)).unwrap();
+        incoming.commit_session(&admin_context(3)).unwrap();
+        client
+            .handshake_session_once(2, NextHopPolicy::LeastCost)
+            .await
+            .unwrap();
+        assert!(store.begin_inbound().is_err());
+        drop(inbound);
+        assert!(store.begin_inbound().is_ok());
     }
 
     #[tokio::test]
@@ -1479,32 +1529,36 @@ mod tests {
         let root_key = [0x42u8; 32];
         let pub_b_arr: [u8; 32] = pubkey_b.as_slice().try_into().unwrap();
         let pub_a_arr: [u8; 32] = pubkey_a.as_slice().try_into().unwrap();
-        let direct_sess_a = store_a
-            .apply_initiator_action_with_pqc(
-                &key_a,
+        let pending_a = store_a
+            .prepare_initiator_with_pqc(
+                store_a.begin().unwrap(),
+                key_a.clone(),
                 PeerSessionAction::Create,
                 7,
                 Some(root_key),
                 0,
                 "aes-gcm".to_owned(),
                 "aes-gcm".to_owned(),
-                Some(pub_b_arr),
+                pub_b_arr,
                 false,
             )
             .unwrap();
-        let direct_sess_b = store_b
-            .apply_initiator_action_with_pqc(
-                &key_b,
+        let direct_sess_a = store_a.commit(pending_a, pub_b_arr, || Ok(None)).unwrap();
+        let pending_b = store_b
+            .prepare_initiator_with_pqc(
+                store_b.begin().unwrap(),
+                key_b.clone(),
                 PeerSessionAction::Create,
                 7,
                 Some(root_key),
                 0,
                 "aes-gcm".to_owned(),
                 "aes-gcm".to_owned(),
-                Some(pub_a_arr),
+                pub_a_arr,
                 false,
             )
             .unwrap();
+        let direct_sess_b = store_b.commit(pending_b, pub_a_arr, || Ok(None)).unwrap();
 
         // Exchange a packet on the direct path first to advance sequence counters.
         let mut direct_pkt = ZCPacket::new_with_payload(b"direct-in-flight");
