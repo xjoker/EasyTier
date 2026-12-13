@@ -387,7 +387,8 @@ impl PeerCenterInstance {
     }
 
     pub fn get_cost_calculator(&self) -> RouteCostCalculator {
-        use std::sync::atomic::{AtomicU64, Ordering};
+        use atomic_shim::AtomicU64;
+        use std::sync::atomic::Ordering;
 
         struct RouteCostCalculatorImpl {
             global_peer_map: Arc<RwLock<GlobalPeerMap>>,

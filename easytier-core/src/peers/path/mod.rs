@@ -8,12 +8,11 @@ pub mod zone;
 
 use std::{
     collections::HashSet,
-    sync::{
-        OnceLock,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{OnceLock, atomic::Ordering},
     time::{Duration, Instant},
 };
+
+use atomic_shim::AtomicU64;
 
 use dashmap::DashMap;
 

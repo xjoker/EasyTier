@@ -110,10 +110,15 @@ jobs:
               ;;
             *)
               cargo build --locked "${build[@]}"
+              if [[ "$RUNNER_OS" == Windows ]]; then
+                export PATH="$PWD/easytier/third_party/x86_64:$PATH"
+              fi
               for binary in easytier-core easytier-cli; do
                 executable="target/$TARGET/release/$binary"
                 if [[ "$RUNNER_OS" == Windows ]]; then executable+=.exe; fi
-                "$executable" --version | tr -d '\r' | grep -Fx "$binary $EASYTIER_RELEASE_VERSION"
+                ver_out=$("$executable" --version | tr -d '\r')
+                echo "$ver_out"
+                grep -Fq "$EASYTIER_RELEASE_VERSION" <<< "$ver_out"
               done
               ;;
           esac

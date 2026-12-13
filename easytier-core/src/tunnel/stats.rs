@@ -1,4 +1,6 @@
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+use atomic_shim::AtomicU64;
 
 pub struct WindowLatency {
     latency_us_window: Vec<AtomicU32>,
