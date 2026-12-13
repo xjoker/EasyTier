@@ -1,0 +1,539 @@
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use async_trait::async_trait;
+use cidr::Ipv4Cidr;
+use hickory_proto::{
+    op::{Message, MessageType, Query, ResponseCode},
+    rr::{Name, RData, Record, RecordType, rdata},
+    serialize::binary::{BinDecodable as _, BinEncodable as _},
+};
+
+use crate::{
+    cat_proxy::{
+        CatProxyIpv4Action, CatProxyRuntime,
+        config::{CatProxyConfig, FailAction, RouteMode},
+        decision::IpDecisionCache,
+        dns::{DnsUpstream, SplitDnsHandler},
+        explain_target,
+        platform_route::{
+            Dynamic32RouteManager, DynamicRoutePlatform, NFT_TABLE_NAME, NftChnrouteConfig,
+            dns_cache_flush_commands, nft_chnroute_apply_commands, nft_chnroute_cleanup_commands,
+            render_nft_chnroute_ruleset,
+        },
+        rules::{CompiledRuleEngine, DnsEvalOutcome, PolicyTarget, RuleEngineHandle},
+    },
+    config::toml::TomlConfig,
+};
+
+fn build_dns_query(domain: &str, qtype: RecordType) -> Vec<u8> {
+    let mut msg = Message::new();
+    msg.set_id(0x1234);
+    msg.set_message_type(MessageType::Query);
+    msg.set_recursion_desired(true);
+    msg.add_query(Query::query(Name::from_ascii(domain).unwrap(), qtype));
+    msg.to_bytes().unwrap()
+}
+
+fn build_dns_response(
+    req_wire: &[u8],
+    answers: Vec<(String, RecordType, RData, u32)>,
+) -> Vec<u8> {
+    let req = Message::from_bytes(req_wire).unwrap();
+    let mut resp = Message::new();
+    resp.set_id(req.id());
+    resp.set_message_type(MessageType::Response);
+    resp.set_recursion_desired(req.recursion_desired());
+    resp.set_recursion_available(true);
+    resp.set_response_code(ResponseCode::NoError);
+    for q in req.queries() {
+        resp.add_query(q.clone());
+    }
+    for (name, _rtype, rdata, ttl) in answers {
+        resp.add_answer(Record::from_rdata(
+            Name::from_ascii(&name).unwrap(),
+            ttl,
+            rdata,
+        ));
+    }
+    resp.to_bytes().unwrap()
+}
+
+struct MockDnsUpstream {
+    domestic_addr: SocketAddr,
+    overseas_addr: SocketAddr,
+    domestic_calls: AtomicUsize,
+    overseas_calls: AtomicUsize,
+}
+
+#[async_trait]
+impl DnsUpstream for MockDnsUpstream {
+    async fn exchange(&self, server: SocketAddr, query_wire: &[u8]) -> anyhow::Result<Vec<u8>> {
+        let req = Message::from_bytes(query_wire)?;
+        let q = req.queries().first().unwrap();
+        let name = q.name().to_utf8();
+        let qtype = q.query_type();
+
+        if server == self.domestic_addr {
+            self.domestic_calls.fetch_add(1, Ordering::SeqCst);
+            let answers = match (name.trim_end_matches('.'), qtype) {
+                ("cn.example.com", RecordType::A) => vec![(
+                    name,
+                    RecordType::A,
+                    RData::A(rdata::A(Ipv4Addr::new(198, 51, 100, 10))),
+                    120,
+                )],
+                ("cn.example.com", RecordType::AAAA) => vec![(
+                    name,
+                    RecordType::AAAA,
+                    RData::AAAA(rdata::AAAA(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1))),
+                    120,
+                )],
+                ("cn-by-ip.example.net", RecordType::A) => vec![(
+                    name,
+                    RecordType::A,
+                    RData::A(rdata::A(Ipv4Addr::new(198, 51, 100, 20))),
+                    120,
+                )],
+                ("overseas-by-ip.example.net", RecordType::A) => vec![(
+                    name,
+                    RecordType::A,
+                    // Polluted domestic IP (not in CN CIDR)
+                    RData::A(rdata::A(Ipv4Addr::new(203, 0, 113, 99))),
+                    60,
+                )],
+                _ => vec![],
+            };
+            Ok(build_dns_response(query_wire, answers))
+        } else if server == self.overseas_addr {
+            self.overseas_calls.fetch_add(1, Ordering::SeqCst);
+            let answers = match (name.trim_end_matches('.'), qtype) {
+                ("ai.example.org", RecordType::A) => vec![(
+                    name,
+                    RecordType::A,
+                    RData::A(rdata::A(Ipv4Addr::new(203, 0, 113, 10))),
+                    90,
+                )],
+                ("overseas-by-ip.example.net", RecordType::A) => vec![(
+                    name,
+                    RecordType::A,
+                    // Clean overseas IP
+                    RData::A(rdata::A(Ipv4Addr::new(203, 0, 113, 55))),
+                    90,
+                )],
+                _ => vec![(
+                    name,
+                    RecordType::A,
+                    RData::A(rdata::A(Ipv4Addr::new(203, 0, 113, 1))),
+                    60,
+                )],
+            };
+            Ok(build_dns_response(query_wire, answers))
+        } else {
+            anyhow::bail!("unexpected upstream server {server}")
+        }
+    }
+}
+
+#[test]
+fn yaml_config_and_directory_rule_files_load_strictly_with_line_numbers() {
+    let tmp = std::env::temp_dir().join(format!(
+        "easytier-cat-proxy-test-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(tmp.join("rules")).unwrap();
+    std::fs::create_dir_all(tmp.join("geo")).unwrap();
+
+    std::fs::write(
+        tmp.join("rules/ai.yaml"),
+        "payload:\n  - DOMAIN-SUFFIX,ai.example.org,ai\n  - DOMAIN,exact.example.org,ai\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("rules/media.list"),
+        "# media rules\nDOMAIN-KEYWORD,stream,media\nIP-CIDR,203.0.113.0/24,media,no-resolve\n",
+    )
+    .unwrap();
+    std::fs::write(tmp.join("geo/cn-ip.txt"), "198.51.100.0/24\n").unwrap();
+    std::fs::write(tmp.join("geo/cn-site.txt"), "cn.example.com\n").unwrap();
+
+    let main_yaml = r#"
+enabled: true
+route-mode: nft_chnroute
+default-exit: ["10.126.126.10"]
+exits:
+  ai:
+    nodes: ["10.126.126.11"]
+    fail-action: reject
+  media: { nodes: ["10.126.126.12"], fail-action: default }
+dns:
+  listen: ["127.0.0.1:5353"]
+  domestic: ["223.5.5.5:53"]
+  overseas: ["10.126.126.10:53"]
+geoip-cn-file: geo/cn-ip.txt
+geosite-cn-file: geo/cn-site.txt
+rule-files:
+  - rules/ai.yaml
+  - rules/media.list
+rules:
+  - DOMAIN,ads.example.com,REJECT
+  - GEOSITE,cn,DIRECT
+  - GEOIP,CN,DIRECT
+  - MATCH,default
+"#;
+    let main_path = tmp.join("cat-proxy.yaml");
+    std::fs::write(&main_path, main_yaml).unwrap();
+
+    let cfg = CatProxyConfig::load_from_file(&main_path).unwrap();
+    assert!(cfg.enabled);
+    assert_eq!(cfg.route_mode, RouteMode::NftChnroute);
+    assert_eq!(cfg.default_exit, vec![Ipv4Addr::new(10, 126, 126, 10)]);
+    assert_eq!(cfg.exits["ai"].fail_action, FailAction::Reject);
+    assert_eq!(cfg.exits["media"].fail_action, FailAction::Default);
+
+    let engine = CompiledRuleEngine::compile(&cfg).unwrap();
+
+    // First-match-wins: rule-files come before inline rules.
+    let m1 = match engine.eval_domain("sub.ai.example.org") {
+        DnsEvalOutcome::Matched(m) => m,
+        other => panic!("expected match, got {other:?}"),
+    };
+    assert_eq!(m1.target, PolicyTarget::ExitGroup("ai".into()));
+    assert!(m1.source.file.ends_with("ai.yaml"));
+    assert_eq!(m1.source.line, 2);
+
+    // Label boundary check: `badai.example.org` must NOT match `DOMAIN-SUFFIX,ai.example.org`.
+    assert!(matches!(
+        engine.eval_domain("badai.example.org"),
+        DnsEvalOutcome::NeedIpResolve { .. }
+    ));
+
+    // `IP-CIDR,203.0.113.0/24,media,no-resolve` MUST be skipped during DNS eval,
+    // allowing `GEOSITE,cn,DIRECT` below it to match without triggering IP resolution!
+    let m_cn = match engine.eval_domain("www.cn.example.com") {
+        DnsEvalOutcome::Matched(m) => m,
+        other => panic!("expected GEOSITE,cn match, got {other:?}"),
+    };
+    assert_eq!(m_cn.target, PolicyTarget::Direct);
+    assert_eq!(m_cn.skipped_no_resolve.len(), 1);
+    assert!(m_cn.skipped_no_resolve[0].file.ends_with("media.list"));
+    assert_eq!(m_cn.skipped_no_resolve[0].line, 3);
+
+    // During bare-IP L3 eval, the `no-resolve` IP-CIDR rule IS active!
+    let m_ip = engine
+        .eval_ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)))
+        .unwrap();
+    assert_eq!(m_ip.target, PolicyTarget::ExitGroup("media".into()));
+    assert!(m_ip.no_resolve);
+
+    // `explain_target` reports exact rule, file, line, upstream, and no-resolve status.
+    let explained = explain_target(&cfg, &engine, "www.cn.example.com");
+    assert_eq!(explained.target, "DIRECT");
+    assert_eq!(explained.matched_rule.as_deref(), Some("GEOSITE,cn,DIRECT"));
+    assert_eq!(explained.skipped_no_resolve.len(), 1);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn strict_errors_report_exact_file_and_line_for_unknown_keys_and_rules() {
+    let bad_yaml = "enabled: true\nunsupported-key: 123\n";
+    let err = CatProxyConfig::parse_str("bad.yaml", Path::new("."), bad_yaml).unwrap_err();
+    assert_eq!(err.file, "bad.yaml");
+    assert_eq!(err.line, 2);
+    assert!(err.message.contains("unsupported-key"));
+
+    let bad_rule_yaml = r#"
+enabled: true
+default-exit: ["10.126.126.10"]
+rules:
+  - DOMAIN,ok.example.com,default
+  - PROCESS-NAME,curl,DIRECT
+"#;
+    let cfg = CatProxyConfig::parse_str("rules.yaml", Path::new("."), bad_rule_yaml).unwrap();
+    let rule_err = CompiledRuleEngine::compile(&cfg).unwrap_err();
+    assert_eq!(rule_err.file, "rules.yaml");
+    assert_eq!(rule_err.line, 6);
+    assert!(rule_err.message.contains("PROCESS-NAME"));
+}
+
+#[test]
+fn arcswap_hot_swap_replaces_rules_lock_free() {
+    let yaml_v1 = r#"
+enabled: true
+default-exit: ["10.126.126.10"]
+exits:
+  ai: { nodes: ["10.126.126.11"], fail-action: reject }
+rules:
+  - DOMAIN-SUFFIX,example.org,default
+  - MATCH,DIRECT
+"#;
+    let yaml_v2 = r#"
+enabled: true
+default-exit: ["10.126.126.10"]
+exits:
+  ai: { nodes: ["10.126.126.11"], fail-action: reject }
+rules:
+  - DOMAIN-SUFFIX,example.org,ai
+  - MATCH,DIRECT
+"#;
+
+    let cfg1 = CatProxyConfig::parse_str("v1.yaml", Path::new("."), yaml_v1).unwrap();
+    let cfg2 = CatProxyConfig::parse_str("v2.yaml", Path::new("."), yaml_v2).unwrap();
+    let handle = RuleEngineHandle::new(CompiledRuleEngine::compile(&cfg1).unwrap());
+
+    assert!(matches!(
+        handle.load().eval_domain("api.example.org"),
+        DnsEvalOutcome::Matched(m) if m.target == PolicyTarget::ExitGroup("default".into())
+    ));
+
+    handle.swap(CompiledRuleEngine::compile(&cfg2).unwrap());
+
+    assert!(matches!(
+        handle.load().eval_domain("api.example.org"),
+        DnsEvalOutcome::Matched(m) if m.target == PolicyTarget::ExitGroup("ai".into())
+    ));
+}
+
+#[tokio::test]
+async fn split_dns_blocks_aaaa_https_svcb_preserves_domestic_dual_stack_and_writes_cache_before_reply()
+{
+    let tmp = std::env::temp_dir().join(format!(
+        "easytier-cat-proxy-dns-test-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(tmp.join("cn-ip.txt"), "198.51.100.0/24\n").unwrap();
+    std::fs::write(tmp.join("cn-site.txt"), "cn.example.com\n").unwrap();
+
+    let domestic_addr: SocketAddr = "127.0.0.1:5301".parse().unwrap();
+    let overseas_addr: SocketAddr = "127.0.0.1:5302".parse().unwrap();
+
+    let yaml = format!(
+        r#"
+enabled: true
+default-exit: ["10.126.126.10"]
+exits:
+  ai: {{ nodes: ["10.126.126.11"], fail-action: reject }}
+dns:
+  listen: ["127.0.0.1:0"]
+  domestic: ["{domestic_addr}"]
+  overseas: ["{overseas_addr}"]
+geoip-cn-file: cn-ip.txt
+geosite-cn-file: cn-site.txt
+rules:
+  - DOMAIN,blocked.example.com,REJECT
+  - DOMAIN-SUFFIX,ai.example.org,ai
+  - GEOSITE,cn,DIRECT
+  - GEOIP,CN,DIRECT
+  - MATCH,default
+"#
+    );
+    let cfg = CatProxyConfig::parse_str("dns.yaml", &tmp, &yaml).unwrap();
+    let engine = CompiledRuleEngine::compile(&cfg).unwrap();
+    let cache = Arc::new(IpDecisionCache::default());
+    let upstream = Arc::new(MockDnsUpstream {
+        domestic_addr,
+        overseas_addr,
+        domestic_calls: AtomicUsize::new(0),
+        overseas_calls: AtomicUsize::new(0),
+    });
+    let hook_ips = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let hook_ips_clone = hook_ips.clone();
+
+    let handler = SplitDnsHandler::new(
+        RuleEngineHandle::new(engine),
+        cache.clone(),
+        cfg.dns.domestic.clone(),
+        cfg.dns.overseas.clone(),
+        upstream.clone(),
+        Some(Arc::new(move |ip| hook_ips_clone.lock().push(ip))),
+    );
+
+    // 1. Proxy group: AAAA, HTTPS (65), SVCB (64) MUST return empty NOERROR (NODATA) without calling any upstream!
+    for qtype in [RecordType::AAAA, RecordType::HTTPS, RecordType::SVCB] {
+        let resp_wire = handler
+            .handle_query_wire(&build_dns_query("ai.example.org", qtype))
+            .await
+            .unwrap();
+        let resp = Message::from_bytes(&resp_wire).unwrap();
+        assert_eq!(resp.response_code(), ResponseCode::NoError);
+        assert!(resp.answers().is_empty(), "expected NODATA for {qtype:?}");
+    }
+    assert_eq!(upstream.domestic_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(upstream.overseas_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Proxy group A query: resolves via overseas DNS and populates IpDecisionCache BEFORE returning.
+    let resp_wire = handler
+        .handle_query_wire(&build_dns_query("ai.example.org", RecordType::A))
+        .await
+        .unwrap();
+    let resp = Message::from_bytes(&resp_wire).unwrap();
+    assert_eq!(resp.answers().len(), 1);
+    let resolved_ip = Ipv4Addr::new(203, 0, 113, 10);
+    assert_eq!(
+        cache.peek(resolved_ip, Instant::now()).unwrap().target,
+        PolicyTarget::ExitGroup("ai".into())
+    );
+    assert_eq!(*hook_ips.lock(), vec![resolved_ip]);
+    assert_eq!(upstream.overseas_calls.load(Ordering::SeqCst), 1);
+
+    // 3. Priority rule: dedicated group `ai` must NOT be downgraded by `default` or `DIRECT`.
+    let now = Instant::now();
+    assert!(!cache.record(
+        resolved_ip,
+        PolicyTarget::ExitGroup("default".into()),
+        Some("other.example.org"),
+        Duration::from_secs(60),
+        now,
+    ));
+    assert!(!cache.record(
+        resolved_ip,
+        PolicyTarget::Direct,
+        Some("direct.example.org"),
+        Duration::from_secs(60),
+        now,
+    ));
+    assert_eq!(
+        cache.peek(resolved_ip, now).unwrap().target,
+        PolicyTarget::ExitGroup("ai".into())
+    );
+
+    // 4. Domestic domain preserves dual-stack AAAA and does NOT write to IpDecisionCache.
+    let cn_aaaa_wire = handler
+        .handle_query_wire(&build_dns_query("cn.example.com", RecordType::AAAA))
+        .await
+        .unwrap();
+    let cn_aaaa = Message::from_bytes(&cn_aaaa_wire).unwrap();
+    assert_eq!(cn_aaaa.response_code(), ResponseCode::NoError);
+    assert_eq!(cn_aaaa.answers().len(), 1);
+
+    // 5. REJECT returns NXDOMAIN.
+    let rej_wire = handler
+        .handle_query_wire(&build_dns_query("blocked.example.com", RecordType::A))
+        .await
+        .unwrap();
+    let rej = Message::from_bytes(&rej_wire).unwrap();
+    assert_eq!(rej.response_code(), ResponseCode::NXDomain);
+
+    // 6. Anti-pollution lazy resolve: `overseas-by-ip.example.net` hits GEOIP,CN barrier,
+    //    domestic returns non-CN polluted IP 203.0.113.99 -> discarded! Re-queried overseas -> 203.0.113.55.
+    let clean_wire = handler
+        .handle_query_wire(&build_dns_query("overseas-by-ip.example.net", RecordType::A))
+        .await
+        .unwrap();
+    let clean = Message::from_bytes(&clean_wire).unwrap();
+    assert_eq!(clean.answers().len(), 1);
+    assert_eq!(
+        clean.answers()[0].data(),
+        &RData::A(rdata::A(Ipv4Addr::new(203, 0, 113, 55)))
+    );
+    assert_eq!(
+        cache
+            .peek(Ipv4Addr::new(203, 0, 113, 55), Instant::now())
+            .unwrap()
+            .target,
+        PolicyTarget::ExitGroup("default".into())
+    );
+    // Polluted IP must NOT be cached!
+    assert!(cache.peek(Ipv4Addr::new(203, 0, 113, 99), Instant::now()).is_none());
+
+    // 7. End-to-end TCP RFC 1035 2-byte framed DNS stream test (sandbox-safe via tokio::io::duplex).
+    #[cfg(not(target_family = "wasm"))]
+    {
+        use crate::cat_proxy::dns::serve_tcp_stream;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (mut client_stream, server_stream) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(serve_tcp_stream(server_stream, handler));
+
+        let q = build_dns_query("blocked.example.com", RecordType::A);
+        let q_len = (q.len() as u16).to_be_bytes();
+        client_stream.write_all(&q_len).await.unwrap();
+        client_stream.write_all(&q).await.unwrap();
+
+        let mut r_len_buf = [0u8; 2];
+        client_stream.read_exact(&mut r_len_buf).await.unwrap();
+        let mut r_buf = vec![0u8; u16::from_be_bytes(r_len_buf) as usize];
+        client_stream.read_exact(&mut r_buf).await.unwrap();
+        let tcp_resp = Message::from_bytes(&r_buf).unwrap();
+        assert_eq!(tcp_resp.response_code(), ResponseCode::NXDomain);
+
+        drop(client_stream);
+        server_task.await.unwrap();
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn nft_chnroute_ruleset_and_dynamic_32_commands_are_complete_and_clean() {
+    let cfg = NftChnrouteConfig::default();
+    let cn_cidrs: Vec<Ipv4Cidr> = vec![
+        "198.51.100.0/24".parse().unwrap(),
+        "203.0.113.0/24".parse().unwrap(),
+    ];
+    let ruleset = render_nft_chnroute_ruleset(&cfg, &cn_cidrs);
+
+    assert!(ruleset.contains(&format!("table inet {NFT_TABLE_NAME}")));
+    assert!(ruleset.contains("set cn_v4"));
+    assert!(ruleset.contains("flags interval"));
+    assert!(ruleset.contains("198.51.100.0/24"));
+    assert!(ruleset.contains("ct state new ct mark set 0x51a2"));
+    assert!(ruleset.contains("ct mark 0x51a2 return"));
+    assert!(ruleset.contains("meta mark 0x51a0 return"));
+    assert!(ruleset.contains("meta mark set 0x51a1"));
+    assert!(ruleset.contains("oifname \"easytier0\" masquerade"));
+    assert!(ruleset.contains("tcp flags syn tcp option maxseg size set rt mtu"));
+
+    let apply_cmds = nft_chnroute_apply_commands(&cfg);
+    assert!(apply_cmds.iter().any(|c| c.args.contains(&"100".to_owned())));
+
+    let cleanup_cmds = nft_chnroute_cleanup_commands(&cfg);
+    assert!(cleanup_cmds.iter().any(|c| c.program == "nft" && c.args.contains(&NFT_TABLE_NAME.to_owned())));
+    assert!(cleanup_cmds.iter().any(|c| c.program == "ip" && c.args.contains(&"flush".to_owned())));
+
+    // macOS dynamic_32 route manager & DNS cache flush
+    let mgr = Dynamic32RouteManager::new(DynamicRoutePlatform::MacOs, "utun7");
+    let startup = mgr.plan_startup_commands(&["203.0.113.0/24".parse().unwrap()]);
+    assert!(startup.iter().any(|c| c.program == "dscacheutil"));
+    assert!(startup.iter().any(|c| c.args.contains(&"203.0.113.0/24".to_owned())));
+
+    let add_cmd = mgr.plan_install_host(Ipv4Addr::new(203, 0, 113, 5)).unwrap();
+    assert!(add_cmd.args.contains(&"203.0.113.5/32".to_owned()));
+    // Duplicate install is a no-op
+    assert!(mgr.plan_install_host(Ipv4Addr::new(203, 0, 113, 5)).is_none());
+
+    let cleanup = mgr.plan_cleanup_all();
+    assert_eq!(cleanup.len(), 2);
+
+    let win_flush = dns_cache_flush_commands(DynamicRoutePlatform::Windows);
+    assert_eq!(win_flush[0].program, "ipconfig");
+}
+
+#[test]
+fn enabled_false_and_absent_toml_config_have_zero_impact() {
+    let default_toml = TomlConfig::default();
+    assert!(default_toml.cat_proxy_config().is_none());
+
+    let parsed = TomlConfig::new_from_str("cat_proxy_config = \"cat-proxy.yaml\"\n").unwrap();
+    assert_eq!(parsed.cat_proxy_config().as_deref(), Some("cat-proxy.yaml"));
+
+    let disabled_yaml = "enabled: false\ndefault-exit: [\"10.126.126.10\"]\n";
+    let cfg = CatProxyConfig::parse_str("disabled.yaml", Path::new("."), disabled_yaml).unwrap();
+    assert!(!cfg.enabled);
+
+    // Runtime resolve_ipv4 with no rules defaults cleanly to Direct.
+    let rt = CatProxyRuntime::from_config(cfg).unwrap();
+    assert_eq!(
+        rt.resolve_ipv4(Ipv4Addr::new(203, 0, 113, 1)),
+        CatProxyIpv4Action::Direct
+    );
+}

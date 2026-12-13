@@ -1,0 +1,451 @@
+//! Platform route management for `cat_proxy`:
+//! - Linux/OpenWrt (`nft_chnroute`): independent `table inet easytier_catproxy` with `cn_v4`
+//!   interval set, fwmark, policy routing `table 100`, WAN inbound connmark (anti-SSH-lockout),
+//!   LAN masquerade, TCP SYN MSS clamping, and atomic zero-residue cleanup.
+//! - macOS/Windows (`dynamic_32`): dynamic `/32` routes, static bare-IP CIDR pre-installation,
+//!   and startup system DNS cache flush command builders.
+
+use std::{
+    collections::HashSet,
+    net::Ipv4Addr,
+};
+
+use cidr::Ipv4Cidr;
+use parking_lot::Mutex;
+
+pub const NFT_TABLE_NAME: &str = "easytier_catproxy";
+pub const DEFAULT_ROUTING_TABLE_ID: u32 = 100;
+pub const DEFAULT_PROXY_FWMARK: u32 = 0x51a1;
+pub const DEFAULT_BYPASS_SOCKET_MARK: u32 = 0x51a0;
+pub const DEFAULT_WAN_CONNMARK: u32 = 0x51a2;
+pub const DEFAULT_IP_RULE_PREF: u32 = 1000;
+
+/// Built-in non-routable / private / link-local / CGNAT IPv4 prefixes that must never be
+/// marked for proxy forwarding.
+pub const RESERVED_BYPASS_V4_CIDRS: &[&str] = &[
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "224.0.0.0/4",
+    "240.0.0.0/4",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandSpec {
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+impl CommandSpec {
+    pub fn new(program: impl Into<String>, args: Vec<String>) -> Self {
+        Self {
+            program: program.into(),
+            args,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NftChnrouteConfig {
+    pub tun_iface: String,
+    pub wan_ifaces: Vec<String>,
+    pub routing_table_id: u32,
+    pub proxy_fwmark: u32,
+    pub bypass_socket_mark: u32,
+    pub wan_connmark: u32,
+    pub ip_rule_pref: u32,
+    pub extra_bypass_cidrs: Vec<Ipv4Cidr>,
+}
+
+impl Default for NftChnrouteConfig {
+    fn default() -> Self {
+        Self {
+            tun_iface: "easytier0".to_owned(),
+            wan_ifaces: vec!["wan".to_owned(), "eth0".to_owned()],
+            routing_table_id: DEFAULT_ROUTING_TABLE_ID,
+            proxy_fwmark: DEFAULT_PROXY_FWMARK,
+            bypass_socket_mark: DEFAULT_BYPASS_SOCKET_MARK,
+            wan_connmark: DEFAULT_WAN_CONNMARK,
+            ip_rule_pref: DEFAULT_IP_RULE_PREF,
+            extra_bypass_cidrs: Vec::new(),
+        }
+    }
+}
+
+/// Render a self-contained, idempotent nftables ruleset in independent `table inet easytier_catproxy`.
+///
+/// Includes:
+/// - `cn_v4` interval set (private/reserved + CN CIDRs)
+/// - WAN inbound connmark (`ct mark set ...`) to prevent SSH/management lockout on WAN
+/// - `prerouting` (LAN clients) & `output` (local host) fwmark selection bypassing `socket_mark` & `cn_v4`
+/// - `postrouting` LAN masquerade out the EasyTier TUN interface
+/// - `forward` TCP SYN MSS clamping (`rt mtu`) to prevent PMTUD blackholes
+pub fn render_nft_chnroute_ruleset(cfg: &NftChnrouteConfig, cn_v4_cidrs: &[Ipv4Cidr]) -> String {
+    let mut elements = Vec::with_capacity(
+        RESERVED_BYPASS_V4_CIDRS.len() + cfg.extra_bypass_cidrs.len() + cn_v4_cidrs.len(),
+    );
+    for &reserved in RESERVED_BYPASS_V4_CIDRS {
+        elements.push(reserved.to_owned());
+    }
+    for cidr in &cfg.extra_bypass_cidrs {
+        elements.push(cidr.to_string());
+    }
+    for cidr in cn_v4_cidrs {
+        elements.push(cidr.to_string());
+    }
+
+    let wan_match = if cfg.wan_ifaces.is_empty() {
+        String::new()
+    } else {
+        let joined = cfg
+            .wan_ifaces
+            .iter()
+            .map(|iface| format!("\"{iface}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("iifname {{ {joined} }} ")
+    };
+
+    let mut out = String::new();
+    out.push_str(&format!(
+        "table inet {NFT_TABLE_NAME} {{\n"
+    ));
+    out.push_str("    set cn_v4 {\n");
+    out.push_str("        type ipv4_addr\n");
+    out.push_str("        flags interval\n");
+    out.push_str("        auto-merge\n");
+    if !elements.is_empty() {
+        out.push_str("        elements = {\n");
+        for (i, elem) in elements.iter().enumerate() {
+            let sep = if i + 1 == elements.len() { "" } else { "," };
+            out.push_str(&format!("            {elem}{sep}\n"));
+        }
+        out.push_str("        }\n");
+    }
+    out.push_str("    }\n\n");
+
+    // 1. Mark inbound WAN connections with wan_connmark so return traffic (e.g. SSH) never enters TUN.
+    out.push_str("    chain wan_in {\n");
+    out.push_str("        type filter hook prerouting priority mangle - 5; policy accept;\n");
+    out.push_str(&format!(
+        "        {wan_match}ct state new ct mark set 0x{:x}\n",
+        cfg.wan_connmark
+    ));
+    out.push_str("    }\n\n");
+
+    // 2. LAN / forwarded traffic marking.
+    out.push_str("    chain prerouting {\n");
+    out.push_str("        type filter hook prerouting priority mangle; policy accept;\n");
+    out.push_str(&format!("        iifname \"{}\" return\n", cfg.tun_iface));
+    out.push_str(&format!(
+        "        ct mark 0x{:x} return\n",
+        cfg.wan_connmark
+    ));
+    out.push_str(&format!(
+        "        meta mark 0x{:x} return\n",
+        cfg.bypass_socket_mark
+    ));
+    out.push_str("        ip daddr @cn_v4 return\n");
+    out.push_str(&format!(
+        "        meta nfproto ipv4 meta mark set 0x{:x}\n",
+        cfg.proxy_fwmark
+    ));
+    out.push_str("    }\n\n");
+
+    // 3. Locally generated traffic marking.
+    out.push_str("    chain output {\n");
+    out.push_str("        type route hook output priority mangle; policy accept;\n");
+    out.push_str(&format!(
+        "        ct mark 0x{:x} return\n",
+        cfg.wan_connmark
+    ));
+    out.push_str(&format!(
+        "        meta mark 0x{:x} return\n",
+        cfg.bypass_socket_mark
+    ));
+    out.push_str("        ip daddr @cn_v4 return\n");
+    out.push_str(&format!(
+        "        meta nfproto ipv4 meta mark set 0x{:x}\n",
+        cfg.proxy_fwmark
+    ));
+    out.push_str("    }\n\n");
+
+    // 4. LAN masquerade out of EasyTier TUN.
+    out.push_str("    chain postrouting {\n");
+    out.push_str("        type nat hook postrouting priority srcnat; policy accept;\n");
+    out.push_str(&format!(
+        "        oifname \"{}\" masquerade\n",
+        cfg.tun_iface
+    ));
+    out.push_str("    }\n\n");
+
+    // 5. TCP SYN MSS clamping on TUN forward path.
+    out.push_str("    chain forward {\n");
+    out.push_str("        type filter hook forward priority mangle; policy accept;\n");
+    out.push_str(&format!(
+        "        oifname \"{}\" tcp flags syn tcp option maxseg size set rt mtu\n",
+        cfg.tun_iface
+    ));
+    out.push_str(&format!(
+        "        iifname \"{}\" tcp flags syn tcp option maxseg size set rt mtu\n",
+        cfg.tun_iface
+    ));
+    out.push_str("    }\n");
+    out.push_str("}\n");
+    out
+}
+
+/// Policy routing setup commands for Linux/OpenWrt `nft_chnroute` mode (`table 100`).
+pub fn nft_chnroute_apply_commands(cfg: &NftChnrouteConfig) -> Vec<CommandSpec> {
+    let mark_hex = format!("0x{:x}", cfg.proxy_fwmark);
+    let table_str = cfg.routing_table_id.to_string();
+    let pref_str = cfg.ip_rule_pref.to_string();
+    vec![
+        CommandSpec::new(
+            "ip",
+            vec![
+                "rule".into(),
+                "add".into(),
+                "fwmark".into(),
+                mark_hex,
+                "lookup".into(),
+                table_str.clone(),
+                "pref".into(),
+                pref_str,
+            ],
+        ),
+        CommandSpec::new(
+            "ip",
+            vec![
+                "route".into(),
+                "replace".into(),
+                "default".into(),
+                "dev".into(),
+                cfg.tun_iface.clone(),
+                "table".into(),
+                table_str,
+            ],
+        ),
+    ]
+}
+
+/// One-shot cleanup commands for exit or crash-restart (zero residue).
+pub fn nft_chnroute_cleanup_commands(cfg: &NftChnrouteConfig) -> Vec<CommandSpec> {
+    let mark_hex = format!("0x{:x}", cfg.proxy_fwmark);
+    let table_str = cfg.routing_table_id.to_string();
+    vec![
+        CommandSpec::new(
+            "nft",
+            vec![
+                "delete".into(),
+                "table".into(),
+                "inet".into(),
+                NFT_TABLE_NAME.into(),
+            ],
+        ),
+        CommandSpec::new(
+            "ip",
+            vec![
+                "rule".into(),
+                "del".into(),
+                "fwmark".into(),
+                mark_hex,
+                "lookup".into(),
+                table_str.clone(),
+            ],
+        ),
+        CommandSpec::new(
+            "ip",
+            vec!["route".into(), "flush".into(), "table".into(), table_str],
+        ),
+    ]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DynamicRoutePlatform {
+    MacOs,
+    Windows,
+}
+
+impl DynamicRoutePlatform {
+    pub fn current() -> Self {
+        if cfg!(target_os = "windows") {
+            Self::Windows
+        } else {
+            Self::MacOs
+        }
+    }
+}
+
+/// Build OS commands to flush the system DNS cache on startup in `dynamic_32` mode.
+pub fn dns_cache_flush_commands(platform: DynamicRoutePlatform) -> Vec<CommandSpec> {
+    match platform {
+        DynamicRoutePlatform::MacOs => vec![
+            CommandSpec::new("dscacheutil", vec!["-flushcache".into()]),
+            CommandSpec::new("killall", vec!["-HUP".into(), "mDNSResponder".into()]),
+        ],
+        DynamicRoutePlatform::Windows => {
+            vec![CommandSpec::new("ipconfig", vec!["/flushdns".into()])]
+        }
+    }
+}
+
+/// Build OS command to add a dynamic `/32` host route pointing to `tun_iface`.
+pub fn dynamic_32_add_command(
+    platform: DynamicRoutePlatform,
+    ip: Ipv4Addr,
+    tun_iface: &str,
+) -> CommandSpec {
+    match platform {
+        DynamicRoutePlatform::MacOs => CommandSpec::new(
+            "route",
+            vec![
+                "-n".into(),
+                "add".into(),
+                "-host".into(),
+                format!("{ip}/32"),
+                "-interface".into(),
+                tun_iface.to_owned(),
+            ],
+        ),
+        DynamicRoutePlatform::Windows => CommandSpec::new(
+            "route",
+            vec![
+                "add".into(),
+                ip.to_string(),
+                "mask".into(),
+                "255.255.255.255".into(),
+                "0.0.0.0".into(),
+                "if".into(),
+                tun_iface.to_owned(),
+            ],
+        ),
+    }
+}
+
+/// Build OS command to delete a dynamic `/32` host route.
+pub fn dynamic_32_delete_command(platform: DynamicRoutePlatform, ip: Ipv4Addr) -> CommandSpec {
+    match platform {
+        DynamicRoutePlatform::MacOs => CommandSpec::new(
+            "route",
+            vec!["-n".into(), "delete".into(), "-host".into(), format!("{ip}/32")],
+        ),
+        DynamicRoutePlatform::Windows => {
+            CommandSpec::new("route", vec!["delete".into(), ip.to_string()])
+        }
+    }
+}
+
+/// Build OS command to pre-install a static bare-IP CIDR route pointing to `tun_iface`.
+pub fn static_cidr_add_command(
+    platform: DynamicRoutePlatform,
+    cidr: Ipv4Cidr,
+    tun_iface: &str,
+) -> CommandSpec {
+    match platform {
+        DynamicRoutePlatform::MacOs => CommandSpec::new(
+            "route",
+            vec![
+                "-n".into(),
+                "add".into(),
+                "-net".into(),
+                cidr.to_string(),
+                "-interface".into(),
+                tun_iface.to_owned(),
+            ],
+        ),
+        DynamicRoutePlatform::Windows => CommandSpec::new(
+            "route",
+            vec![
+                "add".into(),
+                cidr.first_address().to_string(),
+                "mask".into(),
+                cidr.mask().to_string(),
+                "0.0.0.0".into(),
+                "if".into(),
+                tun_iface.to_owned(),
+            ],
+        ),
+    }
+}
+
+/// Stateful tracker for `dynamic_32` routes (tracks installed `/32` and static CIDRs for cleanup).
+pub struct Dynamic32RouteManager {
+    platform: DynamicRoutePlatform,
+    tun_iface: String,
+    installed_hosts: Mutex<HashSet<Ipv4Addr>>,
+    installed_cidrs: Mutex<Vec<Ipv4Cidr>>,
+}
+
+impl Dynamic32RouteManager {
+    pub fn new(platform: DynamicRoutePlatform, tun_iface: impl Into<String>) -> Self {
+        Self {
+            platform,
+            tun_iface: tun_iface.into(),
+            installed_hosts: Mutex::new(HashSet::new()),
+            installed_cidrs: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn plan_startup_commands(&self, static_cidrs: &[Ipv4Cidr]) -> Vec<CommandSpec> {
+        let mut cmds = dns_cache_flush_commands(self.platform);
+        let mut guard = self.installed_cidrs.lock();
+        for &cidr in static_cidrs {
+            if !guard.contains(&cidr) {
+                guard.push(cidr);
+                cmds.push(static_cidr_add_command(self.platform, cidr, &self.tun_iface));
+            }
+        }
+        cmds
+    }
+
+    pub fn plan_install_host(&self, ip: Ipv4Addr) -> Option<CommandSpec> {
+        let mut guard = self.installed_hosts.lock();
+        if guard.insert(ip) {
+            Some(dynamic_32_add_command(self.platform, ip, &self.tun_iface))
+        } else {
+            None
+        }
+    }
+
+    pub fn plan_remove_host(&self, ip: Ipv4Addr) -> Option<CommandSpec> {
+        let mut guard = self.installed_hosts.lock();
+        if guard.remove(&ip) {
+            Some(dynamic_32_delete_command(self.platform, ip))
+        } else {
+            None
+        }
+    }
+
+    pub fn plan_cleanup_all(&self) -> Vec<CommandSpec> {
+        let mut cmds = Vec::new();
+        let hosts: Vec<Ipv4Addr> = {
+            let mut guard = self.installed_hosts.lock();
+            guard.drain().collect()
+        };
+        for ip in hosts {
+            cmds.push(dynamic_32_delete_command(self.platform, ip));
+        }
+        let cidrs: Vec<Ipv4Cidr> = {
+            let mut guard = self.installed_cidrs.lock();
+            guard.drain(..).collect()
+        };
+        for cidr in cidrs {
+            cmds.push(match self.platform {
+                DynamicRoutePlatform::MacOs => CommandSpec::new(
+                    "route",
+                    vec!["-n".into(), "delete".into(), "-net".into(), cidr.to_string()],
+                ),
+                DynamicRoutePlatform::Windows => CommandSpec::new(
+                    "route",
+                    vec!["delete".into(), cidr.first_address().to_string()],
+                ),
+            });
+        }
+        cmds
+    }
+}

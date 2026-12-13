@@ -90,6 +90,9 @@ use easytier::{
 #[path = "cli/discovery.rs"]
 mod discovery;
 
+#[path = "cli/cat_proxy.rs"]
+mod cat_proxy;
+
 rust_i18n::i18n!("locales", fallback = "en");
 
 #[derive(Parser, Debug)]
@@ -155,6 +158,12 @@ enum SubCommand {
         about = "publish or verify signed DNS TXT discovery records"
     )]
     Disc(discovery::DiscCommand),
+    #[command(
+        subcommand,
+        name = "cat-proxy",
+        about = "inspect and explain cat_proxy L3 split-routing decisions"
+    )]
+    CatProxy(cat_proxy::CatProxyCommand),
     #[command(about = "manage easytier-core as a system service")]
     Service(ServiceArgs),
     #[command(about = "show tcp/kcp proxy status")]
@@ -4059,13 +4068,12 @@ async fn main() -> Result<(), Error> {
     let locale = sys_locale::get_locale().unwrap_or_else(|| String::from("en-US"));
     rust_i18n::set_locale(&locale);
     let cli = Cli::parse();
-    #[cfg(feature = "dns-discovery")]
     let sub_command = match cli.sub_command {
+        #[cfg(feature = "dns-discovery")]
         SubCommand::Disc(command) => return command.run().await,
+        SubCommand::CatProxy(command) => return command.run(),
         command => command,
     };
-    #[cfg(not(feature = "dns-discovery"))]
-    let sub_command = cli.sub_command;
 
     let client = runtime_rpc_client(format!("tcp://{}", cli.rpc_portal).parse().unwrap());
     let handler = CommandHandler {
@@ -4081,6 +4089,7 @@ async fn main() -> Result<(), Error> {
     match sub_command {
         #[cfg(feature = "dns-discovery")]
         SubCommand::Disc(_) => unreachable!("handled before the RPC client is built"),
+        SubCommand::CatProxy(_) => unreachable!("handled before the RPC client is built"),
         SubCommand::Peer(peer_args) => match &peer_args.sub_command {
             Some(PeerSubCommand::List) => {
                 handler.handle_peer_list().await?;

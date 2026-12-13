@@ -670,6 +670,8 @@ struct Config {
     hostname: Option<String>,
     dns: Option<DnsConfig>,
     link_monitor: Option<LinkMonitorConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cat_proxy_config: Option<String>,
     instance_name: Option<String>,
     instance_id: Option<uuid::Uuid>,
     ipv4: Option<String>,
@@ -773,6 +775,10 @@ impl Default for TomlConfig {
 impl TomlConfig {
     pub fn link_monitor(&self) -> Option<LinkMonitorConfig> {
         self.config.lock().unwrap().link_monitor.clone()
+    }
+
+    pub fn cat_proxy_config(&self) -> Option<String> {
+        self.config.lock().unwrap().cat_proxy_config.clone()
     }
 
     fn normalize_config_source(config: &mut Config) {
