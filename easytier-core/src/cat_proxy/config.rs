@@ -74,10 +74,41 @@ impl FailAction {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExitSelectionMode {
+    /// Quality/latency-based selection with sticky flow bindings (default).
+    #[default]
+    Auto,
+    /// Strict ordered failover in `nodes:` list order, skipping offline or unusable peers.
+    Priority,
+}
+
+impl ExitSelectionMode {
+    pub fn parse(file: &str, line: usize, raw: &str) -> Result<Self, YamlError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "priority" => Ok(Self::Priority),
+            other => Err(YamlError::new(
+                file,
+                line,
+                format!("unsupported exit mode `{other}` (expected `auto` or `priority`)"),
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Priority => "priority",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExitGroupConfig {
     pub nodes: Vec<Ipv4Addr>,
     pub fail_action: FailAction,
+    pub mode: ExitSelectionMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -263,14 +294,18 @@ impl CatProxyConfig {
         self
     }
 
-    /// Resolve the exit nodes and fail action for a named exit group (`default` or custom group).
-    pub fn exit_group(&self, name: &str) -> Option<(&[Ipv4Addr], FailAction)> {
+    /// Resolve the exit nodes, fail action, and selection mode for a named exit group (`default` or custom group).
+    pub fn exit_group(&self, name: &str) -> Option<(&[Ipv4Addr], FailAction, ExitSelectionMode)> {
         if name.eq_ignore_ascii_case("default") {
-            Some((self.default_exit.as_slice(), FailAction::Reject))
+            Some((
+                self.default_exit.as_slice(),
+                FailAction::Reject,
+                ExitSelectionMode::Auto,
+            ))
         } else {
             self.exits
                 .get(name)
-                .map(|g| (g.nodes.as_slice(), g.fail_action))
+                .map(|g| (g.nodes.as_slice(), g.fail_action, g.mode))
         }
     }
 
@@ -367,6 +402,7 @@ fn parse_exits_map(
         let fields = group_val.as_map(file)?;
         let mut nodes = Vec::new();
         let mut fail_action = FailAction::Reject;
+        let mut mode = ExitSelectionMode::Auto;
         for (fk, fv) in fields {
             match fk.text.as_str() {
                 "nodes" => {
@@ -375,12 +411,15 @@ fn parse_exits_map(
                 "fail-action" => {
                     fail_action = FailAction::parse(file, fv.line, fv.as_str(file)?)?;
                 }
+                "mode" => {
+                    mode = ExitSelectionMode::parse(file, fv.line, fv.as_str(file)?)?;
+                }
                 other => {
                     return Err(YamlError::new(
                         file,
                         fk.line,
                         format!(
-                            "unsupported key `{other}` in exit group `{name}` (expected `nodes` or `fail-action`)"
+                            "unsupported key `{other}` in exit group `{name}` (expected `nodes`, `fail-action`, or `mode`)"
                         ),
                     ));
                 }
@@ -389,7 +428,11 @@ fn parse_exits_map(
         if exits
             .insert(
                 name.to_owned(),
-                ExitGroupConfig { nodes, fail_action },
+                ExitGroupConfig {
+                    nodes,
+                    fail_action,
+                    mode,
+                },
             )
             .is_some()
         {

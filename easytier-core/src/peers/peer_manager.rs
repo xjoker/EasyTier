@@ -1832,6 +1832,12 @@ impl PeerManagerCore {
         self.cat_proxy.load_full()
     }
 
+    pub fn reload_cat_proxy(
+        &self,
+    ) -> Option<Result<crate::cat_proxy::ReloadSummary, crate::cat_proxy::yaml::YamlError>> {
+        self.cat_proxy.load_full().map(|rt| rt.reload_from_file())
+    }
+
     pub async fn get_msg_dst_peer(&self, addr: &IpAddr) -> (Vec<PeerId>, bool) {
         self.outbound_packet_router.get_msg_dst_peer(addr).await
     }
@@ -2957,14 +2963,7 @@ impl PeerOutboundPacketRouter {
             .collect()
     }
 
-    async fn select_best_exit_peer(
-        &self,
-        candidate_peers: Vec<PeerId>,
-        flow_key: Option<crate::packet::FlowKey>,
-    ) -> Option<PeerId> {
-        if candidate_peers.is_empty() {
-            return None;
-        }
+    async fn build_exit_candidates(&self, candidate_peers: Vec<PeerId>) -> Vec<ExitCandidate> {
         let routes = self.peers.list_route_infos().await;
         let latency_first = self.context.packet_policy().latency_first;
         let registry = crate::peers::path::PathQualityRegistry::global();
@@ -3004,6 +3003,26 @@ impl PeerOutboundPacketRouter {
                 unusable,
             });
         }
+        candidates
+    }
+
+    pub(crate) fn select_priority_exit_peer(candidates: &[ExitCandidate]) -> Option<PeerId> {
+        candidates
+            .iter()
+            .find(|c| !c.unusable)
+            .or_else(|| candidates.first())
+            .map(|c| c.peer_id)
+    }
+
+    async fn select_best_exit_peer(
+        &self,
+        candidate_peers: Vec<PeerId>,
+        flow_key: Option<crate::packet::FlowKey>,
+    ) -> Option<PeerId> {
+        if candidate_peers.is_empty() {
+            return None;
+        }
+        let candidates = self.build_exit_candidates(candidate_peers).await;
 
         let mut bindings = self.exit_flow_bindings.lock();
         select_sticky_exit_peer(&candidates, flow_key, &mut bindings, std::time::Instant::now())
@@ -3012,6 +3031,7 @@ impl PeerOutboundPacketRouter {
     async fn select_exit_peer_from_ipv4_list(
         &self,
         exit_ips: &[Ipv4Addr],
+        mode: crate::cat_proxy::config::ExitSelectionMode,
         flow_key: Option<crate::packet::FlowKey>,
     ) -> Option<PeerId> {
         let mut candidate_peers = Vec::new();
@@ -3022,7 +3042,18 @@ impl PeerOutboundPacketRouter {
                 candidate_peers.push(peer_id);
             }
         }
-        self.select_best_exit_peer(candidate_peers, flow_key).await
+        match mode {
+            crate::cat_proxy::config::ExitSelectionMode::Auto => {
+                self.select_best_exit_peer(candidate_peers, flow_key).await
+            }
+            crate::cat_proxy::config::ExitSelectionMode::Priority => {
+                if candidate_peers.is_empty() {
+                    return None;
+                }
+                let candidates = self.build_exit_candidates(candidate_peers).await;
+                Self::select_priority_exit_peer(&candidates)
+            }
+        }
     }
 
     pub async fn get_msg_dst_peer_ipv4(&self, ipv4_addr: &Ipv4Addr) -> (Vec<PeerId>, bool) {
@@ -3052,16 +3083,21 @@ impl PeerOutboundPacketRouter {
                 if let crate::cat_proxy::CatProxyIpv4Action::ExitNodes {
                     nodes,
                     fail_action,
+                    mode,
                     ..
                 } = cat_proxy.resolve_ipv4(*ipv4_addr)
                 {
-                    let mut best = self.select_exit_peer_from_ipv4_list(&nodes, flow_key).await;
+                    let mut best = self
+                        .select_exit_peer_from_ipv4_list(&nodes, mode, flow_key)
+                        .await;
                     if best.is_none()
                         && fail_action == crate::cat_proxy::config::FailAction::Default
                     {
+                        let default_nodes = cat_proxy.default_exit_nodes();
                         best = self
                             .select_exit_peer_from_ipv4_list(
-                                cat_proxy.default_exit_nodes(),
+                                &default_nodes,
+                                crate::cat_proxy::config::ExitSelectionMode::Auto,
                                 flow_key,
                             )
                             .await;

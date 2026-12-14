@@ -10,6 +10,10 @@
 # Dry-run rule explanation with CLI:
 #   easytier-cli cat-proxy explain --config /etc/easytier/cat-proxy/config.yaml openai.com
 #   easytier-cli cat-proxy explain --config /etc/easytier/cat-proxy/config.yaml 192.168.1.1
+#
+# Zero-downtime hot reload (validates & compiles before atomic swap; keeps active rules on error):
+#   kill -HUP <easytier-core-pid>
+#   easytier-cli cat-proxy reload --config /etc/easytier/cat-proxy/config.yaml
 
 # Master switch for cat_proxy (true | false).
 enabled: true
@@ -28,14 +32,18 @@ default-exit:
 
 # Named exit groups referenced by rules.
 # Reserved names (cannot be used here): DIRECT, REJECT, default.
-# fail-action: `reject` (fail closed, default) | `default` (fallback to default-exit).
+# mode:        `auto` (default, quality/latency selection with flow stickiness)
+#              | `priority` (strict ordered failover in `nodes:` order, skipping offline/unusable peers)
+# fail-action: `reject` (fail closed, default) | `default` (fallback to default-exit when all nodes are offline).
 exits:
   ai:
+    mode: priority
     nodes:
       - 10.144.0.20
       - 10.144.0.21
     fail-action: reject
   streaming:
+    mode: auto
     nodes:
       - 10.144.0.30
     fail-action: default

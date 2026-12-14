@@ -603,12 +603,22 @@ impl RuleEngineHandle {
         }
     }
 
+    pub fn from_arc(engine: Arc<CompiledRuleEngine>) -> Self {
+        Self {
+            inner: Arc::new(ArcSwap::from(engine)),
+        }
+    }
+
     pub fn load(&self) -> arc_swap::Guard<Arc<CompiledRuleEngine>> {
         self.inner.load()
     }
 
     pub fn swap(&self, next: CompiledRuleEngine) -> Arc<CompiledRuleEngine> {
         self.inner.swap(Arc::new(next))
+    }
+
+    pub fn swap_arc(&self, next: Arc<CompiledRuleEngine>) -> Arc<CompiledRuleEngine> {
+        self.inner.swap(next)
     }
 }
 

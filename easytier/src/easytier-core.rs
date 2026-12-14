@@ -33,5 +33,53 @@ rust_i18n::i18n!("locales", fallback = "en");
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::process::ExitCode {
+    #[cfg(unix)]
+    spawn_cat_proxy_sighup_handler();
+
     core::main().await
+}
+
+#[cfg(unix)]
+fn spawn_cat_proxy_sighup_handler() {
+    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+        Ok(mut sighup) => {
+            tokio::spawn(async move {
+                while sighup.recv().await.is_some() {
+                    let results = easytier_core::cat_proxy::reload_all_active();
+                    if results.is_empty() {
+                        tracing::info!(
+                            "SIGHUP received, but no active cat_proxy runtime is registered"
+                        );
+                        continue;
+                    }
+                    for (source_file, outcome) in results {
+                        match outcome {
+                            Ok(summary) => {
+                                tracing::info!(
+                                    source_file = %summary.source_file,
+                                    rules = summary.rule_count,
+                                    exit_groups = summary.exit_group_count,
+                                    cleared_cache_entries = summary.cleared_cache_entries,
+                                    "cat_proxy hot reload succeeded (SIGHUP)"
+                                );
+                            }
+                            Err(err) => {
+                                tracing::error!(
+                                    source_file = %source_file,
+                                    error = %err,
+                                    "cat_proxy hot reload failed (SIGHUP); keeping existing rules active"
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "failed to install SIGHUP handler for cat_proxy hot reload"
+            );
+        }
+    }
 }

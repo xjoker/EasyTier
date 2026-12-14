@@ -56,6 +56,15 @@ impl IpDecisionCache {
         self.entries.read().is_empty()
     }
 
+    /// Clear all cached IP decisions (e.g. during hot reload so stale entries do not override new rules).
+    /// Returns the number of cleared entries.
+    pub fn clear(&self) -> usize {
+        let mut map = self.entries.write();
+        let count = map.len();
+        map.clear();
+        count
+    }
+
     /// Record a DNS-derived policy decision for `ip`.
     ///
     /// Enforces priority ordering: `REJECT > dedicated exit group > default > DIRECT`.

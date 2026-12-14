@@ -634,6 +634,7 @@ rules:
             group: "ai".to_owned(),
             nodes: vec![Ipv4Addr::new(10, 126, 126, 11)],
             fail_action: FailAction::Reject,
+            mode: crate::cat_proxy::config::ExitSelectionMode::Auto,
         }
     );
     assert!(
@@ -784,4 +785,307 @@ rules:
             .iter()
             .any(|c| c.program == "ip" && c.args.contains(&"flush".to_owned()))
     );
+}
+
+#[test]
+fn exit_selection_mode_parsing_and_explain() {
+    use crate::cat_proxy::config::ExitSelectionMode;
+
+    let yaml = r#"
+enabled: true
+default-exit:
+  - 10.144.0.10
+exits:
+  ai:
+    mode: priority
+    nodes:
+      - 10.144.0.20
+      - 10.144.0.21
+    fail-action: default
+  streaming:
+    mode: auto
+    nodes:
+      - 10.144.0.30
+    fail-action: reject
+  legacy:
+    nodes:
+      - 10.144.0.40
+rules:
+  - DOMAIN-SUFFIX,ai.example.com,ai
+  - DOMAIN-SUFFIX,stream.example.com,streaming
+  - DOMAIN-SUFFIX,legacy.example.com,legacy
+  - IP-CIDR,198.51.100.0/24,ai,no-resolve
+  - MATCH,default
+"#;
+    let cfg = CatProxyConfig::parse_str("modes.yaml", Path::new("."), yaml).unwrap();
+    assert_eq!(cfg.exits["ai"].mode, ExitSelectionMode::Priority);
+    assert_eq!(cfg.exits["ai"].fail_action, FailAction::Default);
+    assert_eq!(cfg.exits["streaming"].mode, ExitSelectionMode::Auto);
+    assert_eq!(cfg.exits["legacy"].mode, ExitSelectionMode::Auto);
+
+    let rt = CatProxyRuntime::from_config(cfg.clone()).unwrap();
+    assert_eq!(
+        rt.resolve_ipv4(Ipv4Addr::new(198, 51, 100, 7)),
+        CatProxyIpv4Action::ExitNodes {
+            group: "ai".to_owned(),
+            nodes: vec![Ipv4Addr::new(10, 144, 0, 20), Ipv4Addr::new(10, 144, 0, 21)],
+            fail_action: FailAction::Default,
+            mode: ExitSelectionMode::Priority,
+        }
+    );
+
+    let engine = CompiledRuleEngine::compile(&cfg).unwrap();
+    let explained_ai = explain_target(&cfg, &engine, "api.ai.example.com");
+    assert_eq!(explained_ai.exit_mode, Some(ExitSelectionMode::Priority));
+    assert_eq!(explained_ai.fail_action, Some(FailAction::Default));
+
+    let explained_default = explain_target(&cfg, &engine, "other.example.org");
+    assert_eq!(explained_default.exit_mode, Some(ExitSelectionMode::Auto));
+
+    let bad_mode_yaml = r#"
+enabled: true
+exits:
+  ai:
+    mode: random
+    nodes:
+      - 10.144.0.20
+"#;
+    let err = CatProxyConfig::parse_str("bad_mode.yaml", Path::new("."), bad_mode_yaml).unwrap_err();
+    assert!(
+        err.to_string().contains("unsupported exit mode"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn priority_exit_selection_strict_ordered_failover() {
+    use crate::peers::peer_manager::{ExitCandidate, PeerOutboundPacketRouter};
+
+    // 1. Primary healthy -> picked strictly first even if secondary has much lower latency/cost.
+    let candidates = vec![
+        ExitCandidate {
+            peer_id: 10,
+            cost: 250,
+            path_len: 2,
+            unusable: false,
+        },
+        ExitCandidate {
+            peer_id: 20,
+            cost: 15,
+            path_len: 1,
+            unusable: false,
+        },
+        ExitCandidate {
+            peer_id: 30,
+            cost: 10,
+            path_len: 1,
+            unusable: false,
+        },
+    ];
+    assert_eq!(
+        PeerOutboundPacketRouter::select_priority_exit_peer(&candidates),
+        Some(10)
+    );
+
+    // 2. Primary unusable -> skips primary, picks first healthy node in list order (20, not 30).
+    let primary_unusable = vec![
+        ExitCandidate {
+            peer_id: 10,
+            cost: 10,
+            path_len: 1,
+            unusable: true,
+        },
+        ExitCandidate {
+            peer_id: 20,
+            cost: 200,
+            path_len: 2,
+            unusable: false,
+        },
+        ExitCandidate {
+            peer_id: 30,
+            cost: 15,
+            path_len: 1,
+            unusable: false,
+        },
+    ];
+    assert_eq!(
+        PeerOutboundPacketRouter::select_priority_exit_peer(&primary_unusable),
+        Some(20)
+    );
+
+    // 3. All online nodes degraded (unusable) -> falls back to first online node in `nodes:` order.
+    let all_degraded = vec![
+        ExitCandidate {
+            peer_id: 10,
+            cost: 500,
+            path_len: 3,
+            unusable: true,
+        },
+        ExitCandidate {
+            peer_id: 20,
+            cost: 100,
+            path_len: 1,
+            unusable: true,
+        },
+    ];
+    assert_eq!(
+        PeerOutboundPacketRouter::select_priority_exit_peer(&all_degraded),
+        Some(10)
+    );
+
+    // 4. All nodes offline -> None (allowing `fail-action: default | reject` to trigger).
+    assert_eq!(
+        PeerOutboundPacketRouter::select_priority_exit_peer(&[]),
+        None
+    );
+}
+
+#[test]
+fn hot_reload_from_file_atomic_swap_and_invalid_yaml_rollback() {
+    use crate::cat_proxy::{
+        config::ExitSelectionMode, register_active_runtime, reload_all_active,
+        unregister_active_runtime,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("config.yaml");
+
+    let yaml_v1 = r#"
+enabled: true
+default-exit:
+  - 10.144.0.10
+exits:
+  ai:
+    mode: auto
+    nodes:
+      - 10.144.0.20
+    fail-action: reject
+rules:
+  - DOMAIN-SUFFIX,service.example.com,ai
+  - IP-CIDR,203.0.113.0/24,ai,no-resolve
+  - MATCH,default
+"#;
+    std::fs::write(&cfg_path, yaml_v1).unwrap();
+
+    let cfg = CatProxyConfig::load_from_file(&cfg_path).unwrap();
+    let rt = Arc::new(CatProxyRuntime::from_config(cfg).unwrap());
+
+    // Populate IpDecisionCache with a stale decision for 203.0.113.55 -> ai.
+    let target_ip = Ipv4Addr::new(203, 0, 113, 55);
+    rt.cache().record(
+        target_ip,
+        PolicyTarget::ExitGroup("ai".to_owned()),
+        Some("service.example.com"),
+        Duration::from_secs(300),
+        Instant::now(),
+    );
+    assert_eq!(rt.cache().len(), 1);
+    assert_eq!(
+        rt.resolve_ipv4(target_ip),
+        CatProxyIpv4Action::ExitNodes {
+            group: "ai".to_owned(),
+            nodes: vec![Ipv4Addr::new(10, 144, 0, 20)],
+            fail_action: FailAction::Reject,
+            mode: ExitSelectionMode::Auto,
+        }
+    );
+
+    // Write valid v2 config: switches `ai` to `mode: priority` with failover node,
+    // changes 203.0.113.0/24 to DIRECT, and adds a new `media` group.
+    let yaml_v2 = r#"
+enabled: true
+default-exit:
+  - 10.144.0.11
+exits:
+  ai:
+    mode: priority
+    nodes:
+      - 10.144.0.21
+      - 10.144.0.22
+    fail-action: default
+  media:
+    mode: priority
+    nodes:
+      - 10.144.0.30
+rules:
+  - DOMAIN-SUFFIX,service.example.com,media
+  - IP-CIDR,203.0.113.0/24,DIRECT,no-resolve
+  - IP-CIDR,198.51.100.0/24,ai,no-resolve
+  - MATCH,default
+"#;
+    std::fs::write(&cfg_path, yaml_v2).unwrap();
+
+    register_active_runtime(&rt);
+    let active_results = reload_all_active();
+    let matching = active_results
+        .into_iter()
+        .find(|(src, _)| src == &cfg_path.display().to_string())
+        .expect("registered runtime should be reloaded");
+    let summary = matching.1.expect("v2 reload should succeed");
+    assert_eq!(summary.rule_count, 4);
+    assert_eq!(summary.exit_group_count, 2);
+    assert_eq!(summary.cleared_cache_entries, 1);
+
+    // Stale cache was cleared, so 203.0.113.55 now resolves to DIRECT under v2 rules.
+    assert!(rt.cache().is_empty());
+    assert_eq!(rt.resolve_ipv4(target_ip), CatProxyIpv4Action::Direct);
+    assert_eq!(
+        rt.resolve_ipv4(Ipv4Addr::new(198, 51, 100, 9)),
+        CatProxyIpv4Action::ExitNodes {
+            group: "ai".to_owned(),
+            nodes: vec![Ipv4Addr::new(10, 144, 0, 21), Ipv4Addr::new(10, 144, 0, 22)],
+            fail_action: FailAction::Default,
+            mode: ExitSelectionMode::Priority,
+        }
+    );
+    assert_eq!(rt.default_exit_nodes(), vec![Ipv4Addr::new(10, 144, 0, 11)]);
+    // RuleEngineHandle (used by SplitDnsHandler) also reflects v2 immediately.
+    match rt.rules().load().eval_domain("api.service.example.com") {
+        DnsEvalOutcome::Matched(m) => {
+            assert_eq!(m.target, PolicyTarget::ExitGroup("media".to_owned()));
+        }
+        other => panic!("expected media match after reload, got {other:?}"),
+    }
+
+    // Re-populate cache, then write invalid YAML (unknown exit group & bad syntax) and attempt reload.
+    rt.cache().record(
+        Ipv4Addr::new(198, 51, 100, 42),
+        PolicyTarget::ExitGroup("media".to_owned()),
+        Some("service.example.com"),
+        Duration::from_secs(300),
+        Instant::now(),
+    );
+    let bad_yaml = r#"
+enabled: true
+exits:
+  ai:
+    mode: invalid_mode
+    nodes:
+      - 10.144.0.99
+rules:
+  - DOMAIN-SUFFIX,service.example.com,nonexistent_group
+"#;
+    std::fs::write(&cfg_path, bad_yaml).unwrap();
+
+    let err = rt.reload_from_file().unwrap_err();
+    assert!(
+        err.to_string().contains("unsupported exit mode"),
+        "expected parse error, got: {err}"
+    );
+
+    // Live v2 snapshot, RuleEngineHandle, and IpDecisionCache must be completely untouched!
+    assert_eq!(rt.cache().len(), 1);
+    assert_eq!(rt.resolve_ipv4(target_ip), CatProxyIpv4Action::Direct);
+    assert_eq!(
+        rt.resolve_ipv4(Ipv4Addr::new(198, 51, 100, 9)),
+        CatProxyIpv4Action::ExitNodes {
+            group: "ai".to_owned(),
+            nodes: vec![Ipv4Addr::new(10, 144, 0, 21), Ipv4Addr::new(10, 144, 0, 22)],
+            fail_action: FailAction::Default,
+            mode: ExitSelectionMode::Priority,
+        }
+    );
+    assert_eq!(rt.default_exit_nodes(), vec![Ipv4Addr::new(10, 144, 0, 11)]);
+
+    unregister_active_runtime(&rt);
 }

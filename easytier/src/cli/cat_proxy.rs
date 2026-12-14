@@ -18,6 +18,16 @@ pub(crate) enum CatProxyCommand {
         /// Domain name or IPv4/IPv6 address to explain.
         target: String,
     },
+    /// Validate an optional cat-proxy YAML config and send SIGHUP to running easytier-core process(es)
+    /// for zero-downtime hot reload.
+    Reload {
+        /// Optional path to the cat-proxy YAML configuration file to validate before sending SIGHUP.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Target easytier-core PID to signal with SIGHUP (auto-discovered via pgrep if omitted).
+        #[arg(long)]
+        pid: Option<u32>,
+    },
 }
 
 impl CatProxyCommand {
@@ -44,6 +54,9 @@ impl CatProxyCommand {
                     let nodes: Vec<String> =
                         result.exit_nodes.iter().map(ToString::to_string).collect();
                     println!("Exit Nodes:    {}", nodes.join(", "));
+                }
+                if let Some(exit_mode) = result.exit_mode {
+                    println!("Exit Mode:     {}", exit_mode.as_str());
                 }
                 if let Some(fail_action) = result.fail_action {
                     let fa = match fail_action {
@@ -74,6 +87,77 @@ impl CatProxyCommand {
                 }
                 Ok(())
             }
+            Self::Reload { config, pid } => {
+                if let Some(path) = config {
+                    let cfg = CatProxyConfig::load_from_file(&path)
+                        .map_err(|e| anyhow!("cat-proxy config validation failed: {e}"))?;
+                    let engine = CompiledRuleEngine::compile(&cfg)
+                        .map_err(|e| anyhow!("cat-proxy rules compilation failed: {e}"))?;
+                    println!(
+                        "Validated {} ({} rules, {} exit groups)",
+                        path.display(),
+                        engine.rules().len(),
+                        cfg.exits.len()
+                    );
+                }
+                send_sighup_reload(pid)
+            }
         }
     }
+}
+
+#[cfg(unix)]
+fn send_sighup_reload(pid: Option<u32>) -> anyhow::Result<()> {
+    let pids = match pid {
+        Some(p) => vec![p],
+        None => {
+            let output = std::process::Command::new("pgrep")
+                .args(["-x", "easytier-core"])
+                .output()
+                .map_err(|e| {
+                    anyhow!(
+                        "failed to run `pgrep -x easytier-core` ({e}); pass `--pid <pid>` or run `kill -HUP <pid>` directly"
+                    )
+                })?;
+            if !output.status.success() {
+                return Err(anyhow!(
+                    "no running `easytier-core` process found; pass `--pid <pid>` or run `kill -HUP <pid>`"
+                ));
+            }
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let parsed: Vec<u32> = stdout
+                .lines()
+                .filter_map(|line| line.trim().parse::<u32>().ok())
+                .collect();
+            if parsed.is_empty() {
+                return Err(anyhow!(
+                    "no running `easytier-core` PIDs parsed; pass `--pid <pid>` or run `kill -HUP <pid>`"
+                ));
+            }
+            parsed
+        }
+    };
+
+    for target_pid in pids {
+        let status = std::process::Command::new("kill")
+            .args(["-HUP", &target_pid.to_string()])
+            .status()
+            .map_err(|e| anyhow!("failed to execute `kill -HUP {target_pid}`: {e}"))?;
+        if !status.success() {
+            return Err(anyhow!(
+                "`kill -HUP {target_pid}` failed with exit status {status}"
+            ));
+        }
+        println!(
+            "Sent SIGHUP to easytier-core (pid={target_pid}); check easytier-core logs for hot-reload summary."
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn send_sighup_reload(_pid: Option<u32>) -> anyhow::Result<()> {
+    Err(anyhow!(
+        "SIGHUP hot reload is only supported on Unix systems"
+    ))
 }

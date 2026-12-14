@@ -13,11 +13,12 @@ mod tests;
 
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, LazyLock, Weak},
     time::Instant,
 };
 
-use config::{CatProxyConfig, FailAction};
+use arc_swap::ArcSwap;
+use config::{CatProxyConfig, ExitSelectionMode, FailAction};
 use decision::IpDecisionCache;
 use rules::{CompiledRuleEngine, DnsEvalOutcome, PolicyTarget, RuleEngineHandle, RuleSource};
 use yaml::YamlError;
@@ -34,28 +35,97 @@ pub enum CatProxyIpv4Action {
         group: String,
         nodes: Vec<Ipv4Addr>,
         fail_action: FailAction,
+        mode: ExitSelectionMode,
     },
+}
+
+/// Atomically swappable snapshot containing both `CatProxyConfig` and its `CompiledRuleEngine`
+/// so config and rules are always swapped together in a single lock-free operation.
+#[derive(Debug, Clone)]
+pub struct CatProxySnapshot {
+    pub config: CatProxyConfig,
+    pub compiled: Arc<CompiledRuleEngine>,
+}
+
+/// Summary returned by [`CatProxyRuntime::reload_from_file`] on a successful hot reload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReloadSummary {
+    pub source_file: String,
+    pub rule_count: usize,
+    pub exit_group_count: usize,
+    pub cleared_cache_entries: usize,
+}
+
+static ACTIVE_RUNTIMES: LazyLock<parking_lot::Mutex<Vec<Weak<CatProxyRuntime>>>> =
+    LazyLock::new(|| parking_lot::Mutex::new(Vec::new()));
+
+/// Register a live `CatProxyRuntime` so process-wide reload triggers (e.g. Unix `SIGHUP`)
+/// can hot-reload it without restarting the process or dropping tunnels.
+pub fn register_active_runtime(runtime: &Arc<CatProxyRuntime>) {
+    let mut list = ACTIVE_RUNTIMES.lock();
+    list.retain(|w| w.strong_count() > 0 && !std::ptr::eq(w.as_ptr(), Arc::as_ptr(runtime)));
+    list.push(Arc::downgrade(runtime));
+}
+
+/// Unregister a `CatProxyRuntime` from the process-wide reload registry.
+pub fn unregister_active_runtime(runtime: &Arc<CatProxyRuntime>) {
+    let mut list = ACTIVE_RUNTIMES.lock();
+    list.retain(|w| w.strong_count() > 0 && !std::ptr::eq(w.as_ptr(), Arc::as_ptr(runtime)));
+}
+
+/// Reload every active registered `CatProxyRuntime` from its YAML `source_file`.
+/// Invalid configs are rejected before swapping so existing rules remain active with zero disruption.
+pub fn reload_all_active() -> Vec<(String, Result<ReloadSummary, YamlError>)> {
+    let runtimes: Vec<Arc<CatProxyRuntime>> = {
+        let mut list = ACTIVE_RUNTIMES.lock();
+        let mut live = Vec::new();
+        list.retain(|w| {
+            if let Some(arc) = w.upgrade() {
+                live.push(arc);
+                true
+            } else {
+                false
+            }
+        });
+        live
+    };
+
+    runtimes
+        .into_iter()
+        .map(|rt| {
+            let source = rt.snapshot().config.source_file.clone();
+            let outcome = rt.reload_from_file();
+            (source, outcome)
+        })
+        .collect()
 }
 
 /// Active `cat_proxy` runtime attached to `PeerManagerCore` / `PeerOutboundPacketRouter`.
 pub struct CatProxyRuntime {
-    config: CatProxyConfig,
+    snapshot: ArcSwap<CatProxySnapshot>,
     rules: RuleEngineHandle,
     cache: Arc<IpDecisionCache>,
 }
 
 impl CatProxyRuntime {
     pub fn from_config(config: CatProxyConfig) -> Result<Self, YamlError> {
-        let compiled = CompiledRuleEngine::compile(&config)?;
+        let compiled = Arc::new(CompiledRuleEngine::compile(&config)?);
+        let rules = RuleEngineHandle::from_arc(compiled.clone());
+        let snapshot = ArcSwap::from_pointee(CatProxySnapshot { config, compiled });
         Ok(Self {
-            config,
-            rules: RuleEngineHandle::new(compiled),
+            snapshot,
+            rules,
             cache: Arc::new(IpDecisionCache::default()),
         })
     }
 
-    pub fn config(&self) -> &CatProxyConfig {
-        &self.config
+    /// Lock-free load of the current atomic `(CatProxyConfig, CompiledRuleEngine)` snapshot.
+    pub fn snapshot(&self) -> arc_swap::Guard<Arc<CatProxySnapshot>> {
+        self.snapshot.load()
+    }
+
+    pub fn config(&self) -> CatProxyConfig {
+        self.snapshot.load().config.clone()
     }
 
     pub fn rules(&self) -> &RuleEngineHandle {
@@ -66,37 +136,74 @@ impl CatProxyRuntime {
         &self.cache
     }
 
-    pub fn default_exit_nodes(&self) -> &[Ipv4Addr] {
-        &self.config.default_exit
+    pub fn default_exit_nodes(&self) -> Vec<Ipv4Addr> {
+        self.snapshot.load().config.default_exit.clone()
+    }
+
+    /// Re-read `source_file`, fully validate & compile rules BEFORE swapping, atomically swap the
+    /// `(config, compiled)` snapshot + `RuleEngineHandle`, and clear stale `IpDecisionCache` entries.
+    ///
+    /// On any parse or compile error, returns `Err` and leaves the live snapshot and cache untouched.
+    pub fn reload_from_file(&self) -> Result<ReloadSummary, YamlError> {
+        let source_file = self.snapshot.load().config.source_file.clone();
+        if source_file.is_empty() {
+            return Err(YamlError::new(
+                "<memory>",
+                1,
+                "cannot reload cat_proxy config: no source_file recorded",
+            ));
+        }
+
+        let next_config = CatProxyConfig::load_from_file(&source_file)?.with_env_overrides();
+        let next_compiled = Arc::new(CompiledRuleEngine::compile(&next_config)?);
+        let rule_count = next_compiled.rules().len();
+        let exit_group_count = next_config.exits.len();
+
+        let next_snapshot = Arc::new(CatProxySnapshot {
+            config: next_config,
+            compiled: next_compiled.clone(),
+        });
+        self.snapshot.store(next_snapshot);
+        self.rules.swap_arc(next_compiled);
+
+        let cleared_cache_entries = self.cache.clear();
+
+        Ok(ReloadSummary {
+            source_file,
+            rule_count,
+            exit_group_count,
+            cleared_cache_entries,
+        })
     }
 
     /// Resolve L3 IPv4 destination to an exit action:
     /// 1. Check `IpDecisionCache` (touching active flow timestamp).
     /// 2. Fall back to bare-IP rule engine evaluation (`eval_ip`).
     pub fn resolve_ipv4(&self, dst: Ipv4Addr) -> CatProxyIpv4Action {
+        let snap = self.snapshot.load();
         let now = Instant::now();
         let target = if let Some(cached) = self.cache.lookup_and_touch(dst, now) {
             cached
         } else {
-            let engine = self.rules.load();
-            match engine.eval_ip(IpAddr::V4(dst)) {
+            match snap.compiled.eval_ip(IpAddr::V4(dst)) {
                 Some(matched) => matched.target,
                 None => PolicyTarget::Direct,
             }
         };
 
-        self.action_for_target(&target)
+        Self::action_for_target(&snap.config, &target)
     }
 
-    fn action_for_target(&self, target: &PolicyTarget) -> CatProxyIpv4Action {
+    fn action_for_target(config: &CatProxyConfig, target: &PolicyTarget) -> CatProxyIpv4Action {
         match target {
             PolicyTarget::Direct => CatProxyIpv4Action::Direct,
             PolicyTarget::Reject => CatProxyIpv4Action::Reject,
-            PolicyTarget::ExitGroup(group) => match self.config.exit_group(group) {
-                Some((nodes, fail_action)) => CatProxyIpv4Action::ExitNodes {
+            PolicyTarget::ExitGroup(group) => match config.exit_group(group) {
+                Some((nodes, fail_action, mode)) => CatProxyIpv4Action::ExitNodes {
                     group: group.clone(),
                     nodes: nodes.to_vec(),
                     fail_action,
+                    mode,
                 },
                 None => CatProxyIpv4Action::Reject,
             },
@@ -115,6 +222,7 @@ pub struct ExplainResult {
     pub source_line: Option<usize>,
     pub target: String,
     pub exit_nodes: Vec<Ipv4Addr>,
+    pub exit_mode: Option<ExitSelectionMode>,
     pub fail_action: Option<FailAction>,
     pub dns_upstream: String,
     pub dns_servers: Vec<SocketAddr>,
@@ -144,7 +252,7 @@ pub fn explain_target(
                 None => (None, None, None, None, PolicyTarget::Direct, false),
             };
 
-        let (exit_nodes, fail_action) = target_exit_details(cfg, &target);
+        let (exit_nodes, fail_action, exit_mode) = target_exit_details(cfg, &target);
         return ExplainResult {
             input: trimmed.to_owned(),
             input_kind: "ip",
@@ -154,6 +262,7 @@ pub fn explain_target(
             source_line,
             target: target.to_string(),
             exit_nodes,
+            exit_mode,
             fail_action,
             dns_upstream: "none (bare IP, L3 evaluation)".to_owned(),
             dns_servers: Vec::new(),
@@ -168,7 +277,7 @@ pub fn explain_target(
 
     match engine.eval_domain(trimmed) {
         DnsEvalOutcome::Matched(m) => {
-            let (exit_nodes, fail_action) = target_exit_details(cfg, &m.target);
+            let (exit_nodes, fail_action, exit_mode) = target_exit_details(cfg, &m.target);
             let (dns_upstream, dns_servers) = dns_upstream_for_target(cfg, &m.target);
             let no_resolve_status = if m.skipped_no_resolve.is_empty() {
                 "none skipped; matched before any IP rule".to_owned()
@@ -187,6 +296,7 @@ pub fn explain_target(
                 source_line: Some(m.source.line),
                 target: m.target.to_string(),
                 exit_nodes,
+                exit_mode,
                 fail_action,
                 dns_upstream,
                 dns_servers,
@@ -214,6 +324,7 @@ pub fn explain_target(
                 source_line: Some(trigger_source.line),
                 target: "DEFERRED (depends on resolved IP)".to_owned(),
                 exit_nodes: Vec::new(),
+                exit_mode: None,
                 fail_action: None,
                 dns_upstream: "domestic pre-resolve -> overseas if non-DIRECT".to_owned(),
                 dns_servers: cfg.dns.domestic.clone(),
@@ -239,6 +350,7 @@ pub fn explain_target(
                 source_line: None,
                 target: "DIRECT (implicit)".to_owned(),
                 exit_nodes: Vec::new(),
+                exit_mode: None,
                 fail_action: None,
                 dns_upstream: "domestic".to_owned(),
                 dns_servers: cfg.dns.domestic.clone(),
@@ -249,13 +361,16 @@ pub fn explain_target(
     }
 }
 
-fn target_exit_details(cfg: &CatProxyConfig, target: &PolicyTarget) -> (Vec<Ipv4Addr>, Option<FailAction>) {
+fn target_exit_details(
+    cfg: &CatProxyConfig,
+    target: &PolicyTarget,
+) -> (Vec<Ipv4Addr>, Option<FailAction>, Option<ExitSelectionMode>) {
     match target {
         PolicyTarget::ExitGroup(name) => match cfg.exit_group(name) {
-            Some((nodes, fail_action)) => (nodes.to_vec(), Some(fail_action)),
-            None => (Vec::new(), Some(FailAction::Reject)),
+            Some((nodes, fail_action, mode)) => (nodes.to_vec(), Some(fail_action), Some(mode)),
+            None => (Vec::new(), Some(FailAction::Reject), None),
         },
-        PolicyTarget::Direct | PolicyTarget::Reject => (Vec::new(), None),
+        PolicyTarget::Direct | PolicyTarget::Reject => (Vec::new(), None, None),
     }
 }
 
@@ -365,7 +480,8 @@ mod service_impl {
         }
 
         pub async fn start(&self, cancel: CancellationToken) -> anyhow::Result<()> {
-            let cfg = self.runtime.config();
+            let snap = self.runtime.snapshot();
+            let cfg = &snap.config;
             let mut on_proxy_ip: Option<ProxyIpHook> = None;
 
             if cfg.apply_routes && !self.no_tun {
@@ -440,10 +556,13 @@ mod service_impl {
                 }
             }
 
+            register_active_runtime(&self.runtime);
+
             Ok(())
         }
 
         pub async fn stop(&self) {
+            unregister_active_runtime(&self.runtime);
             *self.dns_handler.lock() = None;
             if let Some(server) = self.dns_server.lock().await.take() {
                 server.shutdown_and_wait().await;
