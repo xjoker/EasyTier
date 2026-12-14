@@ -26,9 +26,24 @@ const ICMP_ECHO_REPLY: u8 = 0;
 const ICMP_ECHO_REQUEST: u8 = 8;
 const ICMPV6_ECHO_REQUEST: u8 = 128;
 const ICMPV6_ECHO_REPLY: u8 = 129;
+const TCP_HEADER_MIN_LEN: usize = 20;
+const TCP_FLAGS_OFFSET: usize = 13;
+const TCP_FLAG_ACK: u8 = 0x10;
 
 impl ParsedIpPacket<'_> {
     fn can_use_allow_record(&self, is_in: bool) -> bool {
+        if self.protocol == IP_PROTO_TCP {
+            if self.is_non_initial_fragment {
+                return false;
+            }
+            if is_in {
+                // Require the ACK bit for inbound TCP packets matching an outbound
+                // allow record so bare TCP SYN cannot bypass inbound ACL rules.
+                return self.transport_payload.len() >= TCP_HEADER_MIN_LEN
+                    && (self.transport_payload[TCP_FLAGS_OFFSET] & TCP_FLAG_ACK) != 0;
+            }
+            return true;
+        }
         let expected_type = match (self.protocol, is_in) {
             (IP_PROTO_ICMP, false) => ICMP_ECHO_REQUEST,
             (IP_PROTO_ICMP, true) => ICMP_ECHO_REPLY,
@@ -332,8 +347,8 @@ impl AclFilter {
                         if is_in { "inbound" } else { "outbound" },
                         packet.peer_manager_header()
                     );
-                    // allow all unknown packets
-                    return true;
+                    // Fail-closed: deny unparseable packets when ACL is enabled.
+                    return false;
                 }
             };
 
@@ -736,24 +751,33 @@ mod tests {
         for action in [Action::Drop, Action::Allow] {
             filter.reload_rules(Some(&Acl {
                 acl_v1: Some(AclV1 {
-                    chains: vec![Chain {
-                        name: "inbound".into(),
-                        chain_type: ChainType::Inbound as i32,
-                        enabled: true,
-                        default_action: action as i32,
-                        rules: [Protocol::Tcp, Protocol::Udp]
-                            .into_iter()
-                            .map(|protocol| Rule {
-                                name: format!("allow_{protocol:?}_8081"),
-                                enabled: true,
-                                action: Action::Allow as i32,
-                                protocol: protocol as i32,
-                                ports: vec!["8081".into()],
-                                ..Default::default()
-                            })
-                            .collect(),
-                        ..Default::default()
-                    }],
+                    chains: vec![
+                        Chain {
+                            name: "inbound".into(),
+                            chain_type: ChainType::Inbound as i32,
+                            enabled: true,
+                            default_action: action as i32,
+                            rules: [Protocol::Tcp, Protocol::Udp]
+                                .into_iter()
+                                .map(|protocol| Rule {
+                                    name: format!("allow_{protocol:?}_8081"),
+                                    enabled: true,
+                                    action: Action::Allow as i32,
+                                    protocol: protocol as i32,
+                                    ports: vec!["8081".into()],
+                                    ..Default::default()
+                                })
+                                .collect(),
+                            ..Default::default()
+                        },
+                        Chain {
+                            name: "outbound".into(),
+                            chain_type: ChainType::Outbound as i32,
+                            enabled: true,
+                            default_action: Action::Allow as i32,
+                            ..Default::default()
+                        },
+                    ],
                     ..Default::default()
                 }),
             }));
@@ -860,5 +884,136 @@ mod tests {
         filter.reload_rules(None);
 
         assert_eq!(filter.outbound_allow_records.len(), 0);
+    }
+
+    fn ipv4_tcp_packet(
+        src_ip: [u8; 4],
+        dst_ip: [u8; 4],
+        src_port: u16,
+        dst_port: u16,
+        tcp_flags: u8,
+    ) -> ZCPacket {
+        let mut bytes = vec![0u8; 40];
+        bytes[0] = 0x45;
+        bytes[2..4].copy_from_slice(&40u16.to_be_bytes());
+        bytes[9] = IP_PROTO_TCP;
+        bytes[12..16].copy_from_slice(&src_ip);
+        bytes[16..20].copy_from_slice(&dst_ip);
+        bytes[20..22].copy_from_slice(&src_port.to_be_bytes());
+        bytes[22..24].copy_from_slice(&dst_port.to_be_bytes());
+        bytes[32] = 0x50; // data offset = 5 (20 bytes)
+        bytes[33] = tcp_flags;
+        let mut pkt = ZCPacket::new_with_payload(&bytes);
+        pkt.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        pkt
+    }
+
+    #[tokio::test]
+    async fn acl_fail_closed_drops_unparseable_packets_and_omitted_chains() {
+        let filter = AclFilter::new();
+        filter.reload_rules(Some(&Acl {
+            acl_v1: Some(AclV1 {
+                chains: vec![Chain {
+                    name: "inbound".into(),
+                    chain_type: ChainType::Inbound as i32,
+                    enabled: true,
+                    default_action: Action::Allow as i32,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        }));
+
+        // Unparseable payload must fail closed (return false) when ACL is enabled.
+        let mut garbage = ZCPacket::new_with_payload(&[0x00, 0x01, 0x02]);
+        garbage.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        assert!(
+            !filter.process_packet_with_acl(
+                &garbage,
+                true,
+                Some(Ipv4Addr::new(10, 0, 0, 2)),
+                |_| false,
+                &TestRoute,
+            ),
+            "unparseable packet must be denied when ACL is enabled"
+        );
+
+        // Omitted Outbound chain must fail closed (Action::Drop).
+        let outbound_tcp = ipv4_tcp_packet([10, 0, 0, 1], [10, 0, 0, 2], 12345, 443, 0x02);
+        assert!(
+            !filter.process_packet_with_acl(
+                &outbound_tcp,
+                false,
+                Some(Ipv4Addr::new(10, 0, 0, 1)),
+                |_| false,
+                &TestRoute,
+            ),
+            "omitted Outbound chain must default to Drop"
+        );
+    }
+
+    #[tokio::test]
+    async fn tcp_outbound_allow_record_rejects_bare_syn_and_allows_syn_ack() {
+        let filter = AclFilter::new();
+        filter.reload_rules(Some(&Acl {
+            acl_v1: Some(AclV1 {
+                chains: vec![
+                    Chain {
+                        name: "outbound".into(),
+                        chain_type: ChainType::Outbound as i32,
+                        enabled: true,
+                        default_action: Action::Allow as i32,
+                        ..Default::default()
+                    },
+                    Chain {
+                        name: "inbound".into(),
+                        chain_type: ChainType::Inbound as i32,
+                        enabled: true,
+                        default_action: Action::Drop as i32,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
+        }));
+
+        let local_ip = Ipv4Addr::new(10, 0, 0, 1);
+
+        // Outbound TCP SYN is allowed and records an OutboundAllowRecord.
+        let out_syn = ipv4_tcp_packet([10, 0, 0, 1], [10, 0, 0, 2], 12345, 443, 0x02);
+        assert!(filter.process_packet_with_acl(
+            &out_syn,
+            false,
+            Some(local_ip),
+            |_| false,
+            &TestRoute,
+        ));
+        assert_eq!(filter.outbound_allow_records.len(), 1);
+
+        // Inbound bare TCP SYN (no ACK bit) must NOT bypass via OutboundAllowRecord.
+        let in_bare_syn = ipv4_tcp_packet([10, 0, 0, 2], [10, 0, 0, 1], 443, 12345, 0x02);
+        assert!(
+            !filter.process_packet_with_acl(
+                &in_bare_syn,
+                true,
+                Some(local_ip),
+                |_| false,
+                &TestRoute,
+            ),
+            "bare TCP SYN return packet must not bypass inbound ACL"
+        );
+
+        // Inbound TCP SYN-ACK (ACK bit set) matches the OutboundAllowRecord and is allowed.
+        let in_syn_ack = ipv4_tcp_packet([10, 0, 0, 2], [10, 0, 0, 1], 443, 12345, 0x12);
+        assert!(
+            filter.process_packet_with_acl(
+                &in_syn_ack,
+                true,
+                Some(local_ip),
+                |_| false,
+                &TestRoute,
+            ),
+            "TCP SYN-ACK return packet should be allowed via OutboundAllowRecord"
+        );
     }
 }

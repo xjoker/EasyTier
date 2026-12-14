@@ -272,6 +272,16 @@ impl AclProcessor {
     }
 
     fn build_default_actions(acl_config: &Acl) -> (Action, Action, Action) {
+        let has_configured_chains = acl_config
+            .acl_v1
+            .as_ref()
+            .is_some_and(|v1| !v1.chains.is_empty());
+        let missing_chain_default = if has_configured_chains {
+            Action::Drop
+        } else {
+            Action::Allow
+        };
+
         let default_inbound_action = acl_config
             .acl_v1
             .as_ref()
@@ -281,7 +291,7 @@ impl AclProcessor {
                     .find(|c| c.enabled && c.chain_type == ChainType::Inbound as i32)
             })
             .map(|c| c.default_action())
-            .unwrap_or(Action::Allow);
+            .unwrap_or(missing_chain_default);
 
         let default_outbound_action = acl_config
             .acl_v1
@@ -292,7 +302,7 @@ impl AclProcessor {
                     .find(|c| c.enabled && c.chain_type == ChainType::Outbound as i32)
             })
             .map(|c| c.default_action())
-            .unwrap_or(Action::Allow);
+            .unwrap_or(missing_chain_default);
 
         let default_forward_action = acl_config
             .acl_v1
@@ -303,7 +313,7 @@ impl AclProcessor {
                     .find(|c| c.enabled && c.chain_type == ChainType::Forward as i32)
             })
             .map(|c| c.default_action())
-            .unwrap_or(Action::Allow);
+            .unwrap_or(missing_chain_default);
 
         (
             default_inbound_action,
@@ -1034,7 +1044,7 @@ mod tests {
     #[test]
     fn test_default_actions_skip_disabled_chains() {
         let chains = [
-            (ChainType::Inbound, false, Action::Drop),
+            (ChainType::Inbound, false, Action::Allow),
             (ChainType::Outbound, false, Action::Allow),
             (ChainType::Outbound, true, Action::Drop),
             (ChainType::Forward, false, Action::Drop),
@@ -1056,9 +1066,10 @@ mod tests {
             }),
         };
 
+        // Disabled Inbound chain is skipped and omitted chain fails closed to Action::Drop.
         assert_eq!(
             AclProcessor::build_default_actions(&acl_config),
-            (Action::Allow, Action::Drop, Action::Allow),
+            (Action::Drop, Action::Drop, Action::Allow),
         );
     }
 

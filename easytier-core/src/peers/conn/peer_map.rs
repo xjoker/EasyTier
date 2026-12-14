@@ -29,7 +29,7 @@ use crate::{
 
 use super::{
     peer::Peer,
-    peer_conn::{PeerConn, PeerConnId},
+    peer_conn::{PeerConn, PeerConnAbortHandle, PeerConnId},
 };
 use crate::peers::{
     PacketRecvChan,
@@ -43,6 +43,7 @@ pub struct PeerMap {
     packet_send: PacketRecvChan,
     routes: RwLock<Vec<ArcRoute>>,
     alive_client_urls: Arc<Mutex<HashMap<url::Url, HashSet<PeerConnId>>>>,
+    active_conn_handles: Arc<DashMap<PeerId, Vec<(PeerConnId, PeerConnAbortHandle)>>>,
 }
 
 impl PeerMap {
@@ -63,6 +64,7 @@ impl PeerMap {
             packet_send,
             routes: RwLock::new(Vec::new()),
             alive_client_urls: Arc::new(Mutex::new(HashMap::new())),
+            active_conn_handles: Arc::new(DashMap::with_shard_amount(small_map_shard_amount())),
         }
     }
 
@@ -81,6 +83,7 @@ impl PeerMap {
         }
         let _ = self.maintain_alive_client_urls(&peer_conn);
         let peer_id = peer_conn.get_peer_id();
+        self.register_conn_abort_handle(peer_id, &peer_conn);
         let no_entry = self.peer_map.get(&peer_id).is_none();
         if no_entry {
             let new_peer = Peer::new(peer_id, self.packet_send.clone(), self.context.clone());
@@ -370,14 +373,61 @@ impl PeerMap {
         }
     }
 
+    fn register_conn_abort_handle(&self, peer_id: PeerId, peer_conn: &PeerConn) {
+        let conn_id = peer_conn.get_conn_id();
+        let handle = peer_conn.abort_handle();
+        let close_notifier = peer_conn.get_close_notifier();
+        self.active_conn_handles
+            .entry(peer_id)
+            .or_default()
+            .push((conn_id, handle));
+
+        let active_handles_weak = Arc::downgrade(&self.active_conn_handles);
+        tokio::spawn(async move {
+            if let Some(mut waiter) = close_notifier.get_waiter().await {
+                let _ = waiter.recv().await;
+            }
+            let Some(active_handles) = active_handles_weak.upgrade() else {
+                return;
+            };
+            let remove_peer_entry = {
+                if let Some(mut entry) = active_handles.get_mut(&peer_id) {
+                    entry.retain(|(id, _)| id != &conn_id);
+                    entry.is_empty()
+                } else {
+                    false
+                }
+            };
+            if remove_peer_entry {
+                active_handles.remove_if(&peer_id, |_, handles| handles.is_empty());
+            }
+        });
+    }
+
     pub async fn close_peer(&self, peer_id: PeerId) -> Result<(), TunnelError> {
+        self.force_evict_peer(peer_id).await
+    }
+
+    pub async fn force_evict_peer(&self, peer_id: PeerId) -> Result<(), TunnelError> {
         let remove_ret = self.peer_map.remove(&peer_id);
         shrink_dashmap(&self.peer_map, None);
+
+        let aborted_conns = if let Some((_, handles)) = self.active_conn_handles.remove(&peer_id) {
+            let count = handles.len();
+            for (_, handle) in handles {
+                handle.force_abort();
+            }
+            shrink_dashmap(&self.active_conn_handles, None);
+            count
+        } else {
+            0
+        };
 
         self.context.issue_event(PeerEvent::PeerRemoved(peer_id));
         tracing::info!(
             ?peer_id,
             has_old_value = ?remove_ret.is_some(),
+            aborted_conns,
             peer_ref_counter = ?remove_ret.map(|v| Arc::strong_count(&v.1)),
             "peer is closed"
         );

@@ -2400,6 +2400,7 @@ struct PeerRouteServiceImpl {
     session_operation: AsyncRwLock<()>,
 
     interface: Mutex<Option<RouteInterfaceBox>>,
+    pending_untrusted_peers: std::sync::Mutex<BTreeSet<PeerId>>,
 
     cost_calculator: std::sync::RwLock<Option<RouteCostCalculator>>,
     route_table: OspfRouteTable,
@@ -2457,6 +2458,7 @@ impl PeerRouteServiceImpl {
             session_operation: AsyncRwLock::new(()),
 
             interface: Mutex::new(None),
+            pending_untrusted_peers: std::sync::Mutex::new(BTreeSet::new()),
 
             cost_calculator: std::sync::RwLock::new(Some(Box::new(DefaultRouteCostCalculator))),
 
@@ -3381,18 +3383,33 @@ impl PeerRouteServiceImpl {
     }
 
     async fn disconnect_untrusted_peers(&self, untrusted_peers: &[PeerId]) {
-        if untrusted_peers.is_empty() {
-            return;
+        {
+            let mut pending = self.pending_untrusted_peers.lock().unwrap();
+            pending.extend(untrusted_peers.iter().copied());
+            if pending.is_empty() {
+                return;
+            }
         }
 
         let interface = self.interface.lock().await;
         let Some(interface) = interface.as_ref() else {
+            let pending_count = self.pending_untrusted_peers.lock().unwrap().len();
+            tracing::warn!(
+                pending_count,
+                ?untrusted_peers,
+                "route interface not ready; queued untrusted peers for eviction"
+            );
             return;
         };
 
-        for peer_id in untrusted_peers {
+        let to_disconnect: Vec<PeerId> = {
+            let mut pending = self.pending_untrusted_peers.lock().unwrap();
+            std::mem::take(&mut *pending).into_iter().collect()
+        };
+
+        for peer_id in to_disconnect {
             tracing::warn!(?peer_id, "disconnecting untrusted peer");
-            interface.close_peer(*peer_id).await;
+            interface.close_peer(peer_id).await;
         }
     }
 
@@ -4651,6 +4668,7 @@ impl Drop for PeerRoute {
 impl Route for PeerRoute {
     async fn open(&self, interface: RouteInterfaceBox) -> Result<u8, ()> {
         *self.service_impl.interface.lock().await = Some(interface);
+        self.service_impl.disconnect_untrusted_peers(&[]).await;
         self.start().await;
         Ok(1)
     }
@@ -6671,5 +6689,42 @@ mod tests {
             3,
             &hop_clean_2hop,
         ));
+    }
+
+    #[tokio::test]
+    async fn disconnect_untrusted_peers_queues_when_interface_missing_and_flushes() {
+        struct RecordingCloseInterface {
+            closed: Arc<std::sync::Mutex<Vec<PeerId>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl RouteInterface for RecordingCloseInterface {
+            async fn list_peers(&self) -> Vec<PeerId> {
+                Vec::new()
+            }
+            fn my_peer_id(&self) -> PeerId {
+                1
+            }
+            async fn close_peer(&self, peer_id: PeerId) {
+                self.closed.lock().unwrap().push(peer_id);
+            }
+        }
+
+        let service_impl = test_service_impl(1);
+        // Interface is None: untrusted peers must be queued, not silently dropped.
+        service_impl.disconnect_untrusted_peers(&[42, 43]).await;
+        assert_eq!(
+            service_impl.pending_untrusted_peers.lock().unwrap().len(),
+            2
+        );
+
+        let closed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        *service_impl.interface.lock().await = Some(Box::new(RecordingCloseInterface {
+            closed: closed.clone(),
+        }));
+        service_impl.disconnect_untrusted_peers(&[]).await;
+
+        assert_eq!(*closed.lock().unwrap(), vec![42, 43]);
+        assert!(service_impl.pending_untrusted_peers.lock().unwrap().is_empty());
     }
 }

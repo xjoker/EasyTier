@@ -919,6 +919,21 @@ impl RelayPeerMap {
 
         tracing::debug!(?peer_id, "RelayPeerMap removed peer relay state");
     }
+
+    /// Force-evict a peer: remove all relay state AND invalidate/remove its
+    /// session from PeerSessionStore so evicted or untrusted peers cannot
+    /// continue using a ghost relay session.
+    pub fn purge_peer(&self, peer_id: PeerId) {
+        let network = self.context.network_identity();
+        let key = SessionKey::new(network.network_name, peer_id);
+        if let Some(session) = self.peer_session_store.get(&key) {
+            session.invalidate();
+        }
+        self.peer_session_store.remove(&key);
+        self.remove_peer(peer_id);
+
+        tracing::info!(?peer_id, "RelayPeerMap purged peer relay state and session");
+    }
 }
 
 #[cfg(test)]
@@ -1545,6 +1560,42 @@ mod tests {
         .expect("background warm_session handshake must complete");
         assert!(cold_a.warm_session(2, NextHopPolicy::LeastCost));
         assert!(cold_b.has_session_without_touch(1));
+    }
+
+    #[tokio::test]
+    async fn purge_peer_invalidates_and_removes_relay_session() {
+        let (relay_a, relay_b, transport_a, _transport_b) = relay_test_pair();
+        assert!(!relay_a.warm_session(2, NextHopPolicy::LeastCost));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !relay_a.has_session_without_touch(2) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("relay handshake must complete");
+
+        let mut pkt = ZCPacket::new_with_payload(b"before-evict");
+        pkt.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        relay_a
+            .send_msg(pkt, 2, NextHopPolicy::LeastCost)
+            .await
+            .unwrap();
+        let mut sent = transport_a.packets.lock().unwrap().pop().unwrap();
+        assert!(relay_b.decrypt_if_needed(&mut sent).await.unwrap());
+        assert_eq!(sent.payload(), b"before-evict");
+
+        let key = SessionKey::new(relay_b.context.network_identity().network_name, 1);
+        let old_session = relay_b.peer_session_store.get(&key).unwrap();
+        assert!(old_session.is_valid());
+        assert!(relay_b.has_state(1));
+
+        // Force-evict peer 1 on relay_b.
+        relay_b.purge_peer(1);
+
+        assert!(!relay_b.has_state(1));
+        assert!(!relay_b.has_session_without_touch(1));
+        assert!(!old_session.is_valid());
+        assert!(relay_b.peer_session_store.get(&key).is_none());
     }
 }
 

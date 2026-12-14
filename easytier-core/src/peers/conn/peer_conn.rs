@@ -215,26 +215,66 @@ impl TunnelFilter for PeerSessionTunnelFilter {
         }
 
         let from_peer_id = hdr.from_peer_id.get();
-        if from_peer_id == 0 {
-            return Some(Ok(data));
-        }
-
         let Some(peer_id) = self.peer_id.load() else {
             return Some(Ok(data));
         };
 
+        let my_peer_id = self.my_peer_id.load();
+        let to_peer_id = hdr.to_peer_id.get();
+
+        if from_peer_id == 0 {
+            if to_peer_id == my_peer_id && !hdr.is_encrypted() {
+                tracing::warn!(
+                    link_peer_id = ?peer_id,
+                    ?to_peer_id,
+                    packet_type = hdr.packet_type,
+                    "PeerSessionTunnelFilter: dropping unencrypted zero-source packet in secure_mode"
+                );
+                return None;
+            }
+            return Some(Ok(data));
+        }
+
         if from_peer_id != peer_id {
+            if to_peer_id == my_peer_id && !hdr.is_encrypted() {
+                tracing::warn!(
+                    ?from_peer_id,
+                    link_peer_id = ?peer_id,
+                    ?to_peer_id,
+                    packet_type = hdr.packet_type,
+                    "PeerSessionTunnelFilter: dropping unencrypted spoofed packet in secure_mode"
+                );
+                return None;
+            }
             return Some(Ok(data));
         }
 
         let session_guard = self.session.load();
-        let Some(session) = session_guard.as_deref() else {
+        let Some(session) = session_guard.as_ref() else {
+            if to_peer_id == my_peer_id && !hdr.is_encrypted() {
+                tracing::warn!(
+                    ?from_peer_id,
+                    ?to_peer_id,
+                    packet_type = hdr.packet_type,
+                    "PeerSessionTunnelFilter: dropping unencrypted packet without session in secure_mode"
+                );
+                return None;
+            }
             return Some(Ok(data));
         };
 
-        let my_peer_id = self.my_peer_id.load();
-        if hdr.to_peer_id.get() != my_peer_id {
+        if to_peer_id != my_peer_id {
             return Some(Ok(data));
+        }
+
+        if !hdr.is_encrypted() {
+            tracing::warn!(
+                ?from_peer_id,
+                ?to_peer_id,
+                packet_type = hdr.packet_type,
+                "PeerSessionTunnelFilter: dropping unencrypted direct packet in secure_mode"
+            );
+            return None;
         }
 
         if let Err(e) = session.decrypt_payload(from_peer_id, my_peer_id, &mut data) {
@@ -291,6 +331,31 @@ impl PeerConnCloseNotify {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct PeerConnAbortHandle {
+    tasks: Arc<parking_lot::Mutex<JoinSet<Result<(), TunnelError>>>>,
+    close_event_notifier: Arc<PeerConnCloseNotify>,
+    session_filter: PeerSessionTunnelFilter,
+    peer_session_store: Arc<PeerSessionStore>,
+    network_name: String,
+    peer_id: PeerId,
+}
+
+impl PeerConnAbortHandle {
+    pub(crate) fn force_abort(&self) {
+        self.tasks.lock().abort_all();
+        self.close_event_notifier.notify_close();
+        if let Some(session) = self.session_filter.session.load_full() {
+            session.invalidate();
+        }
+        let key = SessionKey::new(self.network_name.clone(), self.peer_id);
+        if let Some(session) = self.peer_session_store.get(&key) {
+            session.invalidate();
+        }
+        self.peer_session_store.remove(&key);
+    }
+}
+
 pub struct PeerConn {
     conn_id: PeerConnId,
     origin: PeerConnectionOrigin,
@@ -310,7 +375,7 @@ pub struct PeerConn {
     recv: Mutex<Option<Pin<Box<dyn ZCPacketStream>>>>,
     tunnel_info: Option<TunnelInfo>,
 
-    tasks: JoinSet<Result<(), TunnelError>>,
+    tasks: Arc<parking_lot::Mutex<JoinSet<Result<(), TunnelError>>>>,
 
     info: Option<HandshakeRequest>,
     is_client: Option<bool>,
@@ -428,7 +493,7 @@ impl PeerConn {
             recv: Mutex::new(Some(recv)),
             tunnel_info,
 
-            tasks: JoinSet::new(),
+            tasks: Arc::new(parking_lot::Mutex::new(JoinSet::new())),
 
             info: None,
             is_client: None,
@@ -1585,7 +1650,7 @@ impl PeerConn {
             .context
             .recv_limiter(&conn_info_for_instrument.network_name, is_foreign_network);
 
-        self.tasks.spawn(
+        self.tasks.lock().spawn(
             async move {
                 tracing::info!("start recving peer conn packet");
                 let mut task_ret = Ok(());
@@ -1696,7 +1761,7 @@ impl PeerConn {
         let close_event_notifier = self.close_event_notifier.clone();
         let conn_id = self.conn_id;
 
-        self.tasks.spawn(
+        self.tasks.lock().spawn(
             async move {
                 pingpong.pingpong().await;
 
@@ -1873,11 +1938,29 @@ impl PeerConn {
     pub fn get_my_peer_id(&self) -> PeerId {
         self.my_peer_id
     }
+
+    pub(crate) fn abort_handle(&self) -> PeerConnAbortHandle {
+        let network_name = self
+            .info
+            .as_ref()
+            .map(|info| info.network_name.clone())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| self.context.network_identity().network_name);
+        PeerConnAbortHandle {
+            tasks: self.tasks.clone(),
+            close_event_notifier: self.close_event_notifier.clone(),
+            session_filter: self.session_filter.clone(),
+            peer_session_store: self.peer_session_store.clone(),
+            network_name,
+            peer_id: self.get_peer_id(),
+        }
+    }
 }
 
 impl Drop for PeerConn {
     fn drop(&mut self) {
-        // if someone drop a conn manually, the notifier is not called.
+        // if someone drop a conn manually, abort tasks and notify close immediately.
+        self.tasks.lock().abort_all();
         self.close_event_notifier.notify_close();
     }
 }
@@ -2414,5 +2497,63 @@ mod tests {
                 "strict policy ({cp} <-> {sp}) must reject classical"
             );
         }
+    }
+
+    #[test]
+    fn secure_mode_filter_drops_spoofed_plaintext_and_tags_direct_decrypt() {
+        let filter = PeerSessionTunnelFilter::new_with_peer(20, true);
+        filter.set_peer_id(10);
+        let session = Arc::new(PeerSession::new(
+            10,
+            [0x42u8; 32],
+            1,
+            1,
+            "aes-gcm".to_string(),
+            "aes-gcm".to_string(),
+            None,
+        ));
+        filter.set_session(session.clone());
+
+        // 1. Plaintext spoofed packet (from_peer_id != link peer_id, is_encrypted == false) must be dropped.
+        let mut spoofed = ZCPacket::new_with_payload(b"spoofed-plaintext");
+        spoofed.fill_peer_manager_hdr(99, 20, PacketType::Data as u8);
+        assert!(
+            filter.after_received(Ok(spoofed)).is_none(),
+            "plaintext packet with spoofed from_peer_id must be dropped in secure_mode"
+        );
+
+        // 2. Relayed encrypted packet (from_peer_id != link peer_id, is_encrypted == true) passes through untagged.
+        let mut relayed = ZCPacket::new_with_payload(b"relayed-ciphertext");
+        relayed.fill_peer_manager_hdr(99, 20, PacketType::Data as u8);
+        relayed
+            .mut_peer_manager_header()
+            .unwrap()
+            .set_encrypted(true);
+        let relayed_out = filter
+            .after_received(Ok(relayed))
+            .expect("encrypted relayed packet must pass through to relay_peer_map")
+            .unwrap();
+        assert!(relayed_out.peer_session.is_none());
+        assert!(relayed_out.peer_manager_header().unwrap().is_encrypted());
+
+        // 3. Direct plaintext packet (is_encrypted == false) must also be dropped in secure_mode.
+        let mut direct_plain = ZCPacket::new_with_payload(b"direct-plaintext");
+        direct_plain.fill_peer_manager_hdr(10, 20, PacketType::Data as u8);
+        assert!(
+            filter.after_received(Ok(direct_plain)).is_none(),
+            "unencrypted direct packet must be dropped in secure_mode"
+        );
+
+        // 4. Direct encrypted packet is decrypted cleanly.
+        let mut direct = ZCPacket::new_with_payload(b"direct-secret");
+        direct.fill_peer_manager_hdr(10, 20, PacketType::Data as u8);
+        session.encrypt_payload(10, 20, &mut direct).unwrap();
+        let direct_out = filter
+            .after_received(Ok(direct))
+            .expect("valid direct encrypted packet must decrypt")
+            .unwrap();
+        assert_eq!(direct_out.payload(), b"direct-secret");
+        assert!(!direct_out.peer_manager_header().unwrap().is_encrypted());
+        assert!(direct_out.peer_session.is_none());
     }
 }

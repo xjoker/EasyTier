@@ -422,9 +422,11 @@ pub(crate) async fn close_untrusted_credential_peers<F>(
     peer_map: &PeerMap,
     network_name: &str,
     mut is_pubkey_trusted: F,
-) where
+) -> Vec<PeerId>
+where
     F: FnMut(&[u8], &str) -> bool + Send,
 {
+    let mut evicted = Vec::new();
     for peer_id in peer_map.list_peers() {
         if !matches!(
             peer_map.get_peer_identity_type(peer_id),
@@ -444,10 +446,12 @@ pub(crate) async fn close_untrusted_credential_peers<F>(
         }
 
         tracing::warn!(?peer_id, "closing untrusted credential peer");
-        if let Err(e) = peer_map.close_peer(peer_id).await {
+        if let Err(e) = peer_map.force_evict_peer(peer_id).await {
             tracing::warn!(?e, ?peer_id, "failed to close untrusted credential peer");
         }
+        evicted.push(peer_id);
     }
+    evicted
 }
 
 struct NicPacketProcessor {
@@ -719,6 +723,7 @@ async fn add_route<T>(
     peers: Arc<PeerMap>,
     foreign_network_client: Arc<ForeignNetworkClient>,
     foreign_network_manager: Arc<ForeignNetworkManager>,
+    relay_peer_map: Arc<RelayPeerMap>,
     my_peer_id: PeerId,
     route: Arc<T>,
 ) where
@@ -736,6 +741,7 @@ async fn add_route<T>(
             peers: Arc::downgrade(&peers),
             foreign_network_client: Arc::downgrade(&foreign_network_client),
             foreign_network_manager: Arc::downgrade(&foreign_network_manager),
+            relay_peer_map: Arc::downgrade(&relay_peer_map),
         }))
         .await
         .unwrap();
@@ -1776,6 +1782,7 @@ impl PeerManagerCore {
             self.peers.clone(),
             self.foreign_network_client.clone(),
             self.foreign_network_manager.clone(),
+            self.relay_peer_map.clone(),
             self.my_peer_id,
             route,
         )
@@ -1948,6 +1955,7 @@ impl PeerManagerCore {
             self.context.clone(),
             self.is_secure_mode_enabled,
             self.route.clone(),
+            self.exit_nodes.clone(),
             is_credential_node,
             self.traffic_metrics.clone(),
             self.context.stats_manager(),
@@ -2463,6 +2471,7 @@ impl PeerMaintenanceTasks {
     async fn spawn_credential_gc_routine(&self, tasks: &Mutex<JoinSet<()>>) {
         let context = self.context.clone();
         let peer_map = self.peer_map.clone();
+        let relay_peer_map = self.relay_peer_map.clone();
         tasks.lock().await.spawn(async move {
             loop {
                 if context.network_identity().network_secret.is_some() {
@@ -2471,12 +2480,15 @@ impl PeerMaintenanceTasks {
                     }
 
                     let network_name = context.network_name();
-                    close_untrusted_credential_peers(
+                    let evicted = close_untrusted_credential_peers(
                         peer_map.as_ref(),
                         &network_name,
                         |pubkey, network_name| context.is_pubkey_trusted(pubkey, network_name),
                     )
                     .await;
+                    for peer_id in evicted {
+                        relay_peer_map.purge_peer(peer_id);
+                    }
                 }
                 crate::foundation::time::sleep(std::time::Duration::from_secs(1)).await;
             }
@@ -3302,6 +3314,7 @@ pub(crate) struct PeerPacketRouter {
     context: ArcPeerContext,
     secure_mode_enabled: bool,
     route: ArcRoute,
+    exit_nodes: Arc<RwLock<Vec<IpAddr>>>,
     is_credential_node: bool,
     traffic_metrics: Arc<TrafficMetricRecorder>,
     stats_mgr: Arc<StatsManager>,
@@ -3324,6 +3337,7 @@ impl PeerPacketRouter {
         context: ArcPeerContext,
         secure_mode_enabled: bool,
         route: ArcRoute,
+        exit_nodes: Arc<RwLock<Vec<IpAddr>>>,
         is_credential_node: bool,
         traffic_metrics: Arc<TrafficMetricRecorder>,
         stats_mgr: Arc<StatsManager>,
@@ -3348,6 +3362,7 @@ impl PeerPacketRouter {
             context,
             secure_mode_enabled,
             route,
+            exit_nodes,
             is_credential_node,
             traffic_metrics,
             stats_mgr: stats_mgr.clone(),
@@ -3536,12 +3551,44 @@ impl PeerPacketRouter {
             }
         } else {
             for packet in ret.into_batch() {
-                self.handle_local_packet(packet).await;
+                self.handle_local_packet(packet, ingress).await;
             }
         }
     }
 
-    async fn handle_local_packet(&self, mut ret: ZCPacket) {
+    async fn verify_inbound_src_ip(&self, from_peer_id: PeerId, packet: &ZCPacket) -> bool {
+        if from_peer_id == self.my_peer_id {
+            return true;
+        }
+        let Some(parsed) = crate::packet::ip::parse_ip_packet(packet.payload()) else {
+            return true;
+        };
+        let src_ip = parsed.src_ip;
+        if is_rpf_exempt_src_ip(src_ip) {
+            return true;
+        }
+        let Some(peer_info) = self.route.get_peer_info(from_peer_id).await else {
+            return true;
+        };
+        let is_same_virtual_network = self.context.is_ip_in_same_network(&src_ip);
+        if is_inbound_src_ip_authorized(src_ip, &peer_info, &[], is_same_virtual_network) {
+            return true;
+        }
+        if !is_same_virtual_network {
+            let exit_nodes = self.exit_nodes.read().await;
+            if is_inbound_src_ip_authorized(src_ip, &peer_info, &exit_nodes, false) {
+                return true;
+            }
+        }
+        tracing::warn!(
+            ?from_peer_id,
+            %src_ip,
+            "dropping inbound data packet with spoofed source IP (RPF check failed)"
+        );
+        false
+    }
+
+    async fn handle_local_packet(&self, mut ret: ZCPacket, ingress: PeerPacketIngress) {
         let buf_len = ret.buf_len();
         let header = ret.peer_manager_header().unwrap();
         let packet_type = header.packet_type;
@@ -3554,6 +3601,10 @@ impl PeerPacketRouter {
             let _ = self.relay_peer_map.handle_handshake_packet(ret).await;
             return;
         }
+        let decrypted_on_direct_link = matches!(
+            ingress,
+            PeerPacketIngress::Peer { peer_id, .. } if peer_id == from_peer_id && from_peer_id != 0
+        );
         if !self.secure_mode_enabled {
             if let Err(e) = self.encryptor.decrypt(&mut ret) {
                 tracing::error!(?e, "decrypt failed");
@@ -3571,6 +3622,16 @@ impl PeerPacketRouter {
                     return;
                 }
             }
+        } else if !decrypted_on_direct_link
+            && !(matches!(ingress, PeerPacketIngress::Local) && from_peer_id == self.my_peer_id)
+        {
+            tracing::warn!(
+                ?from_peer_id,
+                packet_type,
+                ?ingress,
+                "dropping unencrypted non-handshake packet in secure_mode"
+            );
+            return;
         }
 
         self.counters.self_rx_bytes.add(buf_len as u64);
@@ -3590,6 +3651,12 @@ impl PeerPacketRouter {
             .compress_rx_bytes_after
             .add(ret.buf_len() as u64);
 
+        if packet_type == PacketType::Data as u8
+            && !self.verify_inbound_src_ip(from_peer_id, &ret).await
+        {
+            return;
+        }
+
         if !self.acl_filter.process_packet_with_acl(
             &ret,
             true,
@@ -3604,6 +3671,84 @@ impl PeerPacketRouter {
         let pipelines = self.peer_packet_process_pipeline.load_full();
         process_peer_packet(&pipelines, ret).await;
     }
+}
+
+fn is_rpf_exempt_src_ip(src_ip: IpAddr) -> bool {
+    if src_ip.is_unspecified() || src_ip.is_multicast() {
+        return true;
+    }
+    match src_ip {
+        IpAddr::V4(v4) => v4.is_link_local() || v4.is_broadcast(),
+        IpAddr::V6(v6) => v6.is_unicast_link_local(),
+    }
+}
+
+fn is_inbound_src_ip_authorized(
+    src_ip: IpAddr,
+    peer_info: &crate::proto::peer_rpc::RoutePeerInfo,
+    exit_nodes: &[IpAddr],
+    is_same_virtual_network: bool,
+) -> bool {
+    if is_rpf_exempt_src_ip(src_ip) {
+        return true;
+    }
+
+    match src_ip {
+        IpAddr::V4(src_v4) => {
+            if peer_info.ipv4_addr.map(Ipv4Addr::from) == Some(src_v4) {
+                return true;
+            }
+        }
+        IpAddr::V6(src_v6) => {
+            if peer_info
+                .ipv6_addr
+                .and_then(|x| x.address)
+                .map(Ipv6Addr::from)
+                == Some(src_v6)
+            {
+                return true;
+            }
+            if peer_info
+                .ipv6_public_addr_lease
+                .as_ref()
+                .and_then(|x| x.address)
+                .map(Ipv6Addr::from)
+                == Some(src_v6)
+            {
+                return true;
+            }
+            // A public IPv6 gateway forwards external IPv6 return traffic to clients.
+            if peer_info.ipv6_public_addr_prefix.is_some() && !is_same_virtual_network {
+                return true;
+            }
+        }
+    }
+
+    if peer_info
+        .proxy_cidrs
+        .iter()
+        .filter_map(|s| s.parse::<cidr::IpCidr>().ok())
+        .any(|cidr| cidr.contains(&src_ip))
+    {
+        return true;
+    }
+
+    if !is_same_virtual_network {
+        let peer_is_exit_node = peer_info
+            .ipv4_addr
+            .map(|addr| IpAddr::V4(Ipv4Addr::from(addr)))
+            .is_some_and(|ip| exit_nodes.contains(&ip))
+            || peer_info
+                .ipv6_addr
+                .and_then(|x| x.address)
+                .map(|addr| IpAddr::V6(Ipv6Addr::from(addr)))
+                .is_some_and(|ip| exit_nodes.contains(&ip));
+        if peer_is_exit_node {
+            return true;
+        }
+    }
+
+    false
 }
 
 async fn process_peer_packet(pipelines: &[PeerPipelineEntry], packet: ZCPacket) {
@@ -3793,6 +3938,7 @@ struct PeerManagerRouteInterface {
     peers: Weak<PeerMap>,
     foreign_network_client: Weak<ForeignNetworkClient>,
     foreign_network_manager: Weak<ForeignNetworkManager>,
+    relay_peer_map: Weak<RelayPeerMap>,
 }
 
 #[async_trait::async_trait]
@@ -3817,11 +3963,18 @@ impl RouteInterface for PeerManagerRouteInterface {
 
     async fn close_peer(&self, peer_id: PeerId) {
         if let Some(peer_map) = self.peers.upgrade() {
-            let _ = peer_map.close_peer(peer_id).await;
+            let _ = peer_map.force_evict_peer(peer_id).await;
         }
 
         if let Some(foreign_client) = self.foreign_network_client.upgrade() {
-            let _ = foreign_client.get_peer_map().close_peer(peer_id).await;
+            let _ = foreign_client
+                .get_peer_map()
+                .force_evict_peer(peer_id)
+                .await;
+        }
+
+        if let Some(relay_peer_map) = self.relay_peer_map.upgrade() {
+            relay_peer_map.purge_peer(peer_id);
         }
     }
 
@@ -5714,5 +5867,172 @@ rules:
 
         core.clear_resources().await;
         core_with_route.clear_resources().await;
+    }
+
+    #[test]
+    fn inbound_rpf_drops_spoofed_src_ip_and_allows_authorized_traffic() {
+        let peer_info = crate::proto::peer_rpc::RoutePeerInfo {
+            peer_id: 2,
+            ipv4_addr: Some(Ipv4Addr::new(10, 126, 126, 2).into()),
+            ipv6_addr: Some(
+                "fd00::2/64"
+                    .parse::<cidr::Ipv6Inet>()
+                    .unwrap()
+                    .into(),
+            ),
+            proxy_cidrs: vec!["192.168.50.0/24".to_string(), "2001:db8:50::/48".to_string()],
+            ..Default::default()
+        };
+
+        // Peer's own virtual IPv4 and IPv6 are allowed.
+        assert!(is_inbound_src_ip_authorized(
+            IpAddr::V4(Ipv4Addr::new(10, 126, 126, 2)),
+            &peer_info,
+            &[],
+            true,
+        ));
+        assert!(is_inbound_src_ip_authorized(
+            "fd00::2".parse().unwrap(),
+            &peer_info,
+            &[],
+            true,
+        ));
+
+        // Authorized proxy_cidrs are allowed.
+        assert!(is_inbound_src_ip_authorized(
+            IpAddr::V4(Ipv4Addr::new(192, 168, 50, 42)),
+            &peer_info,
+            &[],
+            false,
+        ));
+        assert!(is_inbound_src_ip_authorized(
+            "2001:db8:50::1".parse().unwrap(),
+            &peer_info,
+            &[],
+            false,
+        ));
+
+        // Spoofed virtual IP or unauthorized subnet is rejected.
+        assert!(!is_inbound_src_ip_authorized(
+            IpAddr::V4(Ipv4Addr::new(10, 126, 126, 9)),
+            &peer_info,
+            &[],
+            true,
+        ));
+        assert!(!is_inbound_src_ip_authorized(
+            IpAddr::V4(Ipv4Addr::new(192, 168, 99, 1)),
+            &peer_info,
+            &[],
+            false,
+        ));
+        assert!(!is_inbound_src_ip_authorized(
+            "fd00::99".parse().unwrap(),
+            &peer_info,
+            &[],
+            true,
+        ));
+
+        // DHCP/unspecified, link-local, and multicast sources remain exempt.
+        for exempt in [
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V4(Ipv4Addr::new(169, 254, 1, 1)),
+            IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1)),
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            "fe80::1".parse().unwrap(),
+        ] {
+            assert!(
+                is_inbound_src_ip_authorized(exempt, &peer_info, &[], false),
+                "exempt src_ip {exempt} should be allowed"
+            );
+        }
+
+        // Configured exit node can return external internet IPs, but cannot spoof virtual subnet IPs.
+        let exit_nodes = vec![IpAddr::V4(Ipv4Addr::new(10, 126, 126, 2))];
+        assert!(is_inbound_src_ip_authorized(
+            IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+            &peer_info,
+            &exit_nodes,
+            false,
+        ));
+        assert!(!is_inbound_src_ip_authorized(
+            IpAddr::V4(Ipv4Addr::new(10, 126, 126, 9)),
+            &peer_info,
+            &exit_nodes,
+            true,
+        ));
+    }
+
+    #[tokio::test]
+    async fn secure_mode_handle_local_packet_drops_plaintext_spoof() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        struct CountingFilter(Arc<AtomicUsize>);
+
+        #[async_trait::async_trait]
+        impl PeerPacketFilter for CountingFilter {
+            async fn try_process_packet_from_peer(&self, _data: ZCPacket) -> PeerPacketFilterResult {
+                self.0.fetch_add(1, AtomicOrdering::SeqCst);
+                PeerPacketFilterResult::Consumed
+            }
+        }
+
+        let core = build_portable_for_test(portable_runtime_config("sec-drop-net")).unwrap();
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let pipeline: PeerPacketPipeline = Arc::new(ArcSwap::from_pointee(vec![
+            permanent_peer_pipeline_entry(Box::new(CountingFilter(delivered.clone()))),
+        ]));
+        let (_tx, rx) = crate::peers::create_packet_recv_chan();
+        let router = PeerPacketRouter::new(
+            rx,
+            core.my_peer_id(),
+            core.peers.clone(),
+            pipeline,
+            core.foreign_network_client.clone(),
+            core.relay_peer_map.clone(),
+            core.foreign_network_manager.clone(),
+            core.encryptor.clone(),
+            core.data_compress_algo,
+            core.acl_filter.clone(),
+            core.context.clone(),
+            true, // secure_mode_enabled
+            core.route.clone(),
+            core.exit_nodes.clone(),
+            false,
+            core.traffic_metrics.clone(),
+            core.context.stats_manager(),
+            "sec-drop-net".to_string(),
+            core.counters.self_tx_packets.clone(),
+            core.counters.self_tx_bytes.clone(),
+            core.counters.compress_tx_bytes_before.clone(),
+            core.counters.compress_tx_bytes_after.clone(),
+        );
+
+        let peer_ingress = PeerPacketIngress::Peer {
+            peer_id: 10,
+            conn_id: uuid::Uuid::new_v4(),
+            origin: PeerConnectionOrigin::Direct,
+        };
+
+        // 1. Plaintext spoofed packet (from_peer_id != ingress link peer_id) must be hard-dropped.
+        let mut spoofed = ZCPacket::new_with_payload(b"plaintext-spoof");
+        spoofed.fill_peer_manager_hdr(99, core.my_peer_id(), PacketType::Data as u8);
+        router.handle_local_packet(spoofed, peer_ingress).await;
+        assert_eq!(
+            delivered.load(AtomicOrdering::SeqCst),
+            0,
+            "unencrypted non-handshake packet with mismatched from_peer_id must be hard-dropped"
+        );
+
+        // 2. Packet decrypted on the direct link (from_peer_id == ingress link peer_id) is accepted.
+        let mut decrypted = ZCPacket::new_with_payload(b"decrypted-ok");
+        decrypted.fill_peer_manager_hdr(10, core.my_peer_id(), PacketType::Data as u8);
+        router.handle_local_packet(decrypted, peer_ingress).await;
+        assert_eq!(
+            delivered.load(AtomicOrdering::SeqCst),
+            1,
+            "direct-link decrypted packet must reach the pipeline"
+        );
+
+        core.clear_resources().await;
     }
 }
