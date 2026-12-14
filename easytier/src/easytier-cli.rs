@@ -79,9 +79,9 @@ use easytier::{
             GetGlobalPeerMapRequest, PeerCenterRpc, PeerCenterRpcClientFactory, PeerIdentityType,
             SecureAuthLevel,
         },
-        rpc::standalone::{RuntimeRpcClient, runtime_rpc_client},
         rpc_types::{controller::BaseController, error::Error as RpcError},
     },
+    rpc_service::api::{RpcPortalClient, resolve_cli_rpc_portal_url, rpc_portal_client},
     tunnel::TunnelScheme,
     utils::{PeerRoutePair, string::cost_to_str},
 };
@@ -101,10 +101,10 @@ struct Cli {
     #[arg(
         short = 'p',
         long,
-        default_value = "127.0.0.1:15888",
-        help = "easytier-core rpc portal address"
+        env = "ET_RPC_PORTAL",
+        help = "easytier-core rpc portal address (defaults to local UDS on Unix, or 127.0.0.1:15888)"
     )]
-    rpc_portal: SocketAddr,
+    rpc_portal: Option<String>,
 
     #[arg(short, long, default_value = "false", help = "verbose output")]
     verbose: bool,
@@ -709,7 +709,7 @@ struct CommandHandler<'a> {
     resolved_target: Option<InstanceTarget>,
 }
 
-type RpcClient = RuntimeRpcClient;
+type RpcClient = RpcPortalClient;
 type LocalBoxFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, Error>> + 'a>>;
 type ForeignNetworkMap = BTreeMap<String, ForeignNetworkEntryPb>;
 type GlobalForeignNetworkMap = BTreeMap<u32, list_global_foreign_network_response::ForeignNetworks>;
@@ -4075,7 +4075,8 @@ async fn main() -> Result<(), Error> {
         command => command,
     };
 
-    let client = runtime_rpc_client(format!("tcp://{}", cli.rpc_portal).parse().unwrap());
+    let rpc_url = resolve_cli_rpc_portal_url(cli.rpc_portal.as_deref())?;
+    let client = rpc_portal_client(rpc_url)?;
     let handler = CommandHandler {
         client: Arc::new(tokio::sync::Mutex::new(client)),
         verbose: cli.verbose,

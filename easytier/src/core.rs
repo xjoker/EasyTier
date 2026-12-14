@@ -15,8 +15,9 @@ use crate::{
     proto::common::{CompressionAlgoPb, Flags, FlagsPatch, SecureModeConfig},
     rpc_service::ApiRpcServer,
     utils::panic::setup_panic_handler,
-    web_client,
 };
+#[cfg(feature = "remote-config-server")]
+use crate::web_client;
 use anyhow::Context;
 use cidr::IpCidr;
 use clap::{
@@ -1300,11 +1301,27 @@ async fn run_main(
     Ok(())
 }
 
+fn validate_config_server_feature(config_server: Option<&str>) -> anyhow::Result<()> {
+    if config_server.is_some() {
+        #[cfg(not(feature = "remote-config-server"))]
+        {
+            anyhow::bail!(
+                "remote --config-server push is disabled by default for security; \
+                 use the local workbench or signed pull bundles instead, \
+                 or rebuild with `--features remote-config-server` to opt in"
+            );
+        }
+    }
+    Ok(())
+}
+
 async fn run_with_manager(
     cli: Cli,
     manager: Arc<NativeInstanceManager>,
     stop_notify: Option<Arc<tokio::sync::Notify>>,
 ) -> anyhow::Result<()> {
+    validate_config_server_feature(cli.config_server.as_deref())?;
+
     let _rpc_server = ApiRpcServer::new(
         cli.rpc_portal_options.rpc_portal,
         cli.rpc_portal_options.rpc_portal_whitelist,
@@ -1313,6 +1330,7 @@ async fn run_with_manager(
     .serve()
     .await?;
 
+    #[cfg(feature = "remote-config-server")]
     let _web_client = if let Some(config_server_url_s) = cli.config_server.as_ref() {
         let wc = web_client::run_web_client(
             config_server_url_s,
@@ -1339,6 +1357,8 @@ async fn run_with_manager(
     } else {
         None
     };
+    #[cfg(not(feature = "remote-config-server"))]
+    let _web_client: Option<()> = None;
 
     let _daemon_guard = if cli.daemon {
         Some(manager.register_daemon())
@@ -2391,5 +2411,24 @@ virtual_ip = "10.144.144.9/24"
             cli.network_options.vpn_portal_private_key.as_deref(),
             Some("private-key")
         );
+    }
+
+    #[test]
+    fn config_server_flag_is_gated_behind_remote_config_server_feature() {
+        assert!(validate_config_server_feature(None).is_ok());
+
+        let result = validate_config_server_feature(Some("udp://127.0.0.1:22020/demo"));
+        #[cfg(not(feature = "remote-config-server"))]
+        {
+            let err = result.unwrap_err().to_string();
+            assert!(
+                err.contains("remote-config-server") && err.contains("local workbench"),
+                "unexpected error: {err}"
+            );
+        }
+        #[cfg(feature = "remote-config-server")]
+        {
+            assert!(result.is_ok());
+        }
     }
 }

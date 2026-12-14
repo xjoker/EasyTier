@@ -33,6 +33,11 @@ impl RpcServerHook for ManagementRpcServerHook {
             .ok_or_else(|| anyhow::anyhow!("remote_addr is None"))?;
         let url = url::Url::parse(&remote_url.url)
             .map_err(|error| anyhow::anyhow!("failed to parse remote URL: {error}"))?;
+        if url.scheme() == "unix" {
+            // Unix Domain Socket clients are local and authenticated at accept time
+            // via 0600 socket permissions and SO_PEERCRED / getpeereid UID matching.
+            return Ok(Some(tunnel_info));
+        }
         let host = url
             .host_str()
             .ok_or_else(|| anyhow::anyhow!("remote URL has no host"))?;
