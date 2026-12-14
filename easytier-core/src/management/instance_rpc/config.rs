@@ -98,6 +98,16 @@ fn redact_toml_value(value: &mut toml::Value) {
                     }
                     continue;
                 }
+                if key.as_str() == "uris" {
+                    if let toml::Value::Array(items) = val {
+                        for item in items {
+                            if let toml::Value::String(s) = item {
+                                *s = REDACTED_SECRET_PLACEHOLDER.to_owned();
+                            }
+                        }
+                    }
+                    continue;
+                }
                 redact_toml_value(val);
             }
         }
@@ -244,5 +254,40 @@ uuid = "550e8400-e29b-41d4-a716-446655440000"
             Some("super-secret-passphrase")
         );
         assert!(unredacted.toml_config.contains("super-secret-passphrase"));
+    }
+
+    #[test]
+    fn get_config_redacts_zone_proxy_uris_plain_and_sip002_base64() {
+        let plain_uri = "ss://aes-128-gcm:synthetic-plain-secret@198.51.100.10:8388";
+        let sip002_b64 = "YWVzLTI1Ni1nY206c3ludGhldGljLWI2NC1zZWNyZXQ=";
+        let sip002_uri = format!("ss://{sip002_b64}@198.51.100.11:8388#test-node");
+        let raw = format!(
+            r#"
+[[zone_proxy]]
+target_zone = "hk"
+uris = [
+    "{plain_uri}",
+    "{sip002_uri}",
+]
+"#
+        );
+        let toml_cfg = TomlConfig::new_from_str(&raw).unwrap();
+        let redacted = build_get_config_response(&toml_cfg, true);
+
+        assert!(!redacted.toml_config.contains("synthetic-plain-secret"));
+        assert!(!redacted.toml_config.contains(sip002_b64));
+        assert!(!redacted.toml_config.contains("198.51.100.10"));
+        assert!(!redacted.toml_config.contains("198.51.100.11"));
+        assert_eq!(
+            redacted
+                .toml_config
+                .matches(REDACTED_SECRET_PLACEHOLDER)
+                .count(),
+            2
+        );
+
+        let unredacted = build_get_config_response(&toml_cfg, false);
+        assert!(unredacted.toml_config.contains("synthetic-plain-secret"));
+        assert!(unredacted.toml_config.contains(sip002_b64));
     }
 }

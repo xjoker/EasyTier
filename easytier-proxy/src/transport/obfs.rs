@@ -22,6 +22,32 @@ const MAX_OBFS_HTTP_HEADER_LEN: usize = 16 * 1024;
 const MAX_TLS_RECORD_PAYLOAD: usize = 16_384;
 /// Leave headroom inside the ClientHello TLS record (max 16384B) for handshake framing and SNI.
 const MAX_OBFS_TLS_FIRST_CHUNK: usize = 15_360;
+/// Maximum allowed length for a `simple-obfs` `obfs_host` value (RFC 1035 hostname limit).
+pub const MAX_OBFS_HOST_LEN: usize = 253;
+
+/// Validates a `simple-obfs` `obfs_host` value against HTTP CRLF/header injection
+/// and oversized TLS SNI payloads.
+pub fn validate_obfs_host(host: &str) -> ProxyResult<()> {
+    if host.is_empty() {
+        return Err(ProxyError::Config("obfs_host must not be empty".into()));
+    }
+    if host.len() > MAX_OBFS_HOST_LEN {
+        return Err(ProxyError::Config(format!(
+            "obfs_host length {} exceeds maximum {MAX_OBFS_HOST_LEN} bytes",
+            host.len()
+        )));
+    }
+    if !host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
+    {
+        return Err(ProxyError::Config(
+            "obfs_host contains invalid characters (only ASCII alphanumeric, '.', '-', ':' allowed)"
+                .into(),
+        ));
+    }
+    Ok(())
+}
 
 const TLS_CONTENT_CHANGE_CIPHER_SPEC: u8 = 0x14;
 const TLS_CONTENT_HANDSHAKE: u8 = 0x16;
@@ -93,6 +119,7 @@ impl ObfsHttpClientTransport {
 #[async_trait]
 impl StreamTransport for ObfsHttpClientTransport {
     async fn wrap(&self, stream: BoxStream) -> ProxyResult<BoxStream> {
+        validate_obfs_host(&self.host)?;
         Ok(Box::new(ObfsHttpStream::new_client(
             stream,
             self.host.clone(),
@@ -360,6 +387,7 @@ impl ObfsTlsClientTransport {
 #[async_trait]
 impl StreamTransport for ObfsTlsClientTransport {
     async fn wrap(&self, stream: BoxStream) -> ProxyResult<BoxStream> {
+        validate_obfs_host(&self.host)?;
         Ok(Box::new(ObfsTlsStream::new_client(
             stream,
             self.host.clone(),
@@ -1096,5 +1124,39 @@ mod tests {
         cw.unwrap();
         assert_eq!(sr.unwrap(), client_payload);
         assert_eq!(cr.unwrap(), server_payload);
+    }
+
+    #[tokio::test]
+    async fn obfs_host_rejects_crlf_whitespace_empty_and_oversized_hosts() {
+        assert!(validate_obfs_host("cdn.example.com").is_ok());
+        assert!(validate_obfs_host("cdn.example.com:8443").is_ok());
+        assert!(validate_obfs_host(&"a".repeat(253)).is_ok());
+
+        // Empty
+        assert!(validate_obfs_host("").is_err());
+        // CRLF injection
+        let crlf_host = "cdn.example.com\r\nX-Injected: evil";
+        assert!(validate_obfs_host(crlf_host).is_err());
+        assert!(validate_obfs_host("cdn.example.com\nX-Injected: 1").is_err());
+        assert!(validate_obfs_host("cdn.example.com evil").is_err());
+        // Oversized (>253 bytes)
+        let oversized_host = "a".repeat(300);
+        assert!(validate_obfs_host(&oversized_host).is_err());
+
+        // Both HTTP and TLS transports enforce validation in wrap()
+        let (a, _b) = tokio::io::duplex(64);
+        assert!(
+            ObfsHttpClientTransport::new(crlf_host)
+                .wrap(Box::new(a))
+                .await
+                .is_err()
+        );
+        let (c, _d) = tokio::io::duplex(64);
+        assert!(
+            ObfsTlsClientTransport::new(&oversized_host)
+                .wrap(Box::new(c))
+                .await
+                .is_err()
+        );
     }
 }

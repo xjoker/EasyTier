@@ -84,6 +84,7 @@ pub struct PeerRuntimeSnapshotInput {
     pub ospf_update_my_foreign_network_interval_sec: u64,
     pub max_direct_conns_per_peer_in_foreign_network: usize,
     pub hmac_secret_digest: bool,
+    pub security: crate::config::SecurityConfig,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -133,6 +134,7 @@ impl PeerRuntimeSnapshot {
             ospf_update_my_foreign_network_interval_sec,
             max_direct_conns_per_peer_in_foreign_network,
             hmac_secret_digest,
+            security,
         } = input;
         let feature_flags = PeerFeatureFlag {
             kcp_input: !flags.disable_kcp_input,
@@ -193,6 +195,7 @@ impl PeerRuntimeSnapshot {
             ospf_update_my_foreign_network_interval_sec,
             max_direct_conns_per_peer_in_foreign_network,
             hmac_secret_digest,
+            security,
         }
     }
 
@@ -592,6 +595,10 @@ pub(crate) trait PeerContext: Send + Sync {
         None
     }
 
+    fn security_config(&self) -> crate::config::SecurityConfig {
+        crate::config::SecurityConfig::default()
+    }
+
     fn stun_info(&self) -> StunInfo {
         StunInfo::default()
     }
@@ -811,6 +818,10 @@ impl PeerContext for CorePeerContext {
 
     fn secure_mode(&self) -> Option<SecureModeConfig> {
         self.snapshot().runtime.secure_mode.clone()
+    }
+
+    fn security_config(&self) -> crate::config::SecurityConfig {
+        self.snapshot().security.clone()
     }
 
     fn stun_info(&self) -> StunInfo {
@@ -1217,6 +1228,7 @@ pub(crate) mod tests {
             ospf_update_my_foreign_network_interval_sec: 17,
             max_direct_conns_per_peer_in_foreign_network: 5,
             hmac_secret_digest: true,
+            security: crate::config::SecurityConfig::default(),
         }
     }
 

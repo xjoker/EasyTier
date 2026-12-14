@@ -75,20 +75,31 @@ pub fn effective_require_pqc_over_proxy(configured: bool) -> bool {
 /// return `false`.
 pub fn is_untrusted_proxy_tunnel(tunnel_type: &str, remote_addr: Option<&str>) -> bool {
     let tt = tunnel_type.trim().to_ascii_lowercase();
-    if tt.contains("proxy") || matches!(tt.as_str(), "ss" | "ss2022" | "vless" | "socks5") {
+    if tt.contains("proxy")
+        || matches!(tt.as_str(), "ss" | "ss2022" | "vless" | "socks5" | "socks5h")
+    {
         return true;
     }
 
-    if let Some(addr) = remote_addr {
-        let lower = addr.trim().to_ascii_lowercase();
-        if lower.contains("?proxy=")
-            || lower.contains("&proxy=")
-            || lower.contains("ss://")
-            || lower.contains("ss2022://")
-            || lower.contains("vless://")
-            || lower.contains("socks5://")
-        {
+    if let Some(addr) = remote_addr
+        && let Ok(parsed) = url::Url::parse(addr.trim())
+    {
+        if matches!(
+            parsed.scheme(),
+            "ss" | "ss2022" | "vless" | "socks5" | "socks5h"
+        ) {
             return true;
+        }
+        for (k, v) in parsed.query_pairs() {
+            if k.eq_ignore_ascii_case("proxy") {
+                let val = v.trim();
+                if !val.is_empty()
+                    && val.parse::<std::net::SocketAddr>().is_err()
+                    && val.parse::<std::net::IpAddr>().is_err()
+                {
+                    return true;
+                }
+            }
         }
     }
 
@@ -249,7 +260,36 @@ mod tests {
             Some("socks5://203.0.113.10:1080")
         ));
 
-        // Direct non-proxied P2P links -> false
+        assert!(is_untrusted_proxy_tunnel(
+            "tcp+proxy",
+            Some("tcp://198.51.100.2:14010")
+        ));
+        assert!(is_untrusted_proxy_tunnel(
+            "tcp",
+            Some("tcp://198.51.100.2:14010?proxy=zone:hk")
+        ));
+        assert!(is_untrusted_proxy_tunnel(
+            "ss",
+            Some("ss://example.com:8388")
+        ));
+        assert!(is_untrusted_proxy_tunnel(
+            "tcp",
+            Some("socks5h://203.0.113.10:1080")
+        ));
+
+        // Direct non-proxied P2P links & wss/ws XFF -> false
+        assert!(!is_untrusted_proxy_tunnel(
+            "wss",
+            Some("wss://example.com:443")
+        ));
+        assert!(!is_untrusted_proxy_tunnel(
+            "ws",
+            Some("ws://example.com:80?proxy=198.51.100.1:12345")
+        ));
+        assert!(!is_untrusted_proxy_tunnel(
+            "ws",
+            Some("ws://example.com:80?proxy=198.51.100.1")
+        ));
         assert!(!is_untrusted_proxy_tunnel(
             "tcp",
             Some("tcp://203.0.113.10:11010")

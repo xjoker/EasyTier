@@ -1004,6 +1004,11 @@ impl TomlConfig {
                 }
             }
         }
+        for z in &mut config.zone_proxy {
+            for u in &mut z.uris {
+                *u = REDACTED.to_owned();
+            }
+        }
         if let Some(listeners) = config.listeners.as_mut() {
             for url in listeners {
                 *url = crate::config::redact_url_userinfo(url);
@@ -1819,6 +1824,37 @@ expiry_unix = 2000000000
         assert!(!redacted.contains("private-key-material"));
         assert!(redacted.contains("<redacted>"));
         assert!(!TomlConfig::default().dump().contains("managed_credentials"));
+    }
+
+    #[cfg(feature = "config-write")]
+    #[test]
+    fn zone_proxy_uris_are_redacted_in_dump_redacted() {
+        let plain_uri = "ss://aes-128-gcm:synthetic-plain-secret@198.51.100.10:8388";
+        // SIP002 base64("aes-256-gcm:synthetic-b64-secret") = "YWVzLTI1Ni1nY206c3ludGhldGljLWI2NC1zZWNyZXQ="
+        let sip002_b64 = "YWVzLTI1Ni1nY206c3ludGhldGljLWI2NC1zZWNyZXQ=";
+        let sip002_uri = format!("ss://{sip002_b64}@198.51.100.11:8388#test-node");
+        let raw = format!(
+            r#"
+[[zone_proxy]]
+target_zone = "jp"
+uris = [
+    "{plain_uri}",
+    "{sip002_uri}",
+]
+"#
+        );
+        let cfg = TomlConfig::new_from_str(&raw).unwrap();
+
+        let dumped = cfg.dump();
+        assert!(dumped.contains("synthetic-plain-secret"));
+        assert!(dumped.contains(sip002_b64));
+
+        let redacted = cfg.dump_redacted();
+        assert!(!redacted.contains("synthetic-plain-secret"));
+        assert!(!redacted.contains(sip002_b64));
+        assert!(!redacted.contains("198.51.100.10"));
+        assert!(!redacted.contains("198.51.100.11"));
+        assert_eq!(redacted.matches("<redacted>").count(), 2);
     }
 
     #[test]

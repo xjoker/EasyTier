@@ -18,6 +18,7 @@ use crate::protocol::ss_aead::SsAeadCipher;
 use crate::protocol::ss2022::{Ss2022Cipher, decode_psk_chain};
 use crate::target::ProxyTarget;
 use crate::transport::ObfsMode;
+use crate::transport::obfs::validate_obfs_host;
 
 fn decode_base64_flexible(raw: &str) -> ProxyResult<Vec<u8>> {
     let trimmed = raw.trim();
@@ -197,9 +198,9 @@ pub fn parse_ss_uri(raw: &str) -> ProxyResult<ProxyHopConfig> {
                                             transport.obfs_mode = Some(ObfsMode::parse(v)?);
                                         }
                                         "obfs-host" => {
-                                            let h = v.trim();
-                                            if !h.is_empty() {
-                                                transport.obfs_host = Some(h.to_owned());
+                                            if !v.is_empty() {
+                                                validate_obfs_host(v)?;
+                                                transport.obfs_host = Some(v.to_owned());
                                             }
                                         }
                                         _ => {}
@@ -224,9 +225,9 @@ pub fn parse_ss_uri(raw: &str) -> ProxyResult<ProxyHopConfig> {
                     }
                 }
                 "obfs-host" | "obfs_host" => {
-                    let h = value.trim();
-                    if !h.is_empty() {
-                        transport.obfs_host = Some(h.to_owned());
+                    if !value.is_empty() {
+                        validate_obfs_host(&value)?;
+                        transport.obfs_host = Some(value.into_owned());
                     }
                 }
                 "uot" => {
@@ -345,5 +346,34 @@ mod tests {
                 password: "legacy-pw".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn parse_ss_uri_rejects_crlf_and_oversized_obfs_host() {
+        let userinfo = B64_STD.encode("aes-128-gcm:synthetic-test-pass-02");
+
+        // CRLF injection via percent-encoded plugin option
+        let crlf_plugin_uri = format!(
+            "ss://{userinfo}@198.51.100.10:8388?plugin=obfs-local%3Bobfs%3Dhttp%3Bobfs-host%3Dcdn.example.com%0D%0AX-Evil%3A%201"
+        );
+        assert!(parse_ss_uri(&crlf_plugin_uri).is_err());
+
+        // CRLF injection via direct query param
+        let crlf_query_uri = format!(
+            "ss://{userinfo}@198.51.100.10:8388?obfs=http&obfs-host=cdn.example.com%0D%0A"
+        );
+        assert!(parse_ss_uri(&crlf_query_uri).is_err());
+
+        // Oversized 300-byte obfs-host (exceeds 253-byte SNI / RFC 1035 limit)
+        let oversized = "a".repeat(300);
+        let oversized_plugin_uri = format!(
+            "ss://{userinfo}@198.51.100.10:8388?plugin=obfs-local;obfs=tls;obfs-host={oversized}"
+        );
+        assert!(parse_ss_uri(&oversized_plugin_uri).is_err());
+
+        let oversized_query_uri = format!(
+            "ss://{userinfo}@198.51.100.10:8388?obfs=tls&obfs_host={oversized}"
+        );
+        assert!(parse_ss_uri(&oversized_query_uri).is_err());
     }
 }

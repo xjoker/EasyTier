@@ -564,9 +564,9 @@ impl PeerConn {
 
         let conn_id = PeerConnId::new_v4();
         let my_encrypt_algo = flags.encryption_algorithm;
-        let security_defaults = crate::config::security::SecurityConfig::default();
-        let require_pqc_over_proxy = security_defaults.effective_require_pqc_over_proxy();
-        let require_encryption_over_proxy = security_defaults.require_encryption_over_proxy;
+        let security_cfg = context.security_config();
+        let require_pqc_over_proxy = security_cfg.effective_require_pqc_over_proxy();
+        let require_encryption_over_proxy = security_cfg.require_encryption_over_proxy;
 
         PeerConn {
             conn_id,
@@ -674,10 +674,10 @@ impl PeerConn {
                 tracing::warn!(
                     tunnel_type = self.tunnel_type_label(),
                     my_peer_id = self.my_peer_id,
-                    "refusing classical-only handshake over untrusted proxy link; remote peer must support ML-KEM-768 PQC"
+                    "refusing classical-only handshake over untrusted proxy link; enable [secure_mode] for ML-KEM-768 PQC or explicitly set [security] require_pqc_over_proxy = false"
                 );
                 return Err(Error::WaitRespError(
-                    "refusing classical-only handshake over untrusted proxy link; remote peer must support ML-KEM-768 PQC"
+                    "refusing classical-only handshake over untrusted proxy link; enable [secure_mode] for ML-KEM-768 PQC or explicitly set [security] require_pqc_over_proxy = false"
                         .to_owned(),
                 ));
             }
@@ -3385,5 +3385,108 @@ mod tests {
             msg.contains("refusing unencrypted handshake over untrusted proxy link"),
             "unexpected error: {msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn peer_conn_respects_loaded_toml_security_config_require_pqc_over_proxy() {
+        use crate::{
+            config::{runtime::CoreRuntimeConfigStore, toml::TomlConfig},
+            instance::CoreInstanceConfig,
+            peers::context::{CorePeerContext, CorePeerContextAdapters},
+            tunnel::ring::{RingTunnel, create_ring_socket_pair},
+        };
+
+        let build_ctx_from_toml = |toml_str: &str| -> ArcPeerContext {
+            let toml_cfg = TomlConfig::new_from_str(toml_str).unwrap();
+            let normalized = CoreInstanceConfig::from_toml(&toml_cfg).unwrap();
+            let store = CoreRuntimeConfigStore::new(
+                normalized.connectivity.runtime,
+                Arc::new(normalized.peer.snapshot),
+            );
+            Arc::new(CorePeerContext::new(
+                store,
+                Arc::new(()),
+                CorePeerContextAdapters {
+                    stun_info_source: None,
+                    events: Arc::new(()),
+                    credential_storage: None,
+                },
+            ))
+        };
+
+        let proxy_info = Some(TunnelInfo {
+            tunnel_type: "tcp+proxy".to_owned(),
+            remote_addr: Some(crate::proto::common::Url {
+                url: "tcp://198.51.100.2:14010?proxy=zone:hk".to_owned(),
+            }),
+            ..Default::default()
+        });
+
+        // 1. Default TOML (no [security] opt-out, no [secure_mode]) fails closed with actionable error.
+        let default_ctx = build_ctx_from_toml(
+            r#"
+[network_identity]
+network_name = "toml-sec-test"
+network_secret = "toml-sec-secret"
+"#,
+        );
+        let (local1, remote1) = create_ring_socket_pair(16);
+        let mut client_default = PeerConn::new(
+            101,
+            default_ctx.clone(),
+            Box::new(RingTunnel::new(local1, proxy_info.clone())),
+            Arc::new(PeerSessionStore::new()),
+        );
+        let mut server_default = PeerConn::new(
+            202,
+            default_ctx.clone(),
+            Box::new(RingTunnel::new(remote1, None)),
+            Arc::new(PeerSessionStore::new()),
+        );
+        assert!(client_default.require_pqc_over_proxy);
+        let (c_res, _) = tokio::join!(
+            client_default.do_handshake_as_client(),
+            server_default.do_handshake_as_server_ext(|_, _| Ok(())),
+        );
+        let err_msg = format!("{:?}", c_res.expect_err("default TOML must fail closed"));
+        assert!(
+            err_msg.contains(
+                "refusing classical-only handshake over untrusted proxy link; enable [secure_mode] for ML-KEM-768 PQC or explicitly set [security] require_pqc_over_proxy = false"
+            ),
+            "unexpected error: {err_msg}"
+        );
+
+        // 2. Explicit TOML `[security]\nrequire_pqc_over_proxy = false` is wired into PeerConn::new
+        //    and allows legacy handshake over proxy when inner encryption is enabled.
+        let opt_out_ctx = build_ctx_from_toml(
+            r#"
+[network_identity]
+network_name = "toml-sec-test"
+network_secret = "toml-sec-secret"
+
+[security]
+require_pqc_over_proxy = false
+"#,
+        );
+        let (local2, remote2) = create_ring_socket_pair(16);
+        let mut client_opt_out = PeerConn::new(
+            103,
+            opt_out_ctx.clone(),
+            Box::new(RingTunnel::new(local2, proxy_info)),
+            Arc::new(PeerSessionStore::new()),
+        );
+        let mut server_opt_out = PeerConn::new(
+            204,
+            opt_out_ctx.clone(),
+            Box::new(RingTunnel::new(remote2, None)),
+            Arc::new(PeerSessionStore::new()),
+        );
+        assert!(!client_opt_out.require_pqc_over_proxy);
+        let (c_res2, s_res2) = tokio::join!(
+            client_opt_out.do_handshake_as_client(),
+            server_opt_out.do_handshake_as_server_ext(|_, _| Ok(())),
+        );
+        c_res2.expect("TOML require_pqc_over_proxy = false must allow legacy handshake");
+        s_res2.expect("server handshake must succeed");
     }
 }
