@@ -121,19 +121,6 @@ pub trait DirectConnectorHost: ManualConnectorHost {
     ) -> Option<PreferredIpv6Source> {
         self.preferred_ipv6_source(ip, context).await
     }
-
-    /// Returns `true` when the host has an outbound `[[zone_proxy]]` pool configured
-    /// for `remote_zone` (exact match or wildcard fallback).
-    fn has_zone_proxy_for(&self, _remote_zone: &str) -> bool {
-        false
-    }
-
-    /// Returns the target number of concurrent outbound proxy connections for
-    /// `remote_zone` (`parallel_conns_per_profile * max_active_profiles`), or `0`
-    /// when no `[[zone_proxy]]` pool is configured for `remote_zone`.
-    fn zone_proxy_target_parallel(&self, remote_zone: &str) -> usize {
-        usize::from(self.has_zone_proxy_for(remote_zone))
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

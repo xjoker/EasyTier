@@ -541,8 +541,19 @@ impl ZoneProxyPool {
                 .take_while(|p| matches!(state.probe_health(&entries, p), ProbeHealth::Healthy(_)))
                 .count();
             let window = if measured > 0 {
-                let active = entries.iter().map(|e| e.max_active_profiles).max();
-                measured.min(active.unwrap_or(1).max(1))
+                let active = entries
+                    .iter()
+                    .map(|e| e.max_active_profiles)
+                    .max()
+                    .unwrap_or(1)
+                    .max(1);
+                let eligible = healthy
+                    .iter()
+                    .take_while(|p| {
+                        !matches!(state.probe_health(&entries, p), ProbeHealth::Unhealthy)
+                    })
+                    .count();
+                eligible.min(active).max(1)
             } else {
                 let best = state.probe_health(&entries, &healthy[0]);
                 healthy
@@ -2371,5 +2382,35 @@ profiles = ["blackhole_ss", "live_ss"]
         blackhole_task.abort();
         peer_task.await.unwrap();
         ss_task.await.unwrap();
+    }
+
+    #[test]
+    fn zone_proxy_pool_spreads_four_slots_across_two_profiles_even_with_partial_rtts() {
+        let zones = [CoreZoneProxyConfig {
+            target_zone: "hk".to_owned(),
+            profiles: vec!["hk_a".to_owned(), "hk_b".to_owned()],
+            parallel_conns_per_profile: 2,
+            max_active_profiles: 2,
+            probe_interval_secs: 0,
+            probe_timeout_ms: 3000,
+            probe_url: String::new(),
+        }];
+        assert_eq!(resolve_zone_proxy_target_parallel(&zones, "hk"), 4);
+
+        let pool = ZoneProxyPool::default_pool();
+        // Simulate first connection recording a connect RTT on hk_a before hk_b is measured.
+        pool.record_connect_rtt("hk_a", Duration::from_millis(60));
+        let first_four: Vec<String> = (0..4)
+            .map(|_| pool.ordered_profiles(&zones, "hk")[0].clone())
+            .collect();
+        assert_eq!(first_four, vec!["hk_a", "hk_b", "hk_a", "hk_b"]);
+
+        // An explicitly Unhealthy probed profile must NOT be rotated ahead of a Healthy one.
+        let probed = [probed_zone(&["hk_a", "hk_b"], 2, "http://probe/")];
+        let probed_pool = ZoneProxyPool::default_pool();
+        probed_pool.record_probe("http://probe/", "hk_a", Some(Duration::from_millis(40)));
+        probed_pool.record_probe("http://probe/", "hk_b", None);
+        assert_eq!(probed_pool.ordered_profiles(&probed, "jp"), ["hk_a", "hk_b"]);
+        assert_eq!(probed_pool.ordered_profiles(&probed, "jp"), ["hk_a", "hk_b"]);
     }
 }

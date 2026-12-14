@@ -41,6 +41,7 @@ const MANUAL_PREFLIGHT_DEFAULT_PORT: u16 = 1000;
 const MAX_MANUAL_ENDPOINT_HOPS: usize = 16;
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(60);
 const DEFAULT_PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_MANUAL_ZONE_PROXY_CONNS: usize = 8;
 
 fn parse_proxy_connect_timeout_secs(raw: Option<&str>) -> Duration {
     raw.and_then(|v| v.trim().parse::<u64>().ok())
@@ -68,6 +69,57 @@ fn is_manual_endpoint_scheme(scheme: &str) -> bool {
 pub fn is_external_proxy_url(url: &Url) -> bool {
     matches!(url.scheme(), "ss2022" | "vless")
         || url.query_pairs().any(|(k, v)| k == "proxy" && !v.is_empty())
+}
+
+fn zone_proxy_target_zone(url: &Url) -> Option<String> {
+    url.query_pairs()
+        .find(|(k, _)| k == "proxy")
+        .and_then(|(_, v)| v.strip_prefix("zone:").map(str::trim).map(str::to_owned))
+        .filter(|zone| !zone.is_empty())
+}
+
+fn desired_conns_for_url_with_tcp_target<H: ManualConnectorHost + ?Sized>(
+    host: &H,
+    url: &Url,
+    tcp_target: usize,
+) -> usize {
+    if let Some(target_zone) = zone_proxy_target_zone(url) {
+        let zone_target = host.zone_proxy_target_parallel(&target_zone);
+        tcp_target
+            .max(zone_target)
+            .clamp(1, MAX_MANUAL_ZONE_PROXY_CONNS)
+    } else if url.scheme() == "tcp" && !is_external_proxy_url(url) {
+        tcp_target.max(1)
+    } else {
+        1
+    }
+}
+
+fn desired_conns_for_url<H: ManualConnectorHost + ?Sized>(host: &H, url: &Url) -> usize {
+    desired_conns_for_url_with_tcp_target(host, url, super::direct::configured_tcp_conns())
+}
+
+fn missing_conns_for_url<H: ManualConnectorHost + ?Sized>(
+    peer_manager: &PeerManagerCore,
+    host: &H,
+    url: &Url,
+) -> usize {
+    let desired = desired_conns_for_url(host, url);
+    if desired <= 1 {
+        return 1;
+    }
+    let current = peer_manager
+        .get_peer_map()
+        .peer_id_for_client_url(url)
+        .map(|peer_id| {
+            if zone_proxy_target_zone(url).is_some() {
+                peer_manager.direct_conn_count(peer_id)
+            } else {
+                peer_manager.direct_tcp_conn_count(peer_id)
+            }
+        })
+        .unwrap_or(0);
+    desired.saturating_sub(current).max(1)
 }
 
 /// Checks supported connector and discovery schemes without resolving the URL.
@@ -127,6 +179,19 @@ pub trait ManualConnectorHost: VirtualTcpSocketFactory + VirtualUdpSocketFactory
 
     async fn connect_external_tunnel(&self, _url: &Url) -> anyhow::Result<Option<Box<dyn Tunnel>>> {
         Ok(None)
+    }
+
+    /// Returns `true` when the host has an outbound `[[zone_proxy]]` pool configured
+    /// for `remote_zone` (exact match or wildcard fallback).
+    fn has_zone_proxy_for(&self, _remote_zone: &str) -> bool {
+        false
+    }
+
+    /// Returns the target number of concurrent outbound proxy connections for
+    /// `remote_zone` (`parallel_conns_per_profile * max_active_profiles`), or `0`
+    /// when no `[[zone_proxy]]` pool is configured for `remote_zone`.
+    fn zone_proxy_target_parallel(&self, remote_zone: &str) -> usize {
+        usize::from(self.has_zone_proxy_for(remote_zone))
     }
 
     async fn local_addr_for_remote(
@@ -640,9 +705,9 @@ where
             .iter()
             .map(|entry| {
                 let url = entry.key().clone();
-                let connected = peer_manager
-                    .as_ref()
-                    .is_some_and(|peer_manager| client_url_is_alive(peer_manager, &url));
+                let connected = peer_manager.as_ref().is_some_and(|peer_manager| {
+                    client_url_is_alive(peer_manager, self.data.host.as_ref(), &url)
+                });
                 ManualConnectorSnapshot {
                     url,
                     status: if connected {
@@ -673,7 +738,9 @@ where
                     let Some(peer_manager) = data.peer_manager.upgrade() else {
                         break;
                     };
-                    for url in take_dead_connectors_for_reconnect(&data.state, |url| client_url_is_alive(&peer_manager, url)) {
+                    for url in take_dead_connectors_for_reconnect(&data.state, |url| {
+                        client_url_is_alive(&peer_manager, data.host.as_ref(), url)
+                    }) {
                         let task_data = data.clone();
                         let reservation =
                             ReconnectReservation::new(data.state.clone(), url.clone());
@@ -753,7 +820,11 @@ fn take_dead_connectors_for_reconnect(
     dead_connectors
 }
 
-fn client_url_is_alive(peer_manager: &PeerManagerCore, url: &Url) -> bool {
+fn client_url_is_alive<H: ManualConnectorHost + ?Sized>(
+    peer_manager: &PeerManagerCore,
+    host: &H,
+    url: &Url,
+) -> bool {
     let alive = peer_manager.get_peer_map().is_client_url_alive(url)
         || peer_manager
             .get_foreign_network_client()
@@ -761,10 +832,15 @@ fn client_url_is_alive(peer_manager: &PeerManagerCore, url: &Url) -> bool {
     if !alive {
         return false;
     }
-    let tcp_target = super::direct::configured_tcp_conns();
-    if tcp_target > 1 && url.scheme() == "tcp" {
+    let desired = desired_conns_for_url(host, url);
+    if desired > 1 {
         if let Some(peer_id) = peer_manager.get_peer_map().peer_id_for_client_url(url) {
-            return peer_manager.direct_tcp_conn_count(peer_id) >= tcp_target;
+            if zone_proxy_target_zone(url).is_some() {
+                return peer_manager.direct_conn_count(peer_id) >= desired;
+            }
+            if url.scheme() == "tcp" {
+                return peer_manager.direct_tcp_conn_count(peer_id) >= desired;
+            }
         }
     }
     true
@@ -912,8 +988,49 @@ where
         }
     };
 
+    let slots = data
+        .peer_manager
+        .upgrade()
+        .map(|pm| missing_conns_for_url(&pm, data.host.as_ref(), &normalized_url))
+        .unwrap_or(1);
+
+    if slots <= 1 {
+        return reconnect_once(data, url, &ip_versions, connect_timeout).await;
+    }
+
+    let mut tasks = JoinSet::new();
+    for _ in 0..slots {
+        let task_data = data.clone();
+        let task_url = url.clone();
+        let task_versions = ip_versions.clone();
+        tasks.spawn(async move {
+            reconnect_once(task_data, task_url, &task_versions, connect_timeout).await
+        });
+    }
+
+    let mut any_ok = false;
     let mut last_error = anyhow::anyhow!("cannot get IP from URL");
-    for ip_version in ip_versions {
+    while let Some(joined) = tasks.join_next().await {
+        match joined {
+            Ok(Ok(())) => any_ok = true,
+            Ok(Err(error)) => last_error = error,
+            Err(error) => last_error = anyhow::anyhow!("manual reconnect slot failed: {error}"),
+        }
+    }
+    if any_ok { Ok(()) } else { Err(last_error) }
+}
+
+async fn reconnect_once<H>(
+    data: Arc<ManualConnectorData<H>>,
+    url: Url,
+    ip_versions: &[IpVersion],
+    connect_timeout: Duration,
+) -> anyhow::Result<()>
+where
+    H: ManualConnectorHost,
+{
+    let mut last_error = anyhow::anyhow!("cannot get IP from URL");
+    for &ip_version in ip_versions {
         let started_at = Instant::now();
         match reconnect_with_ip_version(
             data.clone(),
@@ -2020,5 +2137,99 @@ mod tests {
         );
         assert_eq!(received[1].scheme(), "ss2022");
         assert_eq!(received[2].scheme(), "vless");
+    }
+
+    #[test]
+    fn desired_conns_honors_zone_proxy_parallel_and_preserves_tcp_default() {
+        struct ZoneProxyTestHost {
+            hk_parallel: usize,
+            huge_parallel: usize,
+        }
+
+        #[async_trait]
+        impl VirtualTcpSocketFactory for ZoneProxyTestHost {
+            type Socket = crate::host::testkit::TestTcpSocket;
+
+            async fn connect_tcp(
+                &self,
+                _options: crate::socket::tcp::TcpConnectOptions,
+            ) -> anyhow::Result<Self::Socket> {
+                unreachable!()
+            }
+        }
+
+        #[async_trait]
+        impl VirtualUdpSocketFactory for ZoneProxyTestHost {
+            type Socket = crate::host::testkit::TestUdpSocket;
+
+            async fn bind_udp(&self, _options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
+                unreachable!()
+            }
+        }
+
+        #[async_trait]
+        impl ManualConnectorHost for ZoneProxyTestHost {
+            fn has_zone_proxy_for(&self, remote_zone: &str) -> bool {
+                matches!(remote_zone, "hk" | "huge")
+            }
+
+            fn zone_proxy_target_parallel(&self, remote_zone: &str) -> usize {
+                match remote_zone {
+                    "hk" => self.hk_parallel,
+                    "huge" => self.huge_parallel,
+                    _ => 0,
+                }
+            }
+
+            async fn local_addr_for_remote(
+                &self,
+                _remote_addr: SocketAddr,
+                _context: SocketContext,
+            ) -> anyhow::Result<SocketAddr> {
+                unreachable!()
+            }
+
+            async fn interface_addrs(&self) -> anyhow::Result<ManualInterfaceAddrs> {
+                unreachable!()
+            }
+        }
+
+        // max_active_profiles = 2, parallel_conns_per_profile = 2 -> target parallel = 4.
+        let host = ZoneProxyTestHost {
+            hk_parallel: 2 * 2,
+            huge_parallel: 16,
+        };
+
+        let zone_hk_url: Url = "tcp://198.51.100.10:11010?proxy=zone:hk".parse().unwrap();
+        let zone_huge_url: Url = "tcp://198.51.100.10:11010?proxy=zone:huge".parse().unwrap();
+        let zone_unknown_url: Url = "tcp://198.51.100.10:11010?proxy=zone:unknown"
+            .parse()
+            .unwrap();
+        let plain_tcp_url: Url = "tcp://198.51.100.10:11010".parse().unwrap();
+        let named_proxy_url: Url = "tcp://198.51.100.10:11010?proxy=hk_ss".parse().unwrap();
+        let udp_url: Url = "udp://198.51.100.10:11010".parse().unwrap();
+
+        // With ET_TCP_CONNS unset (tcp_target == 1):
+        assert_eq!(desired_conns_for_url_with_tcp_target(&host, &zone_hk_url, 1), 4);
+        assert_eq!(
+            desired_conns_for_url_with_tcp_target(&host, &zone_huge_url, 1),
+            MAX_MANUAL_ZONE_PROXY_CONNS
+        );
+        assert_eq!(
+            desired_conns_for_url_with_tcp_target(&host, &zone_unknown_url, 1),
+            1
+        );
+        assert_eq!(desired_conns_for_url_with_tcp_target(&host, &plain_tcp_url, 1), 1);
+        assert_eq!(
+            desired_conns_for_url_with_tcp_target(&host, &named_proxy_url, 1),
+            1
+        );
+        assert_eq!(desired_conns_for_url_with_tcp_target(&host, &udp_url, 1), 1);
+
+        // With ET_TCP_CONNS > 1, plain tcp:// honors it and ?proxy=zone: takes max(...).clamp(1, 8):
+        assert_eq!(desired_conns_for_url_with_tcp_target(&host, &plain_tcp_url, 3), 3);
+        assert_eq!(desired_conns_for_url_with_tcp_target(&host, &zone_hk_url, 3), 4);
+        assert_eq!(desired_conns_for_url_with_tcp_target(&host, &zone_hk_url, 6), 6);
+        assert_eq!(desired_conns_for_url_with_tcp_target(&host, &zone_hk_url, 12), 8);
     }
 }

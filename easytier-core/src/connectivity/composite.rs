@@ -237,6 +237,14 @@ where
         self.sockets.connect_external_tunnel(url).await
     }
 
+    fn has_zone_proxy_for(&self, remote_zone: &str) -> bool {
+        self.sockets.has_zone_proxy_for(remote_zone)
+    }
+
+    fn zone_proxy_target_parallel(&self, remote_zone: &str) -> usize {
+        self.sockets.zone_proxy_target_parallel(remote_zone)
+    }
+
     async fn local_addr_for_remote(
         &self,
         remote_addr: SocketAddr,
@@ -305,14 +313,6 @@ where
             return None;
         }
         self.sockets.preferred_ipv6_source(ip, context).await
-    }
-
-    fn has_zone_proxy_for(&self, remote_zone: &str) -> bool {
-        self.sockets.has_zone_proxy_for(remote_zone)
-    }
-
-    fn zone_proxy_target_parallel(&self, remote_zone: &str) -> usize {
-        self.sockets.zone_proxy_target_parallel(remote_zone)
     }
 
     async fn preferred_foreign_ipv6_source(
