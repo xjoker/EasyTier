@@ -38,11 +38,22 @@ use self::{
 use crate::tunnel::TransportSample;
 
 /// Combined per-connection or per-link quality + FSM + cost record.
-const UDP_QOS_COOLDOWN_BASE: Duration = Duration::from_secs(300);
-const UDP_QOS_COOLDOWN_MAX: Duration = Duration::from_secs(1800);
+const UDP_QOS_COOLDOWN_LADDER_SECS: [u64; 4] = [120, 300, 900, 1800];
 const UDP_QOS_CLEAR_CLEAN_LOAD_SAMPLES: u32 = 3;
 const UDP_QOS_LOSS_THRESHOLD: f64 = 0.20;
 const UDP_QOS_SEVERE_SINGLE_LOSS: f64 = 0.50;
+
+#[derive(Clone, Copy, Debug)]
+struct LinkUdpQosCooldown {
+    until: Instant,
+    strikes: u32,
+    remote_ip: Option<std::net::IpAddr>,
+}
+
+fn udp_qos_cooldown_duration(strikes: u32) -> Duration {
+    let idx = (strikes.saturating_sub(1) as usize).min(UDP_QOS_COOLDOWN_LADDER_SECS.len() - 1);
+    Duration::from_secs(UDP_QOS_COOLDOWN_LADDER_SECS[idx])
+}
 
 #[derive(Clone, Debug)]
 struct TrackedPath {
@@ -53,6 +64,7 @@ struct TrackedPath {
     transport_delta: TransportDelta,
     transport_loss: Option<f64>,
     outbound_data_rate: Option<(Instant, f64)>,
+    remote_ip: Option<std::net::IpAddr>,
     udp_qos_cooldown_until: Option<Instant>,
     udp_qos_strikes: u32,
     udp_qos_clean_load_samples: u32,
@@ -69,11 +81,34 @@ impl TrackedPath {
             transport_delta: TransportDelta::default(),
             transport_loss: None,
             outbound_data_rate: None,
+            remote_ip: None,
             udp_qos_cooldown_until: None,
             udp_qos_strikes: 0,
             udp_qos_clean_load_samples: 0,
             udp_qos_loss_streak: 0,
         }
+    }
+
+    fn inherit_link_cooldown(&mut self, now: Instant, cd: LinkUdpQosCooldown) {
+        if self.transport != TransportKind::Udp || now >= cd.until {
+            return;
+        }
+        if self
+            .udp_qos_cooldown_until
+            .is_none_or(|cur| cd.until > cur)
+        {
+            self.udp_qos_cooldown_until = Some(cd.until);
+        }
+        self.udp_qos_strikes = self.udp_qos_strikes.max(cd.strikes);
+        self.udp_qos_clean_load_samples = 0;
+    }
+
+    fn clear_udp_qos_cooldown(&mut self) {
+        self.udp_qos_cooldown_until = None;
+        self.udp_qos_strikes = 0;
+        self.udp_qos_clean_load_samples = 0;
+        self.udp_qos_loss_streak = 0;
+        self.tracker.clear_qos_throttled();
     }
 
     fn udp_qos_cooldown_active(&self, now: Instant) -> bool {
@@ -123,10 +158,7 @@ impl TrackedPath {
             if self.udp_qos_cooldown_until.is_none() {
                 self.udp_qos_strikes = self.udp_qos_strikes.saturating_add(1).min(4);
             }
-            let shift = self.udp_qos_strikes.saturating_sub(1).min(3);
-            let dur = UDP_QOS_COOLDOWN_BASE
-                .saturating_mul(1u32 << shift)
-                .min(UDP_QOS_COOLDOWN_MAX);
+            let dur = udp_qos_cooldown_duration(self.udp_qos_strikes);
             self.udp_qos_cooldown_until = Some(now + dur);
             self.udp_qos_clean_load_samples = 0;
             return;
@@ -284,6 +316,8 @@ pub struct PathQualityRegistry {
     by_link: DashMap<(PeerId, PeerId), TrackedPath>,
     /// Damped OSPF cost advertisement state per directed neighbor link.
     dampers: DashMap<(PeerId, PeerId), AdvertDamper>,
+    /// Link-level sticky UDP QoS cooldown shared across reconnected/re-punched UDP PeerConnIds.
+    udp_qos_cooldowns: DashMap<(PeerId, PeerId), LinkUdpQosCooldown>,
     version: AtomicU64,
 }
 
@@ -371,14 +405,50 @@ impl PathQualityRegistry {
     ) {
         let now = Instant::now();
         let link = (my_peer_id, peer_id);
+        let inherited = (transport == TransportKind::Udp)
+            .then(|| self.udp_qos_cooldowns.get(&link).map(|v| *v))
+            .flatten();
         self.by_conn
             .entry(conn_id)
             .and_modify(|entry| {
                 entry.transport = transport;
                 entry.link = Some(link);
+                if let Some(cd) = inherited {
+                    entry.inherit_link_cooldown(now, cd);
+                }
             })
-            .or_insert_with(|| TrackedPath::new(now, transport, Some(link)));
+            .or_insert_with(|| {
+                let mut tracked = TrackedPath::new(now, transport, Some(link));
+                if let Some(cd) = inherited {
+                    tracked.inherit_link_cooldown(now, cd);
+                }
+                tracked
+            });
         self.attach_conn_to_link(conn_id, link);
+    }
+
+    /// Associates a remote IP with a tracked connection; if the remote IP changed for
+    /// a UDP link (e.g. mobile/PPPoE reconnect), invalidates any stale UDP QoS cooldown.
+    pub fn record_conn_remote_ip(&self, conn_id: PeerConnId, ip: std::net::IpAddr) {
+        let Some(mut entry) = self.by_conn.get_mut(&conn_id) else {
+            return;
+        };
+        let prev_ip = entry.remote_ip.replace(ip);
+        let link = entry.link;
+        let is_udp = entry.transport == TransportKind::Udp;
+        if is_udp {
+            let link_ip_changed = link.is_some_and(|l| {
+                self.udp_qos_cooldowns
+                    .get(&l)
+                    .is_some_and(|cd| cd.remote_ip.is_some_and(|old| old != ip))
+            });
+            if prev_ip.is_some_and(|old| old != ip) || link_ip_changed {
+                entry.clear_udp_qos_cooldown();
+                if let Some(l) = link {
+                    self.udp_qos_cooldowns.remove(&l);
+                }
+            }
+        }
     }
 
     /// Removes a closed connection from the registry.
@@ -396,6 +466,7 @@ impl PathQualityRegistry {
                     }
                     let now = Instant::now();
                     self.dampers.retain(|_, damper| !damper.expired(now));
+                    self.udp_qos_cooldowns.retain(|_, cd| now < cd.until);
                 }
             }
             self.version.fetch_add(1, Ordering::Release);
@@ -420,6 +491,9 @@ impl PathQualityRegistry {
     ) -> PathEvaluation {
         let link = (my_peer_id, peer_id);
         self.attach_conn_to_link(conn_id, link);
+        let inherited = (transport == TransportKind::Udp)
+            .then(|| self.udp_qos_cooldowns.get(&link).map(|v| *v))
+            .flatten();
         let mut entry = self
             .by_conn
             .entry(conn_id)
@@ -428,6 +502,9 @@ impl PathQualityRegistry {
             entry.transport = transport;
         }
         entry.link = Some(link);
+        if let Some(cd) = inherited {
+            entry.inherit_link_cooldown(now, cd);
+        }
         entry.tracker.record_pong(
             now,
             rtt_us,
@@ -437,6 +514,22 @@ impl PathQualityRegistry {
             remote_tail,
         );
         entry.update_udp_qos_cooldown(now, None);
+        if entry.transport == TransportKind::Udp {
+            if let Some(until) = entry.udp_qos_cooldown_until {
+                if now < until {
+                    self.udp_qos_cooldowns.insert(
+                        link,
+                        LinkUdpQosCooldown {
+                            until,
+                            strikes: entry.udp_qos_strikes,
+                            remote_ip: entry.remote_ip,
+                        },
+                    );
+                }
+            } else if entry.udp_qos_strikes == 0 {
+                self.udp_qos_cooldowns.remove(&link);
+            }
+        }
         let snap = entry.quality_snapshot(now);
         entry.fsm.observe(now, &snap);
         let eval = entry.summary(now);
@@ -1172,11 +1265,11 @@ mod tests {
         assert!(collapse_1.snapshot.qos_throttled);
         assert_eq!(collapse_1.state, PathState::Degraded);
 
-        // Repeated clean idle keepalives at +30s, +120s, +295s must NEVER clear cooldown.
+        // Repeated clean idle keepalives at +30s, +90s, +115s must NEVER clear 2m strike-1 cooldown.
         let mut tx_pkts = 110u64;
         let mut rx_pkts = 30u64;
         let mut bytes = 121_000u64;
-        for secs in [30u64, 120, 295] {
+        for secs in [30u64, 90, 115] {
             tx_pkts += 5;
             rx_pkts += 5;
             bytes += 500;
@@ -1200,12 +1293,38 @@ mod tests {
             );
             assert!(
                 eval.snapshot.qos_throttled,
-                "idle pong at +{secs}s must not clear 5m UDP QoS cooldown"
+                "idle pong at +{secs}s must not clear 2m UDP QoS cooldown"
             );
             assert_eq!(eval.state, PathState::Degraded);
         }
 
-        // After 5m cooldown expires (+305s), a second collapse escalates cooldown to 10m (600s).
+        // Reconnected/re-punched UDP PeerConnId on the same link inherits active cooldown immediately.
+        let conn_udp_reconnected = PeerConnId::new_v4();
+        let inherited = reg.record_conn_pong(
+            conn_udp_reconnected,
+            src,
+            dst,
+            TransportKind::Udp,
+            t0 + Duration::from_secs(116),
+            20_000,
+            5,
+            500,
+            500,
+            Some(PingTelemetryTail::new(
+                TELEMETRY_FLAG_REMOTE_COUNTERS,
+                0,
+                0,
+                5,
+                500,
+            )),
+        );
+        assert!(
+            inherited.snapshot.qos_throttled,
+            "new UDP PeerConnId must inherit link-level UDP QoS cooldown"
+        );
+        assert_eq!(inherited.state, PathState::Degraded);
+
+        // After 2m cooldown expires (+125s), a second collapse escalates cooldown to 5m (300s).
         tx_pkts += 100;
         rx_pkts += 20;
         bytes += 120_000;
@@ -1214,7 +1333,7 @@ mod tests {
             src,
             dst,
             TransportKind::Udp,
-            t0 + Duration::from_secs(305),
+            t0 + Duration::from_secs(125),
             25_000,
             tx_pkts,
             bytes,
@@ -1229,7 +1348,7 @@ mod tests {
         );
         assert!(collapse_2.snapshot.qos_throttled);
 
-        // At +305 + 450 = +755s (7.5m after strike 2), still locked inside 10m cooldown!
+        // At +125 + 240 = +365s (4m after strike 2), still locked inside 5m cooldown!
         tx_pkts += 5;
         rx_pkts += 5;
         bytes += 500;
@@ -1238,7 +1357,7 @@ mod tests {
             src,
             dst,
             TransportKind::Udp,
-            t0 + Duration::from_secs(755),
+            t0 + Duration::from_secs(365),
             20_000,
             tx_pkts,
             bytes,
@@ -1253,7 +1372,33 @@ mod tests {
         );
         assert!(
             still_cooled.snapshot.qos_throttled,
-            "second strike must hold 10m cooldown at +450s"
+            "second strike must hold 5m cooldown at +240s"
+        );
+
+        // Remote IP change (e.g. mobile/PPPoE reconnect) invalidates stale cooldown immediately.
+        reg.record_conn_remote_ip(conn_udp, std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 1)));
+        reg.record_conn_remote_ip(conn_udp, std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 2)));
+        let after_ip_change = reg.record_conn_pong(
+            conn_udp,
+            src,
+            dst,
+            TransportKind::Udp,
+            t0 + Duration::from_secs(366),
+            20_000,
+            tx_pkts + 5,
+            bytes + 500,
+            500,
+            Some(PingTelemetryTail::new(
+                TELEMETRY_FLAG_REMOTE_COUNTERS,
+                0,
+                0,
+                rx_pkts + 5,
+                bytes + 500,
+            )),
+        );
+        assert!(
+            !after_ip_change.snapshot.qos_throttled,
+            "remote IP change must clear stale UDP QoS cooldown"
         );
     }
 }

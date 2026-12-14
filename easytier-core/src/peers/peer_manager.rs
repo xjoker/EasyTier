@@ -1667,6 +1667,13 @@ impl PeerManagerCore {
         }
     }
 
+    pub fn direct_tcp_conn_count(&self, peer_id: PeerId) -> usize {
+        self.peers
+            .get_peer_by_id(peer_id)
+            .map(|peer| peer.direct_tcp_conn_count())
+            .unwrap_or(0)
+    }
+
     pub async fn add_client_tunnel(
         &self,
         tunnel: Box<dyn Tunnel>,

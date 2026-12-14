@@ -361,6 +361,19 @@ impl Peer {
             self.peer_node_id,
             transport,
         );
+        if let Some(ip) = conn_info
+            .tunnel
+            .as_ref()
+            .and_then(|t| t.remote_addr.as_ref())
+            .and_then(|u| url::Url::parse(&u.url).ok())
+            .and_then(|u| match u.host() {
+                Some(url::Host::Ipv4(v4)) => Some(std::net::IpAddr::V4(v4)),
+                Some(url::Host::Ipv6(v6)) => Some(std::net::IpAddr::V6(v6)),
+                _ => None,
+            })
+        {
+            PathQualityRegistry::global().record_conn_remote_ip(conn.get_conn_id(), ip);
+        }
 
         conn.start_recv_loop(self.packet_recv_chan.clone()).await;
         conn.start_pingpong();
@@ -600,6 +613,22 @@ impl Peer {
         self.conns
             .iter()
             .filter(|entry| !entry.value().is_closed() && !entry.value().is_hole_punched())
+            .count()
+    }
+
+    pub fn direct_tcp_conn_count(&self) -> usize {
+        self.conns
+            .iter()
+            .filter(|entry| {
+                let conn = entry.value();
+                !conn.is_closed()
+                    && !conn.is_hole_punched()
+                    && conn
+                        .get_conn_info()
+                        .tunnel
+                        .as_ref()
+                        .is_some_and(|t| t.tunnel_type == "tcp")
+            })
             .count()
     }
 

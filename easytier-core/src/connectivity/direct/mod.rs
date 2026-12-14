@@ -63,6 +63,30 @@ use super::manual::{
 
 mod udp;
 
+const MAX_MULTI_TCP_CONNS: usize = 4;
+
+fn parse_tcp_conns_value(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, MAX_MULTI_TCP_CONNS))
+        .unwrap_or(1)
+}
+
+/// Optional opt-in multi-TCP connection count per direct peer (`ET_TCP_CONNS=1..=4`, default 1).
+pub fn configured_tcp_conns() -> usize {
+    static CACHED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| parse_tcp_conns_value(std::env::var("ET_TCP_CONNS").ok().as_deref()))
+}
+
+fn peer_needs_direct_conns(
+    peer_manager: &PeerManagerCore,
+    peer_id: PeerId,
+    target_conns: usize,
+    tcp_target: usize,
+) -> bool {
+    peer_manager.direct_conn_count(peer_id) < target_conns
+        || (tcp_target > 1 && peer_manager.direct_tcp_conn_count(peer_id) < tcp_target)
+}
+
 const DIRECT_CONNECTOR_BLACKLIST_TIMEOUT: Duration = Duration::from_secs(300);
 const INVALID_SERVICE_BLACKLIST_TIMEOUT: Duration = Duration::from_secs(3600);
 const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -398,10 +422,16 @@ where
                 } else {
                     1
                 };
+                let tcp_target = configured_tcp_conns();
                 route.peer_id != my_peer_id
                     && !data.peer_manager.is_auto_p2p_refused_by_peer(route.peer_id)
                     && (static_allowed || dynamic_allowed || zone_proxy_allowed)
-                    && data.peer_manager.direct_conn_count(route.peer_id) < target_conns
+                    && peer_needs_direct_conns(
+                        &data.peer_manager,
+                        route.peer_id,
+                        target_conns,
+                        tcp_target,
+                    )
                     && !data.peer_blacklist.contains(&route.peer_id)
             })
             .map(|route| route.peer_id)
@@ -479,7 +509,8 @@ where
                 .try_direct_connect_with_ip_list_for_zone(dst_peer_id, ip_list, proxy_zone.as_deref())
                 .await;
             tracing::info!(?result, dst_peer_id, "direct-connect attempt returned");
-            if self.peer_manager.direct_conn_count(dst_peer_id) >= target_conns {
+            let tcp_target = configured_tcp_conns();
+            if !peer_needs_direct_conns(&self.peer_manager, dst_peer_id, target_conns, tcp_target) {
                 return Ok(());
             }
         }
@@ -543,14 +574,27 @@ where
             .map(|z| self.host.zone_proxy_target_parallel(z))
             .unwrap_or(1)
             .max(1);
+        let tcp_target = configured_tcp_conns();
 
         while !available_listeners.is_empty() {
-            if self.peer_manager.direct_conn_count(dst_peer_id) >= target_conns {
+            let need_any = self.peer_manager.direct_conn_count(dst_peer_id) < target_conns;
+            let need_tcp =
+                tcp_target > 1 && self.peer_manager.direct_tcp_conn_count(dst_peer_id) < tcp_target;
+            if !need_any && !need_tcp {
                 return Ok(());
             }
 
             let listener = available_listeners.last().expect("non-empty listener list");
             let current_scheme = listener.scheme().to_owned();
+            if !need_any && current_scheme != "tcp" {
+                while available_listeners
+                    .last()
+                    .is_some_and(|listener| listener.scheme() == current_scheme)
+                {
+                    available_listeners.pop();
+                }
+                continue;
+            }
             let mut candidates = Vec::new();
             let mut tasks = JoinSet::new();
             let mut domain_listeners = Vec::new();
@@ -593,7 +637,12 @@ where
             // Domains are fallback candidates because their eventual dial can
             // resolve to a different address than this observation.
             for listener in domain_listeners {
-                if self.peer_manager.direct_conn_count(dst_peer_id) >= target_conns {
+                if !peer_needs_direct_conns(
+                    &self.peer_manager,
+                    dst_peer_id,
+                    target_conns,
+                    tcp_target,
+                ) {
                     break;
                 }
                 let mut candidates = Vec::new();
@@ -614,7 +663,7 @@ where
                 );
             }
             let _ = tasks.join_all().await;
-            if self.peer_manager.direct_conn_count(dst_peer_id) >= target_conns {
+            if !peer_needs_direct_conns(&self.peer_manager, dst_peer_id, target_conns, tcp_target) {
                 return Ok(());
             }
         }
@@ -630,19 +679,24 @@ where
         target_conns: usize,
         tasks: &mut JoinSet<anyhow::Result<()>>,
     ) {
+        let tcp_target = configured_tcp_conns();
         let missing = target_conns
             .saturating_sub(self.peer_manager.direct_conn_count(dst_peer_id))
+            .max(1);
+        let missing_tcp = tcp_target
+            .saturating_sub(self.peer_manager.direct_tcp_conn_count(dst_peer_id))
             .max(1);
         for url in candidates {
             let delay_until =
                 fallback_at.filter(|_| !is_interface_candidate(&url, interface_ipv4s));
-            // When maintaining a multi-connection zone-proxy pool (`target_conns > 1`),
-            // spawn up to `missing` parallel dial slots so each slot selects a distinct
-            // healthy profile round-robin across the pool.
+            // When maintaining a multi-connection zone-proxy pool (`target_conns > 1`)
+            // or opt-in multi-TCP (`ET_TCP_CONNS > 1`), spawn parallel dial slots.
             let slots = if target_conns > 1
                 && url.query_pairs().any(|(k, v)| k == "proxy" && !v.is_empty())
             {
                 missing
+            } else if tcp_target > 1 && url.scheme() == "tcp" {
+                missing_tcp
             } else {
                 1
             };
@@ -768,13 +822,22 @@ where
             anyhow::bail!("direct listener URL is blacklisted");
         }
 
+        let tcp_target = configured_tcp_conns();
+        let is_multi_tcp = tcp_target > 1 && url.starts_with("tcp://");
+        let reached_target = || {
+            if is_multi_tcp {
+                self.peer_manager.direct_tcp_conn_count(dst_peer_id) >= tcp_target
+            } else {
+                self.peer_manager.direct_conn_count(dst_peer_id) >= target_conns
+            }
+        };
         let backoffs_ms = [1000i64, 2000, 4000];
         for attempt in 0..=backoffs_ms.len() {
-            if self.peer_manager.direct_conn_count(dst_peer_id) >= target_conns {
+            if reached_target() {
                 return Ok(());
             }
             let result = self.connect_to_url_once(dst_peer_id, &url).await;
-            if result.is_ok() || self.peer_manager.direct_conn_count(dst_peer_id) >= target_conns {
+            if result.is_ok() || reached_target() {
                 return Ok(());
             }
             if attempt == backoffs_ms.len() {
