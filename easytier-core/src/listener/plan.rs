@@ -266,11 +266,18 @@ pub(crate) fn plan_listeners(
         source: ListenerPlanSource::Ring,
     });
 
+    let configured_urls: BTreeSet<Url> = request.listeners.iter().cloned().collect();
+    let mut emitted_urls: BTreeSet<Url> = BTreeSet::new();
+
     for url in request.listeners {
         let Some(kind) = registry.classify(&url) else {
             plan.failures.push(unsupported_listener(&url));
             continue;
         };
+
+        if !emitted_urls.insert(url.clone()) {
+            continue;
+        }
 
         plan.listeners.push(PlannedListener {
             url: url.clone(),
@@ -281,12 +288,17 @@ pub(crate) fn plan_listeners(
 
         if should_add_ipv6_shadow_listener(&url, request.enable_ipv6, registry) {
             match ipv6_shadow_listener(&url) {
-                Ok(ipv6_url) => plan.listeners.push(PlannedListener {
-                    url: ipv6_url,
-                    kind,
-                    must_succeed: false,
-                    source: ListenerPlanSource::Ipv6Shadow { original: url },
-                }),
+                Ok(ipv6_url) => {
+                    if !configured_urls.contains(&ipv6_url) && emitted_urls.insert(ipv6_url.clone())
+                    {
+                        plan.listeners.push(PlannedListener {
+                            url: ipv6_url,
+                            kind,
+                            must_succeed: false,
+                            source: ListenerPlanSource::Ipv6Shadow { original: url },
+                        });
+                    }
+                }
                 Err(message) => plan.failures.push(ListenerPlanFailure { url, message }),
             }
         }
@@ -477,6 +489,58 @@ mod tests {
             plan.failures[0].message,
             "failed to get listener by url: http://0.0.0.0:8080/, maybe not supported"
         );
+    }
+
+    #[test]
+    fn listener_plan_skips_ipv6_shadow_when_explicit_ipv6_listener_configured() {
+        for listeners in [
+            vec![
+                "tcp://0.0.0.0:14010".parse().unwrap(),
+                "tcp://[::]:14010".parse().unwrap(),
+                "udp://0.0.0.0:14010".parse().unwrap(),
+                "udp://[::]:14010".parse().unwrap(),
+            ],
+            vec![
+                "tcp://[::]:14010".parse().unwrap(),
+                "tcp://0.0.0.0:14010".parse().unwrap(),
+                "udp://[::]:14010".parse().unwrap(),
+                "udp://0.0.0.0:14010".parse().unwrap(),
+            ],
+        ] {
+            let plan = plan_listeners(
+                ListenerPlanRequest::new(uuid::Uuid::new_v4(), listeners, true),
+                &registry(),
+            );
+
+            assert_eq!(plan.failures, Vec::new());
+            // 1 ring + 4 explicit listeners; zero duplicate Ipv6Shadow entries.
+            assert_eq!(plan.listeners.len(), 5);
+            assert!(
+                plan.listeners
+                    .iter()
+                    .all(|entry| !matches!(entry.source, ListenerPlanSource::Ipv6Shadow { .. }))
+            );
+            assert!(plan.listeners.iter().all(|entry| entry.must_succeed));
+        }
+    }
+
+    #[test]
+    fn listener_plan_deduplicates_identical_configured_listeners() {
+        let plan = plan_listeners(
+            ListenerPlanRequest::new(
+                uuid::Uuid::new_v4(),
+                vec![
+                    "tcp://0.0.0.0:14010".parse().unwrap(),
+                    "tcp://0.0.0.0:14010".parse().unwrap(),
+                ],
+                true,
+            ),
+            &registry(),
+        );
+
+        assert_eq!(plan.failures, Vec::new());
+        // 1 ring + 1 tcp v4 + 1 ipv6 shadow.
+        assert_eq!(plan.listeners.len(), 3);
     }
 
     #[test]

@@ -146,6 +146,7 @@ impl<Accepted> ListenerFactory<Accepted> {
 #[derive(Debug, Clone)]
 pub struct ListenerManagerOptions {
     pub listen_retry_delay: Duration,
+    pub listen_retry_max_delay: Duration,
     pub accept_retry_delay: Duration,
 }
 
@@ -153,9 +154,16 @@ impl Default for ListenerManagerOptions {
     fn default() -> Self {
         Self {
             listen_retry_delay: Duration::from_millis(100),
+            listen_retry_max_delay: Duration::from_secs(30),
             accept_retry_delay: Duration::from_millis(100),
         }
     }
+}
+
+fn next_listen_retry_delay(base: Duration, max_delay: Duration, error_count: usize) -> Duration {
+    let cap = max_delay.max(base);
+    let shift = error_count.saturating_sub(1).min(30) as u32;
+    base.saturating_mul(1u32 << shift).min(cap)
 }
 
 pub struct ListenerManager<Accepted, H: ?Sized> {
@@ -372,15 +380,26 @@ async fn run_listener<Accepted, H>(
                     }
                     Err(error) => {
                         listen_error_count = listen_error_count.saturating_add(1);
+                        let retry_delay = next_listen_retry_delay(
+                            options.listen_retry_delay,
+                            options.listen_retry_max_delay,
+                            listen_error_count,
+                        );
                         events.emit(CoreEvent::ListenerAddFailed {
                             url: listener.local_url(),
                             error: format!("{error:?}"),
                             retry_count: listen_error_count,
                             will_retry: true,
                         });
-                        tracing::error!(?error, ?listener, "listener listen error");
+                        tracing::error!(
+                            ?error,
+                            ?listener,
+                            retry_count = listen_error_count,
+                            retry_delay_ms = retry_delay.as_millis() as u64,
+                            "listener listen error"
+                        );
                         drop(listener);
-                        crate::foundation::time::sleep(options.listen_retry_delay).await;
+                        crate::foundation::time::sleep(retry_delay).await;
                         continue;
                     }
                 }
@@ -648,6 +667,7 @@ mod tests {
             ListenerManagerOptions {
                 accept_retry_delay: Duration::from_millis(1),
                 listen_retry_delay: Duration::from_millis(1),
+                listen_retry_max_delay: Duration::from_millis(10),
             },
         );
 
@@ -700,6 +720,7 @@ mod tests {
             ListenerManagerOptions {
                 accept_retry_delay: Duration::from_millis(1),
                 listen_retry_delay: Duration::from_millis(1),
+                listen_retry_max_delay: Duration::from_millis(10),
             },
         );
 
@@ -746,6 +767,7 @@ mod tests {
             ListenerManagerOptions {
                 accept_retry_delay: Duration::from_millis(1),
                 listen_retry_delay: Duration::from_millis(1),
+                listen_retry_max_delay: Duration::from_millis(10),
             },
         );
 
@@ -809,6 +831,7 @@ mod tests {
             ListenerManagerOptions {
                 accept_retry_delay: Duration::from_millis(1),
                 listen_retry_delay: Duration::from_millis(1),
+                listen_retry_max_delay: Duration::from_millis(10),
             },
         );
 
@@ -929,6 +952,7 @@ mod tests {
             ListenerManagerOptions {
                 accept_retry_delay: Duration::from_millis(1),
                 listen_retry_delay: Duration::from_millis(1),
+                listen_retry_max_delay: Duration::from_millis(10),
             },
         );
         let accepts = Arc::new(Mutex::new(VecDeque::from([Ok::<_, anyhow::Error>(
@@ -1007,6 +1031,7 @@ mod tests {
             ListenerManagerOptions {
                 accept_retry_delay: Duration::from_millis(1),
                 listen_retry_delay: Duration::from_millis(1),
+                listen_retry_max_delay: Duration::from_millis(10),
             },
         );
         let listener_results = listen_results.clone();
@@ -1059,5 +1084,22 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[test]
+    fn listen_retry_delay_backs_off_exponentially_and_caps() {
+        let base = Duration::from_millis(100);
+        let cap = Duration::from_secs(30);
+        assert_eq!(next_listen_retry_delay(base, cap, 1), Duration::from_millis(100));
+        assert_eq!(next_listen_retry_delay(base, cap, 2), Duration::from_millis(200));
+        assert_eq!(next_listen_retry_delay(base, cap, 3), Duration::from_millis(400));
+        assert_eq!(next_listen_retry_delay(base, cap, 4), Duration::from_millis(800));
+        assert_eq!(next_listen_retry_delay(base, cap, 10), Duration::from_secs(30));
+        assert_eq!(next_listen_retry_delay(base, cap, usize::MAX), Duration::from_secs(30));
+        // Cap smaller than base never shrinks below base.
+        assert_eq!(
+            next_listen_retry_delay(Duration::from_secs(5), Duration::from_secs(1), 1),
+            Duration::from_secs(5)
+        );
     }
 }
