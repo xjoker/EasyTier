@@ -169,6 +169,7 @@ fn config_toml_roundtrip_and_debug_redacts_credentials() {
                     password: Some("super-secret-socks-pass".into()),
                 },
                 transport: TransportConfig::default(),
+                uot: None,
             },
             ProxyHopConfig {
                 server: "relay.example.com:8388".into(),
@@ -177,6 +178,7 @@ fn config_toml_roundtrip_and_debug_redacts_credentials() {
                     psk: psk.clone(),
                 },
                 transport: TransportConfig::default(),
+                uot: None,
             },
             ProxyHopConfig {
                 server: "edge.example.com:443".into(),
@@ -191,6 +193,7 @@ fn config_toml_roundtrip_and_debug_redacts_credentials() {
                     ws_path: Some("/tunnel".into()),
                     ..Default::default()
                 },
+                uot: None,
             },
         ],
     };
@@ -708,6 +711,7 @@ async fn two_hop_proxy_chain_socks5h_to_ss2022_to_target() {
                     password: Some("chain-pass".into()),
                 },
                 transport: TransportConfig::default(),
+                uot: None,
             },
             ProxyHopConfig {
                 server: ss_addr.to_string(),
@@ -716,6 +720,7 @@ async fn two_hop_proxy_chain_socks5h_to_ss2022_to_target() {
                     psk: psk_b64,
                 },
                 transport: TransportConfig::default(),
+                uot: None,
             },
         ],
     };

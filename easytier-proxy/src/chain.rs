@@ -13,7 +13,8 @@ use crate::protocol::ss2022::{Ss2022Cipher, Ss2022Connector};
 use crate::protocol::vless::{VISION_FLOW, VlessConnector};
 use crate::target::ProxyTarget;
 use crate::transport::{
-    LayeredTransport, RealityClientTransport, StreamTransport, TlsClientTransport, VisionTransport,
+    LayeredTransport, ObfsHttpClientTransport, ObfsMode, ObfsTlsClientTransport,
+    RealityClientTransport, StreamTransport, TlsClientTransport, VisionTransport,
     WsClientTransport,
 };
 
@@ -50,6 +51,12 @@ pub struct TransportConfig {
     /// REALITY ClientHello profile. Both `native` and imported `chrome` use the native hello.
     #[serde(default, alias = "fp", skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
+    /// Optional `simple-obfs` obfuscation mode (`"http"` or `"tls"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obfs_mode: Option<ObfsMode>,
+    /// Optional `simple-obfs` `Host` / SNI override (defaults to the hop's host).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obfs_host: Option<String>,
 }
 
 impl fmt::Debug for TransportConfig {
@@ -71,6 +78,8 @@ impl fmt::Debug for TransportConfig {
                 &self.reality_short_id.as_ref().map(|_| "[REDACTED]"),
             )
             .field("fingerprint", &self.fingerprint)
+            .field("obfs_mode", &self.obfs_mode)
+            .field("obfs_host", &self.obfs_host)
             .finish()
     }
 }
@@ -94,6 +103,11 @@ impl TransportConfig {
         };
         if self.ws {
             return Err(ProxyError::Config("REALITY requires raw TCP".into()));
+        }
+        if self.obfs_mode.is_some() {
+            return Err(ProxyError::Config(
+                "REALITY cannot be combined with simple-obfs".into(),
+            ));
         }
         if !matches!(
             self.fingerprint.as_deref(),
@@ -139,10 +153,25 @@ impl TransportConfig {
         if let Some(transport) = self.build_reality(sni)? {
             return Ok(Some(Arc::new(transport)));
         }
-        if !self.tls && !self.ws {
+        if !self.tls && !self.ws && self.obfs_mode.is_none() {
             return Ok(None);
         }
         let mut layered = LayeredTransport::new();
+        if let Some(obfs_mode) = self.obfs_mode {
+            let host = self
+                .obfs_host
+                .as_deref()
+                .filter(|host| !host.is_empty())
+                .unwrap_or(default_host);
+            match obfs_mode {
+                ObfsMode::Http => {
+                    layered = layered.push(Arc::new(ObfsHttpClientTransport::new(host)));
+                }
+                ObfsMode::Tls => {
+                    layered = layered.push(Arc::new(ObfsTlsClientTransport::new(host)));
+                }
+            }
+        }
         if self.tls {
             layered = layered.push(Arc::new(self.build_tls(sni)?));
         }
@@ -234,9 +263,12 @@ pub struct ProxyHopConfig {
     /// Protocol and credentials.
     #[serde(flatten)]
     pub protocol: ProxyHopProtocolConfig,
-    /// Optional stream transport (TLS / WS / WSS).
+    /// Optional stream transport (TLS / WS / WSS / simple-obfs).
     #[serde(default)]
     pub transport: TransportConfig,
+    /// Optional UDP-over-TCP version (e.g. `uot = 2` from SIP022 / sing-box URIs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uot: Option<u8>,
 }
 
 /// TOML/serde-serializable proxy chain profile (1..N hops).

@@ -24,9 +24,9 @@ use easytier_core::{
     },
 };
 use easytier_proxy::{
-    BaseDialer, BoxStream, ProxyChain, ProxyConnector, ProxyError, ProxyHopConfig,
+    BaseDialer, BoxStream, ObfsMode, ProxyChain, ProxyConnector, ProxyError, ProxyHopConfig,
     ProxyHopProtocolConfig, ProxyProfileConfig, ProxyResult, ProxyTarget, StreamTransport,
-    TlsClientTransport, TransportConfig,
+    TlsClientTransport, TransportConfig, parse_ss_uri,
     protocol::{
         ss_aead::SsAeadCipher,
         ss2022::{Ss2022Cipher, Ss2022Connector},
@@ -256,6 +256,7 @@ fn vless_url_hop(url: &Url) -> anyhow::Result<ProxyHopConfig> {
             fingerprint,
             ..Default::default()
         },
+        uot: None,
     })
 }
 
@@ -278,8 +279,24 @@ pub(crate) fn url_to_proxy_target(url: &Url, default_port: u16) -> anyhow::Resul
     ProxyTarget::domain(trimmed, port).map_err(anyhow::Error::from)
 }
 
-fn convert_transport_config(cfg: &CoreProxyTransportConfig) -> TransportConfig {
-    TransportConfig {
+fn convert_transport_config(
+    cfg: &CoreProxyTransportConfig,
+    hop_obfs_mode: Option<&str>,
+    hop_obfs_host: Option<&str>,
+) -> anyhow::Result<TransportConfig> {
+    let raw_obfs_mode = cfg
+        .obfs_mode
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| hop_obfs_mode.filter(|s| !s.trim().is_empty()));
+    let obfs_mode = raw_obfs_mode.map(ObfsMode::parse).transpose()?;
+    let obfs_host = cfg
+        .obfs_host
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| hop_obfs_host.filter(|s| !s.trim().is_empty()))
+        .map(str::to_owned);
+    Ok(TransportConfig {
         tls: cfg.tls,
         sni: cfg.sni.clone(),
         alpn: cfg.alpn.clone(),
@@ -290,7 +307,9 @@ fn convert_transport_config(cfg: &CoreProxyTransportConfig) -> TransportConfig {
         reality_public_key: cfg.reality_public_key.clone(),
         reality_short_id: cfg.reality_short_id.clone(),
         fingerprint: cfg.fingerprint.clone(),
-    }
+        obfs_mode,
+        obfs_host,
+    })
 }
 
 fn convert_hop_config(hop: &CoreProxyHopConfig) -> anyhow::Result<ProxyHopConfig> {
@@ -324,7 +343,12 @@ fn convert_hop_config(hop: &CoreProxyHopConfig) -> anyhow::Result<ProxyHopConfig
     Ok(ProxyHopConfig {
         server: hop.server.clone(),
         protocol,
-        transport: convert_transport_config(&hop.transport),
+        transport: convert_transport_config(
+            &hop.transport,
+            hop.obfs_mode.as_deref(),
+            hop.obfs_host.as_deref(),
+        )?,
+        uot: hop.uot,
     })
 }
 
@@ -849,11 +873,11 @@ impl ProxyTunnelConnector {
     }
 
     pub(crate) fn supports_scheme(scheme: &str) -> bool {
-        matches!(scheme, "ss2022" | "vless" | "proxy")
+        matches!(scheme, "ss" | "ss2022" | "vless" | "proxy")
     }
 
     pub(crate) fn supports_url(url: &Url) -> bool {
-        matches!(url.scheme(), "ss2022" | "vless")
+        matches!(url.scheme(), "ss" | "ss2022" | "vless")
             || query_param(url, "proxy").is_some_and(|p| !p.is_empty())
     }
 
@@ -869,6 +893,7 @@ impl ProxyTunnelConnector {
             return self.connect_via_profile(url, &proxy_spec).await;
         }
         match url.scheme() {
+            "ss" => self.connect_direct_ss(url).await,
             "ss2022" => self.connect_direct_ss2022(url).await,
             "vless" => self.connect_direct_vless(url).await,
             other => bail!("URL scheme {other} is not a proxy/stealth tunnel URL"),
@@ -990,6 +1015,32 @@ impl ProxyTunnelConnector {
         }
 
         let tunnel_type = format!("{}+proxy", url.scheme());
+        Ok(wrap_box_stream_as_tunnel(
+            stream,
+            tunnel_type,
+            None,
+            url.clone(),
+        ))
+    }
+
+    async fn connect_direct_ss(&self, url: &Url) -> anyhow::Result<Box<dyn Tunnel>> {
+        let inner_target = match query_param(url, "target") {
+            Some(raw) if !raw.is_empty() => ProxyTarget::parse_host_port(&raw)?,
+            _ => ProxyTarget::SocketAddr(SocketAddr::from(([127, 0, 0, 1], 11010))),
+        };
+        let hop = parse_ss_uri(url.as_str())?;
+        let tunnel_type = match &hop.protocol {
+            ProxyHopProtocolConfig::Ss2022 { .. } => "ss2022".to_owned(),
+            _ => "ss".to_owned(),
+        };
+        let chain = ProxyChain::from_config(
+            &ProxyProfileConfig {
+                name: tunnel_type.clone(),
+                hops: vec![hop],
+            },
+            self.base_dialer(),
+        )?;
+        let stream = chain.connect(&inner_target).await?;
         Ok(wrap_box_stream_as_tunnel(
             stream,
             tunnel_type,

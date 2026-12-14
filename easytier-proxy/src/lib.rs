@@ -23,8 +23,10 @@ pub use dialer::{
     TcpBaseDialer,
 };
 pub use error::{ProxyError, ProxyResult};
+pub use protocol::ss_uri::parse_ss_uri;
 pub use target::ProxyTarget;
 pub use transport::{
-    LayeredTransport, RealityClientTransport, StreamTransport, TlsClientTransport,
-    TlsServerTransport, WsClientTransport, WsServerTransport,
+    LayeredTransport, ObfsHttpClientTransport, ObfsHttpServerTransport, ObfsMode,
+    ObfsTlsClientTransport, ObfsTlsServerTransport, RealityClientTransport, StreamTransport,
+    TlsClientTransport, TlsServerTransport, WsClientTransport, WsServerTransport,
 };

@@ -25,8 +25,13 @@ use url::form_urlencoded;
 use crate::dialer::{AsyncStream, BoxStream};
 use crate::error::{ProxyError, ProxyResult};
 
+pub mod obfs;
 mod reality;
 
+pub use obfs::{
+    ObfsHttpClientTransport, ObfsHttpServerTransport, ObfsMode, ObfsTlsClientTransport,
+    ObfsTlsServerTransport,
+};
 pub use reality::RealityClientTransport;
 
 /// Transport layer that wraps a raw [`BoxStream`] before a proxy protocol runs over it

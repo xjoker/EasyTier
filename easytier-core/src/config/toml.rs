@@ -519,6 +519,10 @@ pub struct ProxyTransportConfig {
     pub reality_short_id: Option<String>,
     #[serde(default, alias = "fp", skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obfs_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obfs_host: Option<String>,
 }
 
 impl std::fmt::Debug for ProxyTransportConfig {
@@ -541,6 +545,8 @@ impl std::fmt::Debug for ProxyTransportConfig {
                 &self.reality_short_id.as_ref().map(|_| "<redacted>"),
             )
             .field("fingerprint", &self.fingerprint)
+            .field("obfs_mode", &self.obfs_mode)
+            .field("obfs_host", &self.obfs_host)
             .finish()
     }
 }
@@ -564,7 +570,7 @@ pub enum ProxyHopProtocolConfig {
     },
     Ss2022 {
         cipher: String,
-        /// Base64-encoded 32-byte PSK.
+        /// Base64-encoded PSK or colon-separated SIP022 multi-user PSK chain (`iPSK:uPSK`).
         psk: String,
     },
     /// Legacy Shadowsocks AEAD-2017 (SIP004): `aes-256-gcm`, `aes-128-gcm`,
@@ -621,6 +627,12 @@ pub struct ProxyHopConfig {
     pub protocol: ProxyHopProtocolConfig,
     #[serde(default)]
     pub transport: ProxyTransportConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obfs_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obfs_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uot: Option<u8>,
 }
 
 /// Named outbound proxy chain profile configured via `[[proxy_profile]]`.
@@ -2524,6 +2536,56 @@ ws_path = "/ws"
             assert!(!redacted.contains("c3VwZXItc2VjcmV0LTMyLWJ5dGUtcHNrLWtleS0xMjM0"));
             assert!(!redacted.contains("550e8400-e29b-41d4-a716-446655440000"));
         }
+    }
+
+    #[test]
+    fn proxy_profile_toml_parses_obfs_and_uot_fields() {
+        let raw = r#"
+[[proxy_profile]]
+name = "airport-ss-obfs"
+
+[[proxy_profile.hops]]
+server = "198.51.100.20:8388"
+protocol = "ss"
+cipher = "aes-128-gcm"
+password = "synthetic-password-secret"
+obfs_mode = "http"
+obfs_host = "cdn.example.com"
+uot = 2
+
+[[proxy_profile.hops]]
+server = "203.0.113.20:9443"
+protocol = "ss2022"
+cipher = "2022-blake3-aes-256-gcm"
+psk = "ERERERERERERERERERERERERERERERERERERERERERE=:IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI="
+uot = 2
+[proxy_profile.hops.transport]
+obfs_mode = "tls"
+obfs_host = "assets.example.com"
+"#;
+        let cfg = TomlConfig::new_from_str(raw).unwrap();
+        let profiles = cfg.get_proxy_profiles();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].hops.len(), 2);
+        assert_eq!(profiles[0].hops[0].obfs_mode.as_deref(), Some("http"));
+        assert_eq!(
+            profiles[0].hops[0].obfs_host.as_deref(),
+            Some("cdn.example.com")
+        );
+        assert_eq!(profiles[0].hops[0].uot, Some(2));
+        assert_eq!(
+            profiles[0].hops[1].transport.obfs_mode.as_deref(),
+            Some("tls")
+        );
+        assert_eq!(
+            profiles[0].hops[1].transport.obfs_host.as_deref(),
+            Some("assets.example.com")
+        );
+        assert_eq!(profiles[0].hops[1].uot, Some(2));
+
+        let debug_str = format!("{:?}", profiles);
+        assert!(!debug_str.contains("synthetic-password-secret"));
+        assert!(!debug_str.contains("ERERERERERERERERERERERERERERERERERERERERERE="));
     }
 
     #[test]

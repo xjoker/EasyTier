@@ -5,6 +5,8 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use aes_gcm::aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
+use aes_gcm::aes::{Aes128, Aes256};
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -23,8 +25,10 @@ use crate::error::{ProxyError, ProxyResult};
 use crate::target::ProxyTarget;
 
 const SIP022_SUBKEY_CONTEXT: &str = "shadowsocks 2022 session subkey";
+const SIP022_IDENTITY_SUBKEY_CONTEXT: &str = "shadowsocks 2022 identity subkey";
 const MAX_SALT_LEN: usize = 32;
 const KEY_LEN: usize = 32;
+const EIH_BLOCK_LEN: usize = 16;
 const TAG_LEN: usize = 16;
 const NONCE_LEN: usize = 12;
 
@@ -95,6 +99,31 @@ fn decode_psk_with_len(b64: &str, len: usize) -> ProxyResult<[u8; KEY_LEN]> {
     Ok(psk)
 }
 
+/// Decode a single PSK or colon-separated SIP022 multi-user PSK chain (`iPSK_0:...:uPSK`).
+///
+/// Returns `(identity_psks, user_psk)` where `user_psk` is the last key in the chain.
+pub fn decode_psk_chain(
+    cipher: Ss2022Cipher,
+    psk_spec: &str,
+) -> ProxyResult<(Vec<[u8; KEY_LEN]>, [u8; KEY_LEN])> {
+    let key_len = cipher.key_salt_len();
+    let parts: Vec<&str> = psk_spec.split(':').collect();
+    if parts.is_empty() || parts.iter().any(|p| p.trim().is_empty()) {
+        return Err(ProxyError::Config("empty SIP022 PSK component".into()));
+    }
+    if parts.len() > 1 && matches!(cipher, Ss2022Cipher::ChaCha20Poly1305) {
+        return Err(ProxyError::Config(
+            "SIP022 multi-user EIH is only supported for AES-GCM ciphers".into(),
+        ));
+    }
+    let mut keys = Vec::with_capacity(parts.len());
+    for part in parts {
+        keys.push(decode_psk_with_len(part, key_len)?);
+    }
+    let user_psk = keys.pop().expect("non-empty PSK list");
+    Ok((keys, user_psk))
+}
+
 /// Derive a SIP022 session subkey:
 /// `blake3::derive_key("shadowsocks 2022 session subkey", &[psk, salt])`.
 pub fn derive_session_subkey(psk: &[u8; KEY_LEN], salt: &[u8; MAX_SALT_LEN]) -> [u8; KEY_LEN] {
@@ -102,11 +131,92 @@ pub fn derive_session_subkey(psk: &[u8; KEY_LEN], salt: &[u8; MAX_SALT_LEN]) -> 
 }
 
 fn derive_sized_subkey(psk: &[u8], salt: &[u8]) -> [u8; KEY_LEN] {
+    derive_context_subkey(SIP022_SUBKEY_CONTEXT, psk, salt)
+}
+
+/// Derive a SIP022 identity subkey:
+/// `blake3::derive_key("shadowsocks 2022 identity subkey", &[ipsk, salt])`.
+pub fn derive_identity_subkey(ipsk: &[u8], salt: &[u8]) -> [u8; KEY_LEN] {
+    derive_context_subkey(SIP022_IDENTITY_SUBKEY_CONTEXT, ipsk, salt)
+}
+
+fn derive_context_subkey(context: &str, psk: &[u8], salt: &[u8]) -> [u8; KEY_LEN] {
     let mut material = [0u8; KEY_LEN + MAX_SALT_LEN];
     let len = psk.len() + salt.len();
     material[..psk.len()].copy_from_slice(psk);
     material[psk.len()..len].copy_from_slice(salt);
-    blake3_derive_key(SIP022_SUBKEY_CONTEXT, &material[..len])
+    blake3_derive_key(context, &material[..len])
+}
+
+/// Compute a single 16-byte SIP022 Extensible Identity Header (EIH) block:
+/// `AES-ECB-Encrypt(identity_subkey(ipsk, salt), blake3(next_psk)[0..16])`.
+pub fn encrypt_eih_block(
+    cipher: Ss2022Cipher,
+    ipsk: &[u8],
+    next_psk: &[u8],
+    salt: &[u8],
+) -> ProxyResult<[u8; EIH_BLOCK_LEN]> {
+    let key_len = cipher.key_salt_len();
+    let subkey = derive_identity_subkey(&ipsk[..key_len], salt);
+    let next_hash = blake3_hash(&next_psk[..key_len]);
+    let mut block = [0u8; EIH_BLOCK_LEN];
+    block.copy_from_slice(&next_hash[..EIH_BLOCK_LEN]);
+
+    match cipher {
+        Ss2022Cipher::Aes128Gcm => {
+            let aes = Aes128::new_from_slice(&subkey[..16])
+                .map_err(|_| ProxyError::Crypto("invalid AES-128 EIH key".into()))?;
+            aes.encrypt_block((&mut block).into());
+        }
+        Ss2022Cipher::Aes256Gcm => {
+            let aes = Aes256::new_from_slice(&subkey[..32])
+                .map_err(|_| ProxyError::Crypto("invalid AES-256 EIH key".into()))?;
+            aes.encrypt_block((&mut block).into());
+        }
+        Ss2022Cipher::ChaCha20Poly1305 => {
+            return Err(ProxyError::Config(
+                "SIP022 EIH is not supported for ChaCha20-Poly1305".into(),
+            ));
+        }
+    }
+    Ok(block)
+}
+
+fn decrypt_eih_block(
+    cipher: Ss2022Cipher,
+    ipsk: &[u8],
+    salt: &[u8],
+    encrypted: &[u8; EIH_BLOCK_LEN],
+) -> ProxyResult<[u8; EIH_BLOCK_LEN]> {
+    let key_len = cipher.key_salt_len();
+    let subkey = derive_identity_subkey(&ipsk[..key_len], salt);
+    let mut block = *encrypted;
+    match cipher {
+        Ss2022Cipher::Aes128Gcm => {
+            let aes = Aes128::new_from_slice(&subkey[..16])
+                .map_err(|_| ProxyError::Crypto("invalid AES-128 EIH key".into()))?;
+            aes.decrypt_block((&mut block).into());
+        }
+        Ss2022Cipher::Aes256Gcm => {
+            let aes = Aes256::new_from_slice(&subkey[..32])
+                .map_err(|_| ProxyError::Crypto("invalid AES-256 EIH key".into()))?;
+            aes.decrypt_block((&mut block).into());
+        }
+        Ss2022Cipher::ChaCha20Poly1305 => {
+            return Err(ProxyError::Config(
+                "SIP022 EIH is not supported for ChaCha20-Poly1305".into(),
+            ));
+        }
+    }
+    Ok(block)
+}
+
+fn ct_eq_16(a: &[u8; 16], b: &[u8; 16]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..16 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
 }
 
 fn unix_time() -> Duration {
@@ -214,6 +324,9 @@ impl SessionCipher {
 #[derive(Clone)]
 pub struct Ss2022Connector {
     cipher: Ss2022Cipher,
+    /// Optional SIP022 Extensible Identity Header (EIH) identity PSKs (`iPSK_0 .. iPSK_{k-1}`).
+    identity_psks: Vec<[u8; KEY_LEN]>,
+    /// User PSK (`uPSK`), used for deriving session subkeys.
     psk: [u8; KEY_LEN],
     /// Optional timestamp override (for testing expired timestamp rejection).
     timestamp_override: Option<u64>,
@@ -226,17 +339,44 @@ impl Ss2022Connector {
     pub fn new(cipher: Ss2022Cipher, psk: [u8; KEY_LEN]) -> Self {
         Self {
             cipher,
+            identity_psks: Vec::new(),
             psk,
             timestamp_override: None,
             salt_override: None,
         }
     }
 
-    pub fn from_base64(cipher: Ss2022Cipher, psk_b64: &str) -> ProxyResult<Self> {
-        Ok(Self::new(
+    /// Construct a connector with SIP022 Extensible Identity Header (EIH) identity PSKs
+    /// (`iPSK_0 .. iPSK_{k-1}`) and the final user PSK (`uPSK`).
+    pub fn new_with_identity_psks(
+        cipher: Ss2022Cipher,
+        identity_psks: Vec<[u8; KEY_LEN]>,
+        psk: [u8; KEY_LEN],
+    ) -> ProxyResult<Self> {
+        if !identity_psks.is_empty() && matches!(cipher, Ss2022Cipher::ChaCha20Poly1305) {
+            return Err(ProxyError::Config(
+                "SIP022 multi-user EIH is only supported for AES-GCM ciphers".into(),
+            ));
+        }
+        Ok(Self {
             cipher,
-            decode_psk_with_len(psk_b64, cipher.key_salt_len())?,
-        ))
+            identity_psks,
+            psk,
+            timestamp_override: None,
+            salt_override: None,
+        })
+    }
+
+    /// Construct a connector from a base64 PSK or colon-separated SIP022 multi-user PSK
+    /// chain (`iPSK_0:iPSK_1:...:uPSK`).
+    pub fn from_base64(cipher: Ss2022Cipher, psk_b64: &str) -> ProxyResult<Self> {
+        let (identity_psks, user_psk) = decode_psk_chain(cipher, psk_b64)?;
+        Self::new_with_identity_psks(cipher, identity_psks, user_psk)
+    }
+
+    /// Number of SIP022 EIH identity PSKs configured on this connector.
+    pub fn identity_psk_count(&self) -> usize {
+        self.identity_psks.len()
     }
 
     /// Override the client request timestamp (primarily for negative tests).
@@ -256,6 +396,7 @@ impl fmt::Debug for Ss2022Connector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Ss2022Connector")
             .field("cipher", &self.cipher)
+            .field("eih_count", &self.identity_psks.len())
             .field("psk", &"[REDACTED]")
             .finish()
     }
@@ -298,9 +439,20 @@ impl ProxyConnector for Ss2022Connector {
             var_hdr.reserve(TAG_LEN);
             write_cipher.encrypt_in_place(&mut var_hdr)?;
 
-            // Send [salt | enc_fixed_hdr | enc_var_hdr] in one write
-            let mut handshake = Vec::with_capacity(salt_len + fixed_hdr.len() + var_hdr.len());
+            // Send [salt | eih_0..eih_{k-1} | enc_fixed_hdr | enc_var_hdr] in one write
+            let eih_total_len = self.identity_psks.len() * EIH_BLOCK_LEN;
+            let mut handshake =
+                Vec::with_capacity(salt_len + eih_total_len + fixed_hdr.len() + var_hdr.len());
             handshake.extend_from_slice(salt);
+            for (i, ipsk) in self.identity_psks.iter().enumerate() {
+                let next_key = if i + 1 < self.identity_psks.len() {
+                    &self.identity_psks[i + 1]
+                } else {
+                    &self.psk
+                };
+                let eih = encrypt_eih_block(self.cipher, ipsk, next_key, salt)?;
+                handshake.extend_from_slice(&eih);
+            }
             handshake.extend_from_slice(&fixed_hdr);
             handshake.extend_from_slice(&var_hdr);
             (client_salt, write_cipher, handshake)
@@ -354,6 +506,7 @@ impl ReplayFilter {
 #[derive(Clone)]
 pub struct Ss2022Server {
     cipher: Ss2022Cipher,
+    identity_psks: Vec<[u8; KEY_LEN]>,
     psk: [u8; KEY_LEN],
     replay_filter: Arc<Mutex<ReplayFilter>>,
     drain_timeout: Duration,
@@ -364,17 +517,39 @@ impl Ss2022Server {
     pub fn new(cipher: Ss2022Cipher, psk: [u8; KEY_LEN]) -> Self {
         Self {
             cipher,
+            identity_psks: Vec::new(),
             psk,
             replay_filter: Arc::new(Mutex::new(ReplayFilter::new(DEFAULT_REPLAY_CACHE_CAP))),
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
         }
     }
 
-    pub fn from_base64(cipher: Ss2022Cipher, psk_b64: &str) -> ProxyResult<Self> {
-        Ok(Self::new(
+    /// Construct a server expecting SIP022 EIH identity PSKs (`iPSK_0 .. iPSK_{k-1}`)
+    /// followed by user PSK (`uPSK`).
+    pub fn new_with_identity_psks(
+        cipher: Ss2022Cipher,
+        identity_psks: Vec<[u8; KEY_LEN]>,
+        psk: [u8; KEY_LEN],
+    ) -> ProxyResult<Self> {
+        if !identity_psks.is_empty() && matches!(cipher, Ss2022Cipher::ChaCha20Poly1305) {
+            return Err(ProxyError::Config(
+                "SIP022 multi-user EIH is only supported for AES-GCM ciphers".into(),
+            ));
+        }
+        Ok(Self {
             cipher,
-            decode_psk_with_len(psk_b64, cipher.key_salt_len())?,
-        ))
+            identity_psks,
+            psk,
+            replay_filter: Arc::new(Mutex::new(ReplayFilter::new(DEFAULT_REPLAY_CACHE_CAP))),
+            drain_timeout: DEFAULT_DRAIN_TIMEOUT,
+        })
+    }
+
+    /// Construct a server from a base64 PSK or colon-separated SIP022 multi-user PSK
+    /// chain (`iPSK_0:iPSK_1:...:uPSK`).
+    pub fn from_base64(cipher: Ss2022Cipher, psk_b64: &str) -> ProxyResult<Self> {
+        let (identity_psks, user_psk) = decode_psk_chain(cipher, psk_b64)?;
+        Self::new_with_identity_psks(cipher, identity_psks, user_psk)
     }
 
     pub fn with_replay_cache_capacity(mut self, cap: usize) -> Self {
@@ -418,16 +593,37 @@ impl Ss2022Server {
         stream: &mut BoxStream,
     ) -> ProxyResult<(ProxyTarget, [u8; MAX_SALT_LEN], SessionCipher, Vec<u8>)> {
         let salt_len = self.cipher.key_salt_len();
-        let mut header = [0; MAX_SALT_LEN + CLIENT_FIXED_HEADER_LEN + TAG_LEN];
-        let header = &mut header[..salt_len + CLIENT_FIXED_HEADER_LEN + TAG_LEN];
-        if stream.read(header).await? != header.len() {
-            return Err(ProxyError::Protocol(
-                "truncated SIP022 request header".into(),
-            ));
-        }
-        let (salt, enc_fixed) = header.split_at_mut(salt_len);
+        let eih_len = self.identity_psks.len() * EIH_BLOCK_LEN;
+        let total_hdr_len = salt_len + eih_len + CLIENT_FIXED_HEADER_LEN + TAG_LEN;
+        let mut header = vec![0u8; total_hdr_len];
+        read_full(stream, &mut header, "truncated SIP022 request header").await?;
+        let (salt, rest) = header.split_at_mut(salt_len);
+        let (eih_bytes, enc_fixed) = rest.split_at_mut(eih_len);
         let mut client_salt = [0; MAX_SALT_LEN];
         client_salt[..salt_len].copy_from_slice(salt);
+
+        // Verify each SIP022 EIH block before decrypting the fixed header.
+        for (i, ipsk) in self.identity_psks.iter().enumerate() {
+            let block: &[u8; EIH_BLOCK_LEN] = eih_bytes
+                [i * EIH_BLOCK_LEN..(i + 1) * EIH_BLOCK_LEN]
+                .try_into()
+                .expect("16-byte EIH block");
+            let decrypted = decrypt_eih_block(self.cipher, ipsk, salt, block)?;
+            let next_key = if i + 1 < self.identity_psks.len() {
+                &self.identity_psks[i + 1]
+            } else {
+                &self.psk
+            };
+            let expected_hash = blake3_hash(&next_key[..salt_len]);
+            let expected: &[u8; EIH_BLOCK_LEN] = expected_hash[..EIH_BLOCK_LEN]
+                .try_into()
+                .expect("16-byte BLAKE3 prefix");
+            if !ct_eq_16(&decrypted, expected) {
+                return Err(ProxyError::Crypto(
+                    "SIP022 EIH identity verification failed".into(),
+                ));
+            }
+        }
 
         let mut read_cipher = SessionCipher::new(self.cipher, &self.psk, salt);
         let enc_fixed = read_cipher.decrypt_in_place_slice(enc_fixed)?;
@@ -495,6 +691,18 @@ impl fmt::Debug for Ss2022Server {
     }
 }
 
+async fn read_full(stream: &mut BoxStream, buf: &mut [u8], eof_msg: &str) -> ProxyResult<()> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let n = stream.read(&mut buf[filled..]).await?;
+        if n == 0 {
+            return Err(ProxyError::Protocol(eof_msg.into()));
+        }
+        filled += n;
+    }
+    Ok(())
+}
+
 async fn drain_silently(stream: &mut BoxStream, timeout: Duration) {
     let mut discard = [0u8; 2048];
     let _ = tokio::time::timeout(timeout, async {
@@ -515,6 +723,8 @@ async fn drain_silently(stream: &mut BoxStream, timeout: Duration) {
 enum ReadState {
     AwaitingServerHeader {
         expected_client_salt: [u8; MAX_SALT_LEN],
+        buf: [u8; 2 * MAX_SALT_LEN + SERVER_FIXED_HEADER_BASE_LEN + TAG_LEN],
+        filled: usize,
     },
     /// Reading `[enc_chunk_len(2 + 16)]`.
     ReadingChunkLen {
@@ -566,6 +776,8 @@ impl Ss2022Stream {
             write_cipher: Some(write_cipher),
             read_state: ReadState::AwaitingServerHeader {
                 expected_client_salt: client_salt,
+                buf: [0u8; 2 * MAX_SALT_LEN + SERVER_FIXED_HEADER_BASE_LEN + TAG_LEN],
+                filled: 0,
             },
             read_scratch: BytesMut::with_capacity(MAX_CHUNK_LEN + TAG_LEN),
             plain_read_buf: BytesMut::new(),
@@ -731,20 +943,27 @@ impl AsyncRead for Ss2022Stream {
 
                 ReadState::AwaitingServerHeader {
                     expected_client_salt,
+                    buf,
+                    filled,
                 } => {
                     let salt_len = this.cipher_kind.key_salt_len();
                     let header_len = 2 * salt_len + SERVER_FIXED_HEADER_BASE_LEN + TAG_LEN;
-                    let mut header = [0; 2 * MAX_SALT_LEN + SERVER_FIXED_HEADER_BASE_LEN + TAG_LEN];
-                    let mut rb = ReadBuf::new(&mut header[..header_len]);
-                    std::task::ready!(Pin::new(&mut this.inner).poll_read(cx, &mut rb))?;
-                    let expected_client_salt = *expected_client_salt;
-                    this.read_state = ReadState::Eof;
-                    if rb.filled().len() != header_len {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "truncated SIP022 response header",
-                        )));
+                    while *filled < header_len {
+                        let mut rb = ReadBuf::new(&mut buf[*filled..header_len]);
+                        std::task::ready!(Pin::new(&mut this.inner).poll_read(cx, &mut rb))?;
+                        let n = rb.filled().len();
+                        if n == 0 {
+                            this.read_state = ReadState::Eof;
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "truncated SIP022 response header",
+                            )));
+                        }
+                        *filled += n;
                     }
+                    let expected_client_salt = *expected_client_salt;
+                    let mut header = *buf;
+                    this.read_state = ReadState::Eof;
 
                     let (salt, enc_hdr) = header[..header_len].split_at_mut(salt_len);
                     let mut rc = SessionCipher::new(this.cipher_kind, &this.psk, salt);
@@ -1120,6 +1339,16 @@ fn blake3_hash_words(key_words: [u32; 8], input: &[u8], base_flags: u32) -> [u32
     unreachable!()
 }
 
+/// Official BLAKE3 unkeyed hash returning a 32-byte digest.
+pub fn blake3_hash(input: &[u8]) -> [u8; 32] {
+    let words = blake3_hash_words(BLAKE3_IV, input, 0);
+    let mut out = [0u8; 32];
+    for (i, w) in words.iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
 /// Official BLAKE3 `derive_key` mode returning a 32-byte derived key.
 pub fn blake3_derive_key(context: &str, key_material: &[u8]) -> [u8; 32] {
     let context_key = blake3_hash_words(BLAKE3_IV, context.as_bytes(), FLAG_DERIVE_KEY_CONTEXT);
@@ -1292,5 +1521,131 @@ mod tests {
             got_hex,
             "2cc39783c223154fea8dfb7c1b1660f2ac2dcbd1c1de8277b0b0dd39b7e50d7d"
         );
+    }
+
+    #[tokio::test]
+    async fn ss2022_aes256_two_level_eih_wire_block_and_tcp_roundtrip() {
+        let ipsk = [0x11u8; 32];
+        let upsk = [0x22u8; 32];
+        let salt = [0x33u8; 32];
+        let psk_chain = format!(
+            "{}:{}",
+            BASE64_STANDARD.encode(ipsk),
+            BASE64_STANDARD.encode(upsk)
+        );
+
+        // 1. Verify exact AES-256-ECB(identity_subkey(iPSK, salt), blake3(uPSK)[..16]) on wire
+        let connector = Ss2022Connector::from_base64(Ss2022Cipher::Aes256Gcm, &psk_chain)
+            .unwrap()
+            .with_salt_override(salt);
+        assert_eq!(connector.identity_psk_count(), 1);
+
+        let (client_io, mut wire) = tokio::io::duplex(2048);
+        let target = ProxyTarget::domain("api.example.com", 443).unwrap();
+        drop(connector.connect(Box::new(client_io), &target).await.unwrap());
+        let mut on_wire = Vec::new();
+        wire.read_to_end(&mut on_wire).await.unwrap();
+
+        assert_eq!(&on_wire[..32], &salt);
+        let expected_subkey = derive_identity_subkey(&ipsk, &salt);
+        let upsk_hash = blake3_hash(&upsk);
+        let mut expected_eih = [0u8; 16];
+        expected_eih.copy_from_slice(&upsk_hash[..16]);
+        let aes = Aes256::new_from_slice(&expected_subkey).unwrap();
+        aes.encrypt_block((&mut expected_eih).into());
+        assert_eq!(&on_wire[32..48], &expected_eih);
+
+        // 2. Full TCP client <-> server roundtrip with 2-level EIH
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = Ss2022Server::from_base64(Ss2022Cipher::Aes256Gcm, &psk_chain).unwrap();
+        let client_conn =
+            Ss2022Connector::from_base64(Ss2022Cipher::Aes256Gcm, &psk_chain).unwrap();
+
+        let client_payload: Vec<u8> = (0..70_000).map(|i| ((i * 7 + 1) % 251) as u8).collect();
+        let server_payload: Vec<u8> = (0..68_000).map(|i| ((i * 11 + 5) % 251) as u8).collect();
+        let expected_target = target.clone();
+        let s_payload = server_payload.clone();
+
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let (got_target, stream) = server.accept(Box::new(tcp)).await.unwrap();
+            assert_eq!(got_target, expected_target);
+            let (mut rd, mut wr) = tokio::io::split(stream);
+            let r = tokio::spawn(async move {
+                let mut buf = Vec::new();
+                rd.read_to_end(&mut buf).await.unwrap();
+                buf
+            });
+            let w = tokio::spawn(async move {
+                wr.write_all(&s_payload).await.unwrap();
+                wr.shutdown().await.unwrap();
+            });
+            let (got, _) = tokio::join!(r, w);
+            got.unwrap()
+        });
+
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let stream = client_conn.connect(Box::new(tcp), &target).await.unwrap();
+        let (mut rd, mut wr) = tokio::io::split(stream);
+        let c_payload = client_payload.clone();
+        let cw = tokio::spawn(async move {
+            wr.write_all(&c_payload).await.unwrap();
+            wr.shutdown().await.unwrap();
+        });
+        let cr = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            rd.read_to_end(&mut buf).await.unwrap();
+            buf
+        });
+
+        let (cw_res, cr_res, sr_res) = tokio::join!(cw, cr, server_task);
+        cw_res.unwrap();
+        assert_eq!(sr_res.unwrap(), client_payload);
+        assert_eq!(cr_res.unwrap(), server_payload);
+
+        // 3. Corrupted EIH block is rejected with Crypto error
+        let mut corrupted = on_wire.clone();
+        corrupted[32] ^= 0xff;
+        let strict_server = Ss2022Server::from_base64(Ss2022Cipher::Aes256Gcm, &psk_chain)
+            .unwrap()
+            .with_drain_timeout(Duration::from_millis(50));
+        assert!(matches!(
+            accept_request(&strict_server, &corrupted).await,
+            Err(ProxyError::Crypto(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn ss2022_aes128_eih_and_chacha_rejection() {
+        let ipsk = BASE64_STANDARD.encode([0x41u8; 16]);
+        let upsk = BASE64_STANDARD.encode([0x42u8; 16]);
+        let chain = format!("{ipsk}:{upsk}");
+
+        let client = Ss2022Connector::from_base64(Ss2022Cipher::Aes128Gcm, &chain).unwrap();
+        let server = Ss2022Server::from_base64(Ss2022Cipher::Aes128Gcm, &chain).unwrap();
+        let (c_io, s_io) = tokio::io::duplex(4096);
+        let target = ProxyTarget::domain("aes128.example.com", 80).unwrap();
+
+        let (c_res, s_res) = tokio::join!(
+            client.connect(Box::new(c_io), &target),
+            server.accept(Box::new(s_io))
+        );
+        let mut c_stream = c_res.unwrap();
+        let (got_target, mut s_stream) = s_res.unwrap();
+        assert_eq!(got_target, target);
+
+        c_stream.write_all(b"ping-eih-128").await.unwrap();
+        c_stream.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        s_stream.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"ping-eih-128");
+
+        // ChaCha20-Poly1305 does not support EIH
+        let k32 = BASE64_STANDARD.encode([0x55u8; 32]);
+        assert!(matches!(
+            Ss2022Connector::from_base64(Ss2022Cipher::ChaCha20Poly1305, &format!("{k32}:{k32}")),
+            Err(ProxyError::Config(_))
+        ));
     }
 }

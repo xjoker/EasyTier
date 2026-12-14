@@ -69,7 +69,7 @@ pub type NetworkSecretDigest = [u8; 32];
 /// or any password field) replaced by a placeholder so secrets cannot leak in dumps.
 pub fn redact_url_userinfo(url: &Url) -> Url {
     let mut sanitized = url.clone();
-    if matches!(sanitized.scheme(), "ss2022" | "vless") {
+    if matches!(sanitized.scheme(), "ss" | "ss2022" | "vless") {
         let _ = sanitized.set_username("redacted");
         let _ = sanitized.set_password(None);
     } else if sanitized.password().is_some() {
@@ -81,7 +81,7 @@ pub fn redact_url_userinfo(url: &Url) -> Url {
 /// Formats `url` for logs and error messages with sensitive userinfo replaced by `<redacted>`.
 pub fn redact_url_for_log(url: &Url) -> String {
     let mut sanitized = url.clone();
-    if matches!(sanitized.scheme(), "ss2022" | "vless") {
+    if matches!(sanitized.scheme(), "ss" | "ss2022" | "vless") {
         let _ = sanitized.set_username("<redacted>");
         let _ = sanitized.set_password(None);
     } else if sanitized.password().is_some() {
