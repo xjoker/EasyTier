@@ -183,7 +183,7 @@ impl ObfsHttpStream {
         Poll::Ready(Ok(()))
     }
 
-    fn build_first_header(&self, payload_len: usize) -> String {
+    fn build_first_header(&self) -> String {
         let mut rng = rand::thread_rng();
         match &self.role {
             HttpRole::Client { host } => {
@@ -197,7 +197,6 @@ impl ObfsHttpStream {
                      Upgrade: websocket\r\n\
                      Connection: Upgrade\r\n\
                      Sec-WebSocket-Key: {ws_key}\r\n\
-                     Content-Length: {payload_len}\r\n\
                      \r\n"
                 )
             }
@@ -304,7 +303,7 @@ impl AsyncWrite for ObfsHttpStream {
             return Poll::Ready(Ok(0));
         }
         if !this.header_written {
-            let header = this.build_first_header(buf.len());
+            let header = this.build_first_header();
             this.write_buf.reserve(header.len() + buf.len());
             this.write_buf.extend_from_slice(header.as_bytes());
             this.write_buf.extend_from_slice(buf);
@@ -948,7 +947,7 @@ mod tests {
         assert!(hdr.contains("Upgrade: websocket\r\n"));
         assert!(hdr.contains("Connection: Upgrade\r\n"));
         assert!(hdr.contains("Sec-WebSocket-Key: "));
-        assert!(hdr.ends_with("Content-Length: 8"));
+        assert!(!hdr.contains("Content-Length:"));
         assert_eq!(&on_wire[sep + 4..], b"HELLO-SS-RAW-TAIL");
     }
 
