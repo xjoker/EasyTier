@@ -930,7 +930,14 @@ where
                 return Ok(());
             }
             let result = self
-                .connect_to_url_once(dst_peer_id, &url, &remaining_slots)
+                .connect_to_url_once(
+                    dst_peer_id,
+                    &url,
+                    &remaining_slots,
+                    target_conns,
+                    tcp_target,
+                    is_multi_tcp,
+                )
                 .await;
             if result.is_ok() || reached_target() {
                 return Ok(());
@@ -957,41 +964,86 @@ where
         dst_peer_id: PeerId,
         raw_url: &str,
         remaining_slots: &Arc<AtomicUsize>,
+        target_conns: usize,
+        tcp_target: usize,
+        is_multi_tcp: bool,
     ) -> anyhow::Result<()> {
         let url = Url::parse(raw_url)?;
         let has_proxy_param = url
             .query_pairs()
             .any(|(k, v)| k == "proxy" && !v.is_empty());
         let admitted = if has_proxy_param {
-            self.connect_via_external_tunnel(dst_peer_id, url.clone(), remaining_slots)
-                .await?
+            self.connect_via_external_tunnel(
+                dst_peer_id,
+                url.clone(),
+                remaining_slots,
+                target_conns,
+                tcp_target,
+                is_multi_tcp,
+            )
+            .await?
         } else if url.scheme() == "udp" {
             match url.host() {
                 Some(Host::Ipv6(_)) => {
-                    self.connect_public_ipv6(dst_peer_id, &url, remaining_slots)
-                        .await?
+                    self.connect_public_ipv6(
+                        dst_peer_id,
+                        &url,
+                        remaining_slots,
+                        target_conns,
+                        tcp_target,
+                        is_multi_tcp,
+                    )
+                    .await?
                 }
                 Some(Host::Ipv4(ip)) if is_public_ipv4(ip) => {
                     match self
-                        .connect_public_ipv4(dst_peer_id, &url, remaining_slots)
+                        .connect_public_ipv4(
+                            dst_peer_id,
+                            &url,
+                            remaining_slots,
+                            target_conns,
+                            tcp_target,
+                            is_multi_tcp,
+                        )
                         .await
                     {
                         Ok(result) => result,
                         Err(error) => {
                             tracing::debug!(?error, %url, "public IPv4 UDP punch failed; fallback");
-                            self.connect_ordinary(dst_peer_id, url.clone(), remaining_slots)
-                                .await?
+                            self.connect_ordinary(
+                                dst_peer_id,
+                                url.clone(),
+                                remaining_slots,
+                                target_conns,
+                                tcp_target,
+                                is_multi_tcp,
+                            )
+                            .await?
                         }
                     }
                 }
                 _ => {
-                    self.connect_ordinary(dst_peer_id, url.clone(), remaining_slots)
-                        .await?
+                    self.connect_ordinary(
+                        dst_peer_id,
+                        url.clone(),
+                        remaining_slots,
+                        target_conns,
+                        tcp_target,
+                        is_multi_tcp,
+                    )
+                    .await?
                 }
             }
         } else {
-            self.connect_ordinary(dst_peer_id, url.clone(), remaining_slots)
-                .await?
+            self.connect_ordinary(
+                dst_peer_id,
+                url.clone(),
+                remaining_slots,
+                target_conns,
+                tcp_target,
+                is_multi_tcp,
+            )
+            .await?
         };
 
         let Some((peer_id, conn_id)) = admitted else {
@@ -1010,6 +1062,9 @@ where
         dst_peer_id: PeerId,
         url: Url,
         remaining_slots: &Arc<AtomicUsize>,
+        target_conns: usize,
+        tcp_target: usize,
+        is_multi_tcp: bool,
     ) -> anyhow::Result<Option<(PeerId, PeerConnId)>> {
         let tunnel = crate::foundation::time::timeout(
             ZONE_PROXY_CONNECT_TIMEOUT,
@@ -1022,7 +1077,15 @@ where
                 crate::config::redact_url_for_log(&url)
             )
         })?;
-        self.admit(tunnel, dst_peer_id, remaining_slots).await
+        self.admit(
+            tunnel,
+            dst_peer_id,
+            remaining_slots,
+            target_conns,
+            tcp_target,
+            is_multi_tcp,
+        )
+        .await
     }
 
     async fn connect_ordinary(
@@ -1030,6 +1093,9 @@ where
         dst_peer_id: PeerId,
         url: Url,
         remaining_slots: &Arc<AtomicUsize>,
+        target_conns: usize,
+        tcp_target: usize,
+        is_multi_tcp: bool,
     ) -> anyhow::Result<Option<(PeerId, PeerConnId)>> {
         let transport = DirectTransport::from_url(&url)?;
         let normalized = convert_idn_to_ascii(url.clone())?;
@@ -1082,7 +1148,15 @@ where
                 ),
             };
             let tunnel = self.protocol.upgrade_client(connected, url).await?;
-            self.admit(tunnel, dst_peer_id, remaining_slots).await
+            self.admit(
+                tunnel,
+                dst_peer_id,
+                remaining_slots,
+                target_conns,
+                tcp_target,
+                is_multi_tcp,
+            )
+            .await
         })
         .await?
     }
@@ -1092,6 +1166,9 @@ where
         dst_peer_id: PeerId,
         url: &Url,
         remaining_slots: &Arc<AtomicUsize>,
+        target_conns: usize,
+        tcp_target: usize,
+        is_multi_tcp: bool,
     ) -> anyhow::Result<Option<(PeerId, PeerConnId)>> {
         let socket = self
             .host
@@ -1120,7 +1197,15 @@ where
             .protocol
             .upgrade_client(ConnectedTransport::Udp(connected), url.clone())
             .await?;
-        self.admit(tunnel, dst_peer_id, remaining_slots).await
+        self.admit(
+            tunnel,
+            dst_peer_id,
+            remaining_slots,
+            target_conns,
+            tcp_target,
+            is_multi_tcp,
+        )
+        .await
     }
 
     async fn connect_public_ipv6(
@@ -1128,6 +1213,9 @@ where
         dst_peer_id: PeerId,
         url: &Url,
         remaining_slots: &Arc<AtomicUsize>,
+        target_conns: usize,
+        tcp_target: usize,
+        is_multi_tcp: bool,
     ) -> anyhow::Result<Option<(PeerId, PeerConnId)>> {
         let default_port = mapped_listener_port(url)
             .ok_or_else(|| anyhow::anyhow!("listener has no port: {url}"))?;
@@ -1178,7 +1266,15 @@ where
             .protocol
             .upgrade_client(ConnectedTransport::Udp(connected), url.clone())
             .await?;
-        self.admit(tunnel, dst_peer_id, remaining_slots).await
+        self.admit(
+            tunnel,
+            dst_peer_id,
+            remaining_slots,
+            target_conns,
+            tcp_target,
+            is_multi_tcp,
+        )
+        .await
     }
 
     async fn collect_ipv6_hole_punch_candidates(&self) -> anyhow::Result<Vec<Ipv6Addr>> {
@@ -1260,18 +1356,56 @@ where
         Ok(())
     }
 
+    fn peer_reached_target(
+        &self,
+        dst_peer_id: PeerId,
+        target_conns: usize,
+        tcp_target: usize,
+        is_multi_tcp: bool,
+    ) -> bool {
+        if is_multi_tcp {
+            self.peer_manager.direct_tcp_conn_count(dst_peer_id) >= tcp_target
+                && self.peer_manager.direct_conn_count(dst_peer_id) >= target_conns
+        } else {
+            self.peer_manager.direct_conn_count(dst_peer_id) >= target_conns
+        }
+    }
+
+    fn peer_exceeded_target(
+        &self,
+        dst_peer_id: PeerId,
+        target_conns: usize,
+        tcp_target: usize,
+        is_multi_tcp: bool,
+    ) -> bool {
+        if is_multi_tcp {
+            self.peer_manager.direct_tcp_conn_count(dst_peer_id) > tcp_target
+                && self.peer_manager.direct_conn_count(dst_peer_id) > target_conns
+        } else {
+            self.peer_manager.direct_conn_count(dst_peer_id) > target_conns
+        }
+    }
+
     async fn admit(
         &self,
         tunnel: Box<dyn Tunnel>,
         dst_peer_id: PeerId,
         remaining_slots: &Arc<AtomicUsize>,
+        target_conns: usize,
+        tcp_target: usize,
+        is_multi_tcp: bool,
     ) -> anyhow::Result<Option<(PeerId, PeerConnId)>> {
+        if self.peer_reached_target(dst_peer_id, target_conns, tcp_target, is_multi_tcp) {
+            remaining_slots.store(0, Ordering::Release);
+            drop(tunnel);
+            return Ok(None);
+        }
         let Some(mut slot_guard) = SlotReservationGuard::try_claim(Arc::clone(remaining_slots))
         else {
             drop(tunnel);
             return Ok(None);
         };
-        let res = self
+        let (peer_id, conn_id) = self
             .peer_manager
             .add_client_tunnel_with_peer_id_hint(
                 tunnel,
@@ -1279,8 +1413,16 @@ where
                 Some(dst_peer_id),
             )
             .await?;
+        if (peer_id == dst_peer_id || self.options.testing)
+            && self.peer_exceeded_target(peer_id, target_conns, tcp_target, is_multi_tcp)
+        {
+            remaining_slots.store(0, Ordering::Release);
+            slot_guard.commit();
+            let _ = self.peer_manager.close_peer_conn(peer_id, &conn_id).await;
+            return Ok(None);
+        }
         slot_guard.commit();
-        Ok(Some(res))
+        Ok(Some((peer_id, conn_id)))
     }
 }
 
@@ -1807,6 +1949,9 @@ mod tests {
                 2,
                 &"udp://[2001:db8::2]:11010".parse().unwrap(),
                 &remaining_slots,
+                1,
+                1,
+                false,
             )
             .await
             .unwrap_err();
@@ -1985,7 +2130,7 @@ mod tests {
         let (client_tunnel, _stalled_server_tunnel) = create_ring_tunnel_pair();
         let timeout_res = tokio::time::timeout(
             Duration::from_millis(50),
-            data.admit(client_tunnel, dst_peer_id, &remaining_slots),
+            data.admit(client_tunnel, dst_peer_id, &remaining_slots, target_conns, 1, false),
         )
         .await;
         assert!(
@@ -2001,5 +2146,75 @@ mod tests {
             !reached_target(),
             "reached_target must remain false after timed-out admission"
         );
+    }
+
+    #[tokio::test]
+    async fn direct_admit_respects_aggregate_target_when_manual_already_filled_slots() {
+        use crate::tunnel::ring::create_ring_tunnel_pair;
+
+        let (client_tx, _client_rx) = host_packet_channel();
+        let (server_tx, _server_rx) = host_packet_channel();
+        let mut client_cfg = PortablePeerManagerConfig::new(PeerRuntimeSnapshot::default().runtime);
+        client_cfg.snapshot.security.require_pqc_over_proxy = false;
+        let mut server_cfg = PortablePeerManagerConfig::new(PeerRuntimeSnapshot::default().runtime);
+        server_cfg.snapshot.security.require_pqc_over_proxy = false;
+        let peer_manager =
+            Arc::new(PeerManagerCore::new_portable_for_test(client_cfg, client_tx).unwrap());
+        let server_pm =
+            Arc::new(PeerManagerCore::new_portable_for_test(server_cfg, server_tx).unwrap());
+        let server_peer_id = server_pm.my_peer_id();
+
+        let host = Arc::new(TestHost::default());
+        let unused = Arc::new(UnusedStunAndProtocol);
+        let data = DirectConnectorData {
+            peer_manager: peer_manager.clone(),
+            host,
+            protected_tcp_ports: Arc::default(),
+            stun: unused.clone(),
+            running_listeners: Arc::new(NoLocalListeners),
+            dns: Arc::new(TestDns),
+            protocol: unused,
+            options: DirectConnectorOptions::default(),
+            listener_blacklist: ExpiringSet::default(),
+            peer_blacklist: ExpiringSet::default(),
+        };
+
+        let target_conns = 2;
+        // Direct started dialing with stale remaining_slots = 2 while Manual filled both slots.
+        let remaining_slots = Arc::new(AtomicUsize::new(target_conns));
+        for _ in 0..target_conns {
+            let (c, s) = create_ring_tunnel_pair();
+            let (res_c, res_s) = tokio::join!(
+                peer_manager.add_client_tunnel_with_peer_id_hint(
+                    c,
+                    PeerConnectionOrigin::Manual,
+                    Some(server_peer_id),
+                ),
+                server_pm.add_tunnel_as_server(s),
+            );
+            res_c.unwrap();
+            res_s.unwrap();
+        }
+        assert_eq!(peer_manager.direct_conn_count(server_peer_id), target_conns);
+
+        // Direct's late tunnel reaches admit(): must drop without admitting and zero remaining_slots.
+        let (extra_client, _extra_server) = create_ring_tunnel_pair();
+        let admitted = data
+            .admit(
+                extra_client,
+                server_peer_id,
+                &remaining_slots,
+                target_conns,
+                1,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(
+            admitted.is_none(),
+            "direct admit must skip when aggregate direct_conn_count already reached target"
+        );
+        assert_eq!(remaining_slots.load(Ordering::Acquire), 0);
+        assert_eq!(peer_manager.direct_conn_count(server_peer_id), target_conns);
     }
 }

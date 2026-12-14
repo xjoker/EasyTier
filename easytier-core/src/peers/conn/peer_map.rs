@@ -111,22 +111,51 @@ impl PeerMap {
                 (peer, guard)
             }
         };
+        if peer.is_evicted() {
+            drop(admission_guard);
+            return Err(Error::Other(anyhow::anyhow!(
+                "peer {} was evicted before connection registration",
+                peer_id
+            )));
+        }
         self.register_conn_abort_handle(peer_id, &peer_conn);
         if let Err(err) = peer.add_peer_conn(peer_conn).await {
             drop(admission_guard);
             if peer.pending_admissions() == 0 && !peer.has_live_conns() {
-                self.peer_map.remove_if(&peer_id, |_, existing| {
+                let removed = self.peer_map.remove_if(&peer_id, |_, existing| {
                     Arc::ptr_eq(existing, &peer)
                         && existing.pending_admissions() == 0
                         && !existing.has_live_conns()
                 });
+                if let Some((_, removed_peer)) = removed {
+                    shrink_dashmap(&self.peer_map, None);
+                    if let Some((_, handles)) = self
+                        .active_conn_handles
+                        .remove_if(&peer_id, |_, _| !self.peer_map.contains_key(&peer_id))
+                    {
+                        for (_, handle) in handles {
+                            handle.force_abort();
+                        }
+                        shrink_dashmap(&self.active_conn_handles, None);
+                    }
+                    if removed_peer.is_announced() && !self.peer_map.contains_key(&peer_id) {
+                        self.context.issue_event(PeerEvent::PeerRemoved(peer_id));
+                    }
+                }
             }
             return Err(err);
         }
-        drop(admission_guard);
+        if peer.is_evicted() {
+            drop(admission_guard);
+            return Err(Error::Other(anyhow::anyhow!(
+                "peer {} was evicted during connection admission",
+                peer_id
+            )));
+        }
         if peer.mark_announced_once() {
             self.context.issue_event(PeerEvent::PeerAdded(peer_id));
         }
+        drop(admission_guard);
         Ok(())
     }
 
@@ -451,9 +480,18 @@ impl PeerMap {
 
     pub async fn force_evict_peer(&self, peer_id: PeerId) -> Result<(), TunnelError> {
         let remove_ret = self.peer_map.remove(&peer_id);
+        let was_announced = if let Some((_, ref peer)) = remove_ret {
+            peer.mark_evicted();
+            peer.is_announced()
+        } else {
+            false
+        };
         shrink_dashmap(&self.peer_map, None);
 
-        let aborted_conns = if let Some((_, handles)) = self.active_conn_handles.remove(&peer_id) {
+        let aborted_conns = if let Some((_, handles)) = self
+            .active_conn_handles
+            .remove_if(&peer_id, |_, _| !self.peer_map.contains_key(&peer_id))
+        {
             let count = handles.len();
             for (_, handle) in handles {
                 handle.force_abort();
@@ -464,7 +502,9 @@ impl PeerMap {
             0
         };
 
-        self.context.issue_event(PeerEvent::PeerRemoved(peer_id));
+        if was_announced && !self.peer_map.contains_key(&peer_id) {
+            self.context.issue_event(PeerEvent::PeerRemoved(peer_id));
+        }
         tracing::info!(
             ?peer_id,
             has_old_value = ?remove_ret.is_some(),
@@ -527,7 +567,9 @@ impl PeerMap {
                 } else {
                     0
                 };
-                self.context.issue_event(PeerEvent::PeerRemoved(peer_id));
+                if removed_peer.is_announced() && !self.peer_map.contains_key(&peer_id) {
+                    self.context.issue_event(PeerEvent::PeerRemoved(peer_id));
+                }
                 tracing::info!(
                     ?peer_id,
                     aborted_conns,
@@ -1038,5 +1080,202 @@ mod tests {
         assert_eq!(*added_peers.lock(), vec![2]);
         assert!(removed_peers.lock().is_empty());
         drop(server);
+    }
+
+    #[tokio::test]
+    async fn failed_duplicate_admission_removing_announced_peer_emits_peer_removed_and_cleans_handles()
+    {
+        let (client_ctx, added_peers, removed_peers) = RecordingPeerContext::new_secure(55);
+        let client_ctx: ArcPeerContext = Arc::new(client_ctx);
+        let (server_ctx, _, _) = RecordingPeerContext::new_secure(66);
+        let server_ctx: ArcPeerContext = Arc::new(server_ctx);
+        let (sender, _receiver) = create_packet_recv_chan();
+        let peers = Arc::new(PeerMap::new(sender, client_ctx.clone(), 1));
+        let client_sessions = Arc::new(PeerSessionStore::new());
+        let (remote_sender, _remote_receiver) = create_packet_recv_chan();
+
+        // 1. Admit first connection to peer 2 so it becomes announced.
+        let (left_1, right_1) = create_ring_tunnel_pair();
+        let mut conn_1 = PeerConn::new(1, client_ctx.clone(), left_1, client_sessions.clone());
+        let mut server_1 =
+            PeerConn::new(2, server_ctx.clone(), right_1, Arc::new(PeerSessionStore::new()));
+        let (l1, r1) = tokio::join!(
+            conn_1.do_handshake_as_client(),
+            server_1.do_handshake_as_server_ext(|_, _| Ok(())),
+        );
+        l1.unwrap();
+        r1.unwrap();
+        server_1.start_recv_loop(remote_sender.clone()).await;
+        let conn_1_id = conn_1.get_conn_id();
+        peers.add_new_peer_conn(conn_1).await.unwrap();
+        assert_eq!(*added_peers.lock(), vec![2]);
+        assert!(removed_peers.lock().is_empty());
+
+        // 2. Close conn_1 so the announced peer stays mapped with zero live conns.
+        peers.close_peer_conn(2, &conn_1_id).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while peers.get_peer_by_id(2).unwrap().has_live_conns() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(peers.has_peer(2));
+
+        // 3. Prepare a second connection whose Noise session is pre-consumed so admission fails.
+        let (left_2, right_2) = create_ring_tunnel_pair();
+        let mut rejected_conn =
+            PeerConn::new(1, client_ctx.clone(), left_2, client_sessions.clone());
+        let mut server_2 =
+            PeerConn::new(2, server_ctx.clone(), right_2, Arc::new(PeerSessionStore::new()));
+        let (l2, r2) = tokio::join!(
+            rejected_conn.do_handshake_as_client(),
+            server_2.do_handshake_as_server_ext(|_, _| Ok(())),
+        );
+        r2.unwrap();
+        l2.unwrap();
+        server_2.start_recv_loop(remote_sender.clone()).await;
+        rejected_conn.commit_session(&client_ctx).unwrap();
+
+        // 4. Failed duplicate admission removes the empty announced peer: must clean handles and emit PeerRemoved.
+        let err = peers.add_new_peer_conn(rejected_conn).await;
+        assert!(err.is_err());
+        assert!(!peers.has_peer(2));
+        assert!(!peers.active_conn_handles.contains_key(&2));
+        assert_eq!(
+            *removed_peers.lock(),
+            vec![2],
+            "removing an announced peer on failed duplicate admission must emit PeerRemoved"
+        );
+        drop((server_1, server_2));
+    }
+
+    #[tokio::test]
+    async fn clean_peer_without_conn_only_emits_peer_removed_when_announced() {
+        let (client_ctx, added_peers, removed_peers) = RecordingPeerContext::new_secure(77);
+        let client_ctx: ArcPeerContext = Arc::new(client_ctx);
+        let (server_ctx, _, _) = RecordingPeerContext::new_secure(88);
+        let server_ctx: ArcPeerContext = Arc::new(server_ctx);
+        let (sender, _receiver) = create_packet_recv_chan();
+        let peers = Arc::new(PeerMap::new(sender.clone(), client_ctx.clone(), 1));
+        let client_sessions = Arc::new(PeerSessionStore::new());
+        let (remote_sender, _remote_receiver) = create_packet_recv_chan();
+
+        // 1. Unannounced empty peer must be cleaned WITHOUT emitting PeerRemoved.
+        let unannounced = Arc::new(Peer::new(2, sender, client_ctx.clone()));
+        peers.peer_map.insert(2, unannounced);
+        peers.clean_peer_without_conn().await;
+        assert!(!peers.has_peer(2));
+        assert!(added_peers.lock().is_empty());
+        assert!(
+            removed_peers.lock().is_empty(),
+            "clean_peer_without_conn must not emit PeerRemoved for an unannounced peer"
+        );
+
+        // 2. Announced peer that later loses its connection MUST emit PeerRemoved when cleaned.
+        let (left, right) = create_ring_tunnel_pair();
+        let mut client = PeerConn::new(1, client_ctx.clone(), left, client_sessions.clone());
+        let mut server =
+            PeerConn::new(2, server_ctx.clone(), right, Arc::new(PeerSessionStore::new()));
+        let (l, r) = tokio::join!(
+            client.do_handshake_as_client(),
+            server.do_handshake_as_server_ext(|_, _| Ok(())),
+        );
+        l.unwrap();
+        r.unwrap();
+        server.start_recv_loop(remote_sender).await;
+        let conn_id = client.get_conn_id();
+        peers.add_new_peer_conn(client).await.unwrap();
+        assert_eq!(*added_peers.lock(), vec![2]);
+
+        peers.close_peer_conn(2, &conn_id).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while peers.get_peer_by_id(2).unwrap().has_live_conns() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        peers.clean_peer_without_conn().await;
+        assert!(!peers.has_peer(2));
+        assert_eq!(*removed_peers.lock(), vec![2]);
+        drop(server);
+    }
+
+    #[tokio::test]
+    async fn force_evict_peer_rejects_in_flight_admission_without_orphan_conn_or_stale_peer_added()
+    {
+        let (client_ctx, added_peers, removed_peers) = RecordingPeerContext::new_secure(99);
+        let client_ctx: ArcPeerContext = Arc::new(client_ctx);
+        let (server_ctx, _, _) = RecordingPeerContext::new_secure(100);
+        let server_ctx: ArcPeerContext = Arc::new(server_ctx);
+        let (sender, _receiver) = create_packet_recv_chan();
+        let peers = Arc::new(PeerMap::new(sender.clone(), client_ctx.clone(), 1));
+        let client_sessions = Arc::new(PeerSessionStore::new());
+        let (remote_sender, _remote_receiver) = create_packet_recv_chan();
+
+        // Prepare a valid handshaked connection to peer 2.
+        let (left, right) = create_ring_tunnel_pair();
+        let mut client = PeerConn::new(1, client_ctx.clone(), left, client_sessions.clone());
+        let mut server =
+            PeerConn::new(2, server_ctx.clone(), right, Arc::new(PeerSessionStore::new()));
+        let (l, r) = tokio::join!(
+            client.do_handshake_as_client(),
+            server.do_handshake_as_server_ext(|_, _| Ok(())),
+        );
+        l.unwrap();
+        r.unwrap();
+        server.start_recv_loop(remote_sender.clone()).await;
+
+        // 1. Simulate in-flight admission holding an Arc<Peer> + PendingAdmissionGuard before force_evict_peer.
+        let evicted_peer = Arc::new(Peer::new(2, sender, client_ctx.clone()));
+        let in_flight_guard = PendingAdmissionGuard::new(evicted_peer.clone());
+        peers.peer_map.insert(2, evicted_peer.clone());
+
+        // 2. Force-evict peer 2 while admission is in flight.
+        peers.force_evict_peer(2).await.unwrap();
+        assert!(evicted_peer.is_evicted());
+        assert!(!peers.has_peer(2));
+        assert!(
+            removed_peers.lock().is_empty(),
+            "force_evict_peer on unannounced peer must not emit unpaired PeerRemoved"
+        );
+
+        // 3. In-flight admission attempting to complete onto the evicted Peer MUST be rejected.
+        let err = evicted_peer.add_peer_conn(client).await;
+        drop(in_flight_guard);
+        assert!(err.is_err(), "evicted peer must reject in-flight connection");
+        assert!(
+            !evicted_peer.has_live_conns(),
+            "evicted peer must not retain an orphan live connection"
+        );
+        assert!(
+            added_peers.lock().is_empty(),
+            "rejected in-flight admission must not emit stale PeerAdded"
+        );
+
+        // 4. A fresh admission for peer 2 succeeds on a new Peer and later force_evict_peer emits PeerRemoved.
+        let (left_2, right_2) = create_ring_tunnel_pair();
+        let mut client_2 = PeerConn::new(1, client_ctx.clone(), left_2, client_sessions.clone());
+        let mut server_2 =
+            PeerConn::new(2, server_ctx.clone(), right_2, Arc::new(PeerSessionStore::new()));
+        let (l2, r2) = tokio::join!(
+            client_2.do_handshake_as_client(),
+            server_2.do_handshake_as_server_ext(|_, _| Ok(())),
+        );
+        l2.unwrap();
+        r2.unwrap();
+        server_2.start_recv_loop(remote_sender).await;
+
+        peers.add_new_peer_conn(client_2).await.unwrap();
+        assert_eq!(*added_peers.lock(), vec![2]);
+        assert!(peers.has_peer(2));
+
+        peers.force_evict_peer(2).await.unwrap();
+        assert!(!peers.has_peer(2));
+        assert!(!peers.active_conn_handles.contains_key(&2));
+        assert_eq!(*removed_peers.lock(), vec![2]);
+        drop((server, server_2));
     }
 }

@@ -4,7 +4,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -206,17 +209,70 @@ fn live_conn_count_for_url(peer_manager: &PeerManagerCore, url: &Url) -> usize {
         .unwrap_or(0)
 }
 
+fn try_claim_manual_slot(remaining: &AtomicUsize) -> bool {
+    let mut current = remaining.load(Ordering::Acquire);
+    while current > 0 {
+        match remaining.compare_exchange_weak(
+            current,
+            current - 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(observed) => current = observed,
+        }
+    }
+    false
+}
+
+struct ManualSlotReservationGuard {
+    remaining: Arc<AtomicUsize>,
+    committed: bool,
+}
+
+impl ManualSlotReservationGuard {
+    fn try_claim(remaining: Arc<AtomicUsize>) -> Option<Self> {
+        try_claim_manual_slot(&remaining).then(|| Self {
+            remaining,
+            committed: false,
+        })
+    }
+
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for ManualSlotReservationGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.remaining.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
+fn missing_conns_for_url_with_tcp_target<H: ManualConnectorHost + ?Sized>(
+    peer_manager: &PeerManagerCore,
+    host: &H,
+    url: &Url,
+    tcp_target: usize,
+) -> usize {
+    let desired = desired_conns_for_url_with_tcp_target(host, url, tcp_target);
+    let current = live_conn_count_for_url(peer_manager, url);
+    desired.saturating_sub(current)
+}
+
 fn missing_conns_for_url<H: ManualConnectorHost + ?Sized>(
     peer_manager: &PeerManagerCore,
     host: &H,
     url: &Url,
 ) -> usize {
-    let desired = desired_conns_for_url(host, url);
-    if desired <= 1 {
-        return 1;
-    }
-    let current = live_conn_count_for_url(peer_manager, url);
-    desired.saturating_sub(current).max(1)
+    missing_conns_for_url_with_tcp_target(
+        peer_manager,
+        host,
+        url,
+        super::direct::configured_tcp_conns(),
+    )
 }
 
 /// Checks supported connector and discovery schemes without resolving the URL.
@@ -1085,19 +1141,42 @@ where
         .peer_manager
         .upgrade()
         .map(|pm| missing_conns_for_url(&pm, data.host.as_ref(), &normalized_url))
-        .unwrap_or(1);
+        .unwrap_or(0);
 
-    if slots <= 1 {
-        return reconnect_once(data, url, &ip_versions, connect_timeout).await;
+    if slots == 0 {
+        return Ok(());
+    }
+
+    let remaining_slots = Arc::new(AtomicUsize::new(slots));
+    if slots == 1 {
+        return reconnect_once(
+            data,
+            url,
+            &normalized_url,
+            &ip_versions,
+            connect_timeout,
+            remaining_slots,
+        )
+        .await;
     }
 
     let mut tasks = JoinSet::new();
     for _ in 0..slots {
         let task_data = data.clone();
         let task_url = url.clone();
+        let task_normalized_url = normalized_url.clone();
         let task_versions = ip_versions.clone();
+        let task_remaining = remaining_slots.clone();
         tasks.spawn(async move {
-            reconnect_once(task_data, task_url, &task_versions, connect_timeout).await
+            reconnect_once(
+                task_data,
+                task_url,
+                &task_normalized_url,
+                &task_versions,
+                connect_timeout,
+                task_remaining,
+            )
+            .await
         });
     }
 
@@ -1116,21 +1195,33 @@ where
 async fn reconnect_once<H>(
     data: Arc<ManualConnectorData<H>>,
     url: Url,
+    normalized_url: &Url,
     ip_versions: &[IpVersion],
     connect_timeout: Duration,
+    remaining_slots: Arc<AtomicUsize>,
 ) -> anyhow::Result<()>
 where
     H: ManualConnectorHost,
 {
     let mut last_error = anyhow::anyhow!("cannot get IP from URL");
     for &ip_version in ip_versions {
+        if remaining_slots.load(Ordering::Acquire) == 0
+            || data
+                .peer_manager
+                .upgrade()
+                .is_some_and(|pm| missing_conns_for_url(&pm, data.host.as_ref(), normalized_url) == 0)
+        {
+            return Ok(());
+        }
         let started_at = Instant::now();
         match reconnect_with_ip_version(
             data.clone(),
             url.clone(),
+            normalized_url,
             ip_version,
             started_at,
             connect_timeout,
+            remaining_slots.clone(),
         )
         .await
         {
@@ -1147,13 +1238,23 @@ where
 async fn reconnect_with_ip_version<H>(
     data: Arc<ManualConnectorData<H>>,
     requested_url: Url,
+    normalized_url: &Url,
     ip_version: IpVersion,
     started_at: Instant,
     connect_timeout: Duration,
+    remaining_slots: Arc<AtomicUsize>,
 ) -> anyhow::Result<()>
 where
     H: ManualConnectorHost,
 {
+    if remaining_slots.load(Ordering::Acquire) == 0
+        || data
+            .peer_manager
+            .upgrade()
+            .is_some_and(|pm| missing_conns_for_url(&pm, data.host.as_ref(), normalized_url) == 0)
+    {
+        return Ok(());
+    }
     let endpoint = with_timeout_budget(
         "discover",
         started_at,
@@ -1270,14 +1371,40 @@ where
         .peer_manager
         .upgrade()
         .ok_or_else(|| anyhow::anyhow!("peer manager is gone, cannot reconnect"))?;
+    if missing_conns_for_url(&peer_manager, data.host.as_ref(), normalized_url) == 0 {
+        remaining_slots.store(0, Ordering::Release);
+        drop(tunnel);
+        return Ok(());
+    }
+    let Some(mut slot_guard) = ManualSlotReservationGuard::try_claim(Arc::clone(&remaining_slots))
+    else {
+        drop(tunnel);
+        return Ok(());
+    };
+    let peer_manager_for_handshake = peer_manager.clone();
     let (peer_id, conn_id) =
         with_timeout_budget("handshake", started_at, connect_timeout, async move {
-            peer_manager
+            peer_manager_for_handshake
                 .add_client_tunnel_with_peer_id_hint(tunnel, PeerConnectionOrigin::Manual, None)
                 .await
                 .map_err(anyhow::Error::from)
         })
         .await?;
+    let desired = desired_conns_for_url(data.host.as_ref(), normalized_url);
+    let current_for_peer = if zone_proxy_target_zone(normalized_url).is_some() {
+        peer_manager.direct_conn_count(peer_id)
+    } else if normalized_url.scheme() == "tcp" && !is_external_proxy_url(normalized_url) {
+        peer_manager.direct_tcp_conn_count(peer_id)
+    } else {
+        peer_manager.direct_conn_count(peer_id)
+    };
+    if current_for_peer > desired && live_conn_count_for_url(&peer_manager, normalized_url) > 1 {
+        remaining_slots.store(0, Ordering::Release);
+        slot_guard.commit();
+        let _ = peer_manager.close_peer_conn(peer_id, &conn_id).await;
+        return Ok(());
+    }
+    slot_guard.commit();
     tracing::info!(peer_id, %conn_id, url = %crate::config::redact_url_for_log(&requested_url), "manual reconnect succeeded");
     Ok(())
 }
@@ -2431,5 +2558,129 @@ mod tests {
         assert!(client_url_is_alive(&client_pm, &host, &original_sip002_ss));
         assert_eq!(live_conn_count_for_url(&client_pm, &unrelated_ss), 0);
         assert!(!client_url_is_alive(&client_pm, &host, &unrelated_ss));
+    }
+
+    #[tokio::test]
+    async fn missing_conns_for_url_avoids_overshoot_without_breaking_single_reconnect() {
+        use crate::config::peers::PeerRuntimeSnapshot;
+        use crate::host::packet::host_packet_channel;
+        use crate::peers::peer_manager::PortablePeerManagerConfig;
+        use crate::tunnel::ring::create_ring_tunnel_pair;
+
+        struct MultiTargetHost {
+            zone_parallel: usize,
+        }
+
+        #[async_trait]
+        impl VirtualTcpSocketFactory for MultiTargetHost {
+            type Socket = crate::host::testkit::TestTcpSocket;
+
+            async fn connect_tcp(
+                &self,
+                _options: crate::socket::tcp::TcpConnectOptions,
+            ) -> anyhow::Result<Self::Socket> {
+                unreachable!()
+            }
+        }
+
+        #[async_trait]
+        impl VirtualUdpSocketFactory for MultiTargetHost {
+            type Socket = crate::host::testkit::TestUdpSocket;
+
+            async fn bind_udp(&self, _options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
+                unreachable!()
+            }
+        }
+
+        #[async_trait]
+        impl ManualConnectorHost for MultiTargetHost {
+            fn zone_proxy_target_parallel(&self, remote_zone: &str) -> usize {
+                if remote_zone == "hk" {
+                    self.zone_parallel
+                } else {
+                    0
+                }
+            }
+
+            async fn local_addr_for_remote(
+                &self,
+                _remote_addr: SocketAddr,
+                _context: SocketContext,
+            ) -> anyhow::Result<SocketAddr> {
+                unreachable!()
+            }
+
+            async fn interface_addrs(&self) -> anyhow::Result<ManualInterfaceAddrs> {
+                unreachable!()
+            }
+        }
+
+        let (client_tx, _client_rx) = host_packet_channel();
+        let (server_tx, _server_rx) = host_packet_channel();
+        let mut client_cfg = PortablePeerManagerConfig::new(PeerRuntimeSnapshot::default().runtime);
+        client_cfg.snapshot.security.require_pqc_over_proxy = false;
+        let mut server_cfg = PortablePeerManagerConfig::new(PeerRuntimeSnapshot::default().runtime);
+        server_cfg.snapshot.security.require_pqc_over_proxy = false;
+        let client_pm =
+            Arc::new(PeerManagerCore::new_portable_for_test(client_cfg, client_tx).unwrap());
+        let server_pm =
+            Arc::new(PeerManagerCore::new_portable_for_test(server_cfg, server_tx).unwrap());
+
+        let host = MultiTargetHost { zone_parallel: 2 };
+        let zone_url: Url = "tcp://198.51.100.30:11010?proxy=zone:hk".parse().unwrap();
+        let single_url: Url = "tcp://198.51.100.30:11010".parse().unwrap();
+
+        // Disconnected: single-connection reconnect must request 1, multi-connection requests full target.
+        assert_eq!(missing_conns_for_url_with_tcp_target(&client_pm, &host, &single_url, 1), 1);
+        assert_eq!(missing_conns_for_url_with_tcp_target(&client_pm, &host, &zone_url, 1), 2);
+
+        // Admit 1 manual connection for zone_url.
+        let (c1, s1) = create_ring_tunnel_pair();
+        let t1: Box<dyn Tunnel> = Box::new(ResolvedManualTunnel {
+            inner: c1,
+            info: TunnelInfo {
+                tunnel_type: "tcp".to_owned(),
+                local_addr: None,
+                remote_addr: Some(zone_url.clone().into()),
+                resolved_remote_addr: None,
+            },
+        });
+        let (res_c1, res_s1) = tokio::join!(
+            client_pm.add_client_tunnel_with_peer_id_hint(t1, PeerConnectionOrigin::Manual, None),
+            server_pm.add_tunnel_as_server(s1),
+        );
+        let (server_peer_id, _) = res_c1.unwrap();
+        res_s1.unwrap();
+        assert_eq!(missing_conns_for_url_with_tcp_target(&client_pm, &host, &zone_url, 1), 1);
+
+        // Admit a 2nd connection via Direct origin to the same peer (cross-connector completion).
+        let (c2, s2) = create_ring_tunnel_pair();
+        let (res_c2, res_s2) = tokio::join!(
+            client_pm.add_client_tunnel_with_peer_id_hint(
+                c2,
+                PeerConnectionOrigin::Direct,
+                Some(server_peer_id),
+            ),
+            server_pm.add_tunnel_as_server(s2),
+        );
+        res_c2.unwrap();
+        res_s2.unwrap();
+
+        // Aggregate direct_conn_count is now 2 == desired(2): missing MUST be 0 (no .max(1) overshoot!).
+        assert_eq!(
+            missing_conns_for_url_with_tcp_target(&client_pm, &host, &zone_url, 1),
+            0
+        );
+
+        // Also verify RAII manual slot reservation claims exactly up to budget and refunds on drop.
+        let slots = Arc::new(AtomicUsize::new(2));
+        let mut g1 = ManualSlotReservationGuard::try_claim(slots.clone()).unwrap();
+        let g2 = ManualSlotReservationGuard::try_claim(slots.clone()).unwrap();
+        assert!(ManualSlotReservationGuard::try_claim(slots.clone()).is_none());
+        g1.commit();
+        drop(g1);
+        assert_eq!(slots.load(Ordering::Acquire), 0);
+        drop(g2);
+        assert_eq!(slots.load(Ordering::Acquire), 1);
     }
 }

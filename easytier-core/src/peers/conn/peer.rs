@@ -185,6 +185,7 @@ pub struct Peer {
     connection_binding: Arc<RwLock<Option<ConnectionBinding>>>,
     pending_admissions: AtomicUsize,
     announced: AtomicBool,
+    evicted: AtomicBool,
     #[allow(dead_code)]
     default_conn_update_task: AbortOnDropHandle<()>,
 }
@@ -361,17 +362,30 @@ impl Peer {
             connection_binding,
             pending_admissions: AtomicUsize::new(0),
             announced: AtomicBool::new(false),
+            evicted: AtomicBool::new(false),
             default_conn_update_task,
         }
     }
 
     pub async fn add_peer_conn(&self, mut conn: PeerConn) -> Result<(), Error> {
+        if self.is_evicted() {
+            return Err(Error::Other(anyhow::anyhow!(
+                "peer {} was evicted before connection admission",
+                self.peer_node_id
+            )));
+        }
         let conn_identity_type = conn.get_peer_identity_type();
         let close_notifier = conn.get_close_notifier();
         let conn_info = conn.get_conn_info();
         let conn_pubkey = conn_info.noise_remote_static_pubkey.clone();
         {
             let mut binding = self.connection_binding.write();
+            if self.is_evicted() {
+                return Err(Error::Other(anyhow::anyhow!(
+                    "peer {} was evicted before session admission",
+                    self.peer_node_id
+                )));
+            }
             if let Some(peer_identity_type) = self.peer_identity_type.load()
                 && peer_identity_type != conn_identity_type
                 && !(peer_identity_type == PeerIdentityType::SharedNode
@@ -432,8 +446,33 @@ impl Peer {
         }
 
         conn.start_recv_loop(self.packet_recv_chan.clone()).await;
+        if self.is_evicted() {
+            PathQualityRegistry::global().remove_conn(&conn.get_conn_id());
+            return Err(Error::Other(anyhow::anyhow!(
+                "peer {} was evicted during connection admission",
+                self.peer_node_id
+            )));
+        }
         conn.start_pingpong();
-        self.conns.insert(conn.get_conn_id(), Arc::new(conn));
+        let conn_id = conn.get_conn_id();
+        self.conns.insert(conn_id, Arc::new(conn));
+        if self.is_evicted() {
+            let _update_guard = self.default_conn_update_lock.lock();
+            if let Some((_, removed_conn)) = self.conns.remove(&conn_id)
+                && self
+                    .default_conn
+                    .load()
+                    .as_ref()
+                    .is_some_and(|cached| Arc::ptr_eq(cached, &removed_conn))
+            {
+                self.default_conn.store(None);
+            }
+            PathQualityRegistry::global().remove_conn(&conn_id);
+            return Err(Error::Other(anyhow::anyhow!(
+                "peer {} was evicted after connection insertion",
+                self.peer_node_id
+            )));
+        }
 
         let close_event_sender = self.close_event_sender.clone();
         tokio::spawn(async move {
@@ -717,6 +756,18 @@ impl Peer {
 
     pub(crate) fn mark_announced_once(&self) -> bool {
         !self.announced.swap(true, Ordering::AcqRel)
+    }
+
+    pub(crate) fn is_announced(&self) -> bool {
+        self.announced.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_evicted(&self) {
+        self.evicted.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_evicted(&self) -> bool {
+        self.evicted.load(Ordering::Acquire)
     }
 
     pub fn has_directly_connected_conn(&self) -> bool {
