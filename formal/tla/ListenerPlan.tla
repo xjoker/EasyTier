@@ -6,7 +6,7 @@
  *     duplicates an explicit IPv6 listener)
  *   - Exponential retry backoff saturating at MaxBackoff and resetting on Ok(())
  *
- * Pinned HEAD revision: 7d972451
+ * Pinned HEAD revision: d2df88dd
  * Modeled Rust source ranges:
  *   - easytier-core/src/listener/plan.rs:44-86,154-297,359-375
  *       (ListenerPlan deduplication, IPv6 shadow generation, must_succeed)

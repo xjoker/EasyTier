@@ -8,7 +8,7 @@
  *   - Strategy target parallelism clamped to 1..=8 (ZONE_PROXY_MAX_TARGET_PARALLEL)
  *   - Weak fairness (WF) liveness: every acquired permit is eventually returned
  *
- * Pinned HEAD revision: 7d972451
+ * Pinned HEAD revision: d2df88dd
  * Modeled Rust source ranges:
  *   - easytier/src/tunnel/proxy_connector.rs:58
  *       (ZONE_PROXY_MAX_CONCURRENT_RACERS = 3)

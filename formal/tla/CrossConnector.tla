@@ -3,20 +3,24 @@
  * Formal model of concurrent peer connection admission across ManualConnector
  * and DirectConnector targeting the same peer with desired connection count Target.
  *
- * Pinned HEAD revision: e57e1e53
+ * Pinned HEAD revision: d2df88dd
  * Modeled Rust source ranges:
- *   - easytier-core/src/connectivity/manual/mod.rs:209-220
- *       (missing_conns_for_url: desired.saturating_sub(current).max(1))
- *   - easytier-core/src/connectivity/manual/mod.rs:1084-1113
- *       (reconnect_url: spawns `slots` concurrent reconnect tasks)
- *   - easytier-core/src/connectivity/direct/mod.rs:638-651
- *       (missing_slots & batch-local Arc<AtomicUsize> remaining_slots)
- *   - easytier-core/src/connectivity/direct/mod.rs:1263-1284
- *       (DirectConnector::admit with SlotReservationGuard)
+ *   - easytier-core/src/peers/conn/peer_map.rs:58-122,164-242
+ *       (PeerConnBudget incl. DirectClientSameProtocol scoping, PeerConnSlotState,
+ *        PeerConnSlotGuard RAII release, PeerMap::try_reserve_conn_slot,
+ *        PeerMap::try_drop_excess_conn)
+ *   - easytier-core/src/connectivity/manual/mod.rs:247-257,333-355,1219-1272,1468-1531
+ *       (manual_post_admit_budget DirectClientSameProtocol scoping,
+ *        missing_conns_for_url, reconnect_url ManualSlotBudget,
+ *        admit_manual_tunnel try_reserve_conn_slot + try_drop_excess_conn)
+ *   - easytier-core/src/connectivity/direct/mod.rs:680-693,1400-1449
+ *       (missing_slots & SlotBudget, DirectConnector::admit
+ *        try_reserve_conn_slot + try_drop_excess_conn + SlotReservationGuard)
  *
  * Controls:
- *   - CrossConnector_pass.cfg            (SharedBudget = TRUE: unified per-peer
- *                                         reservation budget bounds live <= Target)
+ *   - CrossConnector_pass.cfg            (HEAD d2df88dd: SharedBudget = TRUE via
+ *                                         PeerMap::try_reserve_conn_slot +
+ *                                         try_drop_excess_conn -> MUST PASS)
  *   - CrossConnector_neg_independent.cfg (SharedBudget = FALSE: independent budgets
  *                                         overshoot Target -> MUST FAIL BoundedTotal)
  *)
@@ -55,8 +59,9 @@ Init ==
     /\ directRounds = 0
 
 \* Manual connector starts a reconnect round.
-\* Under SharedBudget = TRUE, it atomically claims available shared slots.
-\* Under SharedBudget = FALSE (manual/mod.rs:219, 1084-1102), it computes
+\* Under SharedBudget = TRUE (HEAD d2df88dd), it atomically claims shared slots
+\* via PeerMap::try_reserve_conn_slot / try_drop_excess_conn.
+\* Under SharedBudget = FALSE (pre-d2df88dd independent budgets), it computes
 \* missing = max(1, Target - live) independently without coordinating with direct.
 ManualStart ==
     /\ manualInFlight = 0
@@ -75,9 +80,10 @@ ManualStart ==
     /\ UNCHANGED <<live, directInFlight, directRounds>>
 
 \* Direct connector starts a reconnect round.
-\* Under SharedBudget = TRUE, it atomically claims available shared slots.
-\* Under SharedBudget = FALSE (direct/mod.rs:646-651), it initializes a local
-\* remaining_slots = Target - live independently of manualInFlight.
+\* Under SharedBudget = TRUE (HEAD d2df88dd), it atomically claims shared slots
+\* via PeerMap::try_reserve_conn_slot / try_drop_excess_conn.
+\* Under SharedBudget = FALSE (pre-d2df88dd independent budgets), it initializes a
+\* local remaining_slots = Target - live independently of manualInFlight.
 DirectStart ==
     /\ directInFlight = 0
     /\ directRounds < MaxRounds

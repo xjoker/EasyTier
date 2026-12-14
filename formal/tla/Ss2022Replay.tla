@@ -7,7 +7,7 @@
  *   - Authenticated chunk length bounded by MaxChunkLen (0x3FFF in Rust)
  *   - Half-close / EOF stream termination
  *
- * Pinned HEAD revision: 7d972451
+ * Pinned HEAD revision: d2df88dd
  * Modeled Rust source ranges:
  *   - easytier-proxy/src/protocol/ss2022.rs:42
  *       (MAX_CHUNK_LEN = 0x3FFF)

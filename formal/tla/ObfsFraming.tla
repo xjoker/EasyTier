@@ -7,7 +7,7 @@
  *   - obfs-tls: record payload length validation (<= 16384 bytes per TLS record)
  *     and ordered flush of buffered chunks
  *
- * Pinned HEAD revision: 7d972451
+ * Pinned HEAD revision: d2df88dd
  * Modeled Rust source ranges:
  *   - easytier-proxy/src/transport/obfs.rs:21-24
  *       (MAX_OBFS_HTTP_HEADER_LEN = 16*1024, MAX_TLS_RECORD_PAYLOAD = 16_384)

@@ -7,7 +7,7 @@
  *   - Legacy (non-Noise) handshake rejection under strict PQC policy
  *   - Both initiator and responder ML-KEM-768 PQC downgrade rejection
  *
- * Pinned HEAD revision: e57e1e53
+ * Pinned HEAD revision: d2df88dd
  * Modeled Rust source ranges:
  *   - easytier-core/src/config/security.rs:76-107
  *       (is_untrusted_proxy_tunnel)
