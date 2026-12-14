@@ -401,11 +401,7 @@ where
                         policy.need_p2p,
                     ) && data.peer_manager.has_recent_traffic(route.peer_id, now)));
                 let target_conns = if zone_proxy_allowed {
-                    remote_zone
-                        .as_deref()
-                        .map(|z| data.host.zone_proxy_target_parallel(z))
-                        .unwrap_or(1)
-                        .max(1)
+                    direct_zone_proxy_target_conns(data.host.as_ref(), remote_zone.as_deref())
                 } else {
                     1
                 };
@@ -486,11 +482,8 @@ where
                 Err(error) => return Err(error.into()),
             };
 
-            let target_conns = proxy_zone
-                .as_deref()
-                .map(|z| self.host.zone_proxy_target_parallel(z))
-                .unwrap_or(1)
-                .max(1);
+            let target_conns =
+                direct_zone_proxy_target_conns(self.host.as_ref(), proxy_zone.as_deref());
             tracing::info!(?ip_list, dst_peer_id, ?proxy_zone, target_conns, "got direct-connect IP list");
             let result = self
                 .try_direct_connect_with_ip_list_for_zone(dst_peer_id, ip_list, proxy_zone.as_deref())
@@ -557,10 +550,7 @@ where
             .map(Ipv4Addr::from)
             .collect();
 
-        let target_conns = proxy_zone
-            .map(|z| self.host.zone_proxy_target_parallel(z))
-            .unwrap_or(1)
-            .max(1);
+        let target_conns = direct_zone_proxy_target_conns(self.host.as_ref(), proxy_zone);
         let tcp_target = configured_tcp_conns();
 
         while !available_listeners.is_empty() {
@@ -1428,6 +1418,18 @@ fn connector_addrs_from_request(
     Ok((listener_port, deduped, request.preferred_src_ipv6))
 }
 
+const MAX_DIRECT_ZONE_PROXY_CONNS: usize = 8;
+
+fn direct_zone_proxy_target_conns<H: ManualConnectorHost + ?Sized>(
+    host: &H,
+    proxy_zone: Option<&str>,
+) -> usize {
+    proxy_zone
+        .map(|z| host.zone_proxy_target_parallel(z))
+        .unwrap_or(1)
+        .clamp(1, MAX_DIRECT_ZONE_PROXY_CONNS)
+}
+
 fn mapped_listener_port(url: &Url) -> Option<u16> {
     url.port()
         .or_else(|| crate::connectivity::protocol::protocol_default_port(url.scheme()))
@@ -1685,6 +1687,74 @@ mod tests {
                 ("sni".to_owned(), "cdn.example.com".to_owned()),
                 ("proxy".to_owned(), "zone:jp".to_owned()),
             ]
+        );
+    }
+
+    #[test]
+    fn direct_zone_proxy_target_conns_scales_and_clamps() {
+        struct StrategyTargetHost;
+
+        #[async_trait]
+        impl crate::socket::tcp::VirtualTcpSocketFactory for StrategyTargetHost {
+            type Socket = crate::host::testkit::TestTcpSocket;
+
+            async fn connect_tcp(
+                &self,
+                _options: crate::socket::tcp::TcpConnectOptions,
+            ) -> anyhow::Result<Self::Socket> {
+                unreachable!()
+            }
+        }
+
+        #[async_trait]
+        impl VirtualUdpSocketFactory for StrategyTargetHost {
+            type Socket = crate::host::testkit::TestUdpSocket;
+
+            async fn bind_udp(
+                &self,
+                _options: crate::socket::udp::UdpBindOptions,
+            ) -> anyhow::Result<Arc<Self::Socket>> {
+                unreachable!()
+            }
+        }
+
+        #[async_trait]
+        impl ManualConnectorHost for StrategyTargetHost {
+            fn has_zone_proxy_for(&self, remote_zone: &str) -> bool {
+                matches!(remote_zone, "auto" | "huge" | "empty")
+            }
+
+            fn zone_proxy_target_parallel(&self, remote_zone: &str) -> usize {
+                match remote_zone {
+                    "auto" => 3,
+                    "huge" => 99,
+                    "empty" => 0,
+                    _ => 0,
+                }
+            }
+
+            async fn local_addr_for_remote(
+                &self,
+                _remote_addr: SocketAddr,
+                _context: crate::socket::SocketContext,
+            ) -> anyhow::Result<SocketAddr> {
+                unreachable!()
+            }
+
+            async fn interface_addrs(
+                &self,
+            ) -> anyhow::Result<crate::connectivity::manual::ManualInterfaceAddrs> {
+                unreachable!()
+            }
+        }
+
+        let host = StrategyTargetHost;
+        assert_eq!(direct_zone_proxy_target_conns(&host, None), 1);
+        assert_eq!(direct_zone_proxy_target_conns(&host, Some("empty")), 1);
+        assert_eq!(direct_zone_proxy_target_conns(&host, Some("auto")), 3);
+        assert_eq!(
+            direct_zone_proxy_target_conns(&host, Some("huge")),
+            MAX_DIRECT_ZONE_PROXY_CONNS
         );
     }
 }

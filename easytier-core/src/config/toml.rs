@@ -646,6 +646,10 @@ fn default_zone_proxy_one() -> usize {
     1
 }
 
+fn default_zone_proxy_tolerance_ms() -> u64 {
+    15
+}
+
 fn default_zone_probe_interval_secs() -> u64 {
     60
 }
@@ -658,19 +662,47 @@ fn default_zone_probe_url() -> String {
     "https://www.gstatic.com/generate_204".to_owned()
 }
 
+/// Clash-style selection strategy for a `[[zone_proxy]]` pool.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProxyPoolStrategy {
+    /// Program decides automatically: probes all profiles, filters out dead/degraded lines,
+    /// picks the single fastest if it beats the 2nd by >1.5x RTT, or auto-pools up to 3
+    /// close-RTT profiles (2-4 total parallel connections).
+    #[default]
+    Auto,
+    /// Selects the single fastest healthy profile with anti-flap hysteresis (`tolerance_ms`).
+    UrlTest,
+    /// Uses multiple healthy profiles concurrently, weighting slot allocation inversely by EWMA RTT.
+    LoadBalance,
+    /// Rotates evenly across all healthy profiles, skipping unhealthy/cooling ones.
+    #[serde(alias = "round")]
+    RoundRobin,
+}
+
 /// Maps a target `NodeZone` (e.g. `"jp"`, `"hk"`, `"overseas"`, `"*"`) to one or more
-/// outbound `[[proxy_profile]]` names with automatic failover and optional multi-path pooling.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+/// outbound `[[proxy_profile]]` names or inline proxy URIs with automatic failover,
+/// active health probing, and strategy-driven multi-path pooling.
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ZoneProxyConfig {
     pub target_zone: String,
     #[serde(default)]
+    pub strategy: ProxyPoolStrategy,
+    #[serde(default)]
     pub profiles: Vec<String>,
+    /// Inline proxy URIs (`ss://...`, `ss2022://...`, `vless://...`, `socks5://...`)
+    /// merged into this pool without requiring separate `[[proxy_profile]]` blocks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uris: Vec<String>,
     #[serde(default = "default_zone_proxy_one")]
     pub parallel_conns_per_profile: usize,
     #[serde(default = "default_zone_proxy_one")]
     pub max_active_profiles: usize,
+    /// Anti-flap hysteresis threshold in milliseconds for `url-test` / `auto` mode.
+    #[serde(default = "default_zone_proxy_tolerance_ms")]
+    pub tolerance_ms: u64,
     /// Seconds between active latency probes of every profile in this pool
-    /// (`url-test` style). `0` disables probing and keeps pure round-robin ordering.
+    /// (`url-test` style). `0` disables probing.
     #[serde(default = "default_zone_probe_interval_secs")]
     pub probe_interval_secs: u64,
     /// Per-profile probe deadline in milliseconds.
@@ -679,6 +711,44 @@ pub struct ZoneProxyConfig {
     /// HTTP(S) endpoint used to measure latency through each proxy chain. It should return 2xx.
     #[serde(default = "default_zone_probe_url")]
     pub probe_url: String,
+}
+
+impl Default for ZoneProxyConfig {
+    fn default() -> Self {
+        Self {
+            target_zone: String::new(),
+            strategy: ProxyPoolStrategy::default(),
+            profiles: Vec::new(),
+            uris: Vec::new(),
+            parallel_conns_per_profile: default_zone_proxy_one(),
+            max_active_profiles: default_zone_proxy_one(),
+            tolerance_ms: default_zone_proxy_tolerance_ms(),
+            probe_interval_secs: default_zone_probe_interval_secs(),
+            probe_timeout_ms: default_zone_probe_timeout_ms(),
+            probe_url: default_zone_probe_url(),
+        }
+    }
+}
+
+impl std::fmt::Debug for ZoneProxyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_uris: Vec<&str> = self.uris.iter().map(|_| "<redacted>").collect();
+        f.debug_struct("ZoneProxyConfig")
+            .field("target_zone", &self.target_zone)
+            .field("strategy", &self.strategy)
+            .field("profiles", &self.profiles)
+            .field("uris", &redacted_uris)
+            .field(
+                "parallel_conns_per_profile",
+                &self.parallel_conns_per_profile,
+            )
+            .field("max_active_profiles", &self.max_active_profiles)
+            .field("tolerance_ms", &self.tolerance_ms)
+            .field("probe_interval_secs", &self.probe_interval_secs)
+            .field("probe_timeout_ms", &self.probe_timeout_ms)
+            .field("probe_url", &self.probe_url)
+            .finish()
+    }
 }
 
 fn default_discovery_poll_interval_secs() -> u64 {
@@ -2630,6 +2700,79 @@ profiles = ["fallback_vless"]
             let dumped = cfg.dump();
             let reparsed = TomlConfig::new_from_str(&dumped).unwrap();
             assert_eq!(reparsed.get_zone_proxies(), zone_proxies);
+        }
+    }
+
+    #[test]
+    fn zone_proxy_toml_parses_all_strategies_aliases_tolerance_and_inline_uris() {
+        let raw = r#"
+[[zone_proxy]]
+target_zone = "jp"
+uris = ["ss://aes-256-gcm:test-secret-pw@198.51.100.10:8388"]
+
+[[zone_proxy]]
+target_zone = "hk"
+strategy = "url-test"
+tolerance_ms = 25
+profiles = ["hk_a", "hk_b"]
+
+[[zone_proxy]]
+target_zone = "sg"
+strategy = "load-balance"
+profiles = ["sg_a", "sg_b"]
+
+[[zone_proxy]]
+target_zone = "us"
+strategy = "round-robin"
+profiles = ["us_a", "us_b"]
+
+[[zone_proxy]]
+target_zone = "eu"
+strategy = "round"
+profiles = ["eu_a", "eu_b"]
+
+[[zone_proxy]]
+target_zone = "tw"
+strategy = "auto"
+profiles = ["tw_a"]
+uris = ["socks5://user:pass@198.51.100.20:1080"]
+"#;
+        let cfg = TomlConfig::new_from_str(raw).unwrap();
+        let zones = cfg.get_zone_proxies();
+        assert_eq!(zones.len(), 6);
+
+        assert_eq!(zones[0].target_zone, "jp");
+        assert_eq!(zones[0].strategy, ProxyPoolStrategy::Auto);
+        assert_eq!(zones[0].tolerance_ms, 15);
+        assert!(zones[0].profiles.is_empty());
+        assert_eq!(
+            zones[0].uris,
+            vec!["ss://aes-256-gcm:test-secret-pw@198.51.100.10:8388".to_owned()]
+        );
+
+        assert_eq!(zones[1].strategy, ProxyPoolStrategy::UrlTest);
+        assert_eq!(zones[1].tolerance_ms, 25);
+
+        assert_eq!(zones[2].strategy, ProxyPoolStrategy::LoadBalance);
+        assert_eq!(zones[3].strategy, ProxyPoolStrategy::RoundRobin);
+        assert_eq!(zones[4].strategy, ProxyPoolStrategy::RoundRobin);
+        assert_eq!(zones[5].strategy, ProxyPoolStrategy::Auto);
+        assert_eq!(zones[5].profiles, vec!["tw_a".to_owned()]);
+        assert_eq!(
+            zones[5].uris,
+            vec!["socks5://user:pass@198.51.100.20:1080".to_owned()]
+        );
+
+        let debug_str = format!("{zones:?}");
+        assert!(!debug_str.contains("test-secret-pw"));
+        assert!(!debug_str.contains("user:pass"));
+        assert!(debug_str.contains("<redacted>"));
+
+        #[cfg(feature = "config-write")]
+        {
+            let dumped = cfg.dump();
+            let reparsed = TomlConfig::new_from_str(&dumped).unwrap();
+            assert_eq!(reparsed.get_zone_proxies(), zones);
         }
     }
 }

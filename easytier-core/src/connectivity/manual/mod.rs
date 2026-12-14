@@ -187,9 +187,10 @@ pub trait ManualConnectorHost: VirtualTcpSocketFactory + VirtualUdpSocketFactory
         false
     }
 
-    /// Returns the target number of concurrent outbound proxy connections for
-    /// `remote_zone` (`parallel_conns_per_profile * max_active_profiles`), or `0`
-    /// when no `[[zone_proxy]]` pool is configured for `remote_zone`.
+    /// Returns the strategy-aware target number of concurrent outbound proxy
+    /// connections for `remote_zone` (e.g., `url-test` = 1..=4 on the best profile,
+    /// `auto`/`load-balance`/`round-robin` auto-scaling across healthy profiles),
+    /// or `0` when no `[[zone_proxy]]` pool is configured for `remote_zone`.
     fn zone_proxy_target_parallel(&self, remote_zone: &str) -> usize {
         usize::from(self.has_zone_proxy_for(remote_zone))
     }
