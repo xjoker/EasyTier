@@ -20,15 +20,30 @@ pub enum ProxyTarget {
 }
 
 impl ProxyTarget {
-    /// Construct a domain target, validating RFC-style length limits (1..=255 bytes).
-    pub fn domain(host: impl Into<String>, port: u16) -> ProxyResult<Self> {
-        let host = host.into();
+    /// Validate that a domain host is 1..=255 bytes and contains only safe DNS hostname characters.
+    pub fn validate_domain_host(host: &str) -> ProxyResult<()> {
         if host.is_empty() || host.len() > 255 {
             return Err(ProxyError::InvalidTarget(format!(
                 "domain length must be 1..=255, got {}",
                 host.len()
             )));
         }
+        if !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+        {
+            return Err(ProxyError::InvalidTarget(
+                "domain contains disallowed characters".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Construct a domain target, validating RFC-style length limits (1..=255 bytes)
+    /// and strict hostname characters (rejecting whitespace, CRLF, and control chars).
+    pub fn domain(host: impl Into<String>, port: u16) -> ProxyResult<Self> {
+        let host = host.into();
+        Self::validate_domain_host(&host)?;
         Ok(Self::Domain(host, port))
     }
 
@@ -153,7 +168,7 @@ impl ProxyTarget {
                     .map_err(|_| ProxyError::Protocol("non-UTF8 domain name".into()))?
                     .to_string();
                 let port = u16::from_be_bytes([data[2 + len], data[2 + len + 1]]);
-                Ok((Self::Domain(host, port), 2 + len + 2))
+                Ok((Self::domain(host, port)?, 2 + len + 2))
             }
             0x04 => {
                 if data.len() < 1 + 16 + 2 {
@@ -192,7 +207,7 @@ impl ProxyTarget {
                 let host = String::from_utf8(domain)
                     .map_err(|_| ProxyError::Protocol("non-UTF8 domain name".into()))?;
                 let port = reader.read_u16().await?;
-                Ok(Self::Domain(host, port))
+                Self::domain(host, port)
             }
             0x04 => {
                 let mut ip = [0u8; 16];
@@ -225,5 +240,37 @@ impl FromStr for ProxyTarget {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Self::parse_host_port(s)
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn domain_rejects_crlf_whitespace_and_control_chars() {
+        for bad in [
+            "evil.com\r\nX-Injected: 1",
+            "evil.com\nHost: internal",
+            "evil.com HTTP/1.1",
+            "evil.com\t:443",
+            "evil\x00.com",
+            "evil.com/path",
+        ] {
+            assert!(
+                ProxyTarget::domain(bad, 443).is_err(),
+                "expected {bad:?} to be rejected"
+            );
+        }
+        assert!(ProxyTarget::domain("example-1.sub_domain.com", 443).is_ok());
+    }
+
+    #[test]
+    fn read_socks_addr_slice_rejects_crlf_domain() {
+        let bad = b"evil.com\r\nGET /";
+        let mut wire = vec![0x03, bad.len() as u8];
+        wire.extend_from_slice(bad);
+        wire.extend_from_slice(&443u16.to_be_bytes());
+        assert!(ProxyTarget::read_socks_addr_slice(&wire).is_err());
     }
 }

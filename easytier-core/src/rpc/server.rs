@@ -2,7 +2,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -40,10 +40,88 @@ use super::{
     service_registry::ServiceRegistry,
 };
 
+const MAX_CONCURRENT_PACKET_MERGERS: usize = 256;
+const MAX_PACKET_MERGER_BUFFERED_BYTES: usize = 8 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct PacketMergerKey {
     from_peer_id: crate::config::PeerId,
     transaction_id: i64,
+}
+
+fn sub_buffered_bytes(total: &AtomicUsize, delta: usize) {
+    if delta == 0 {
+        return;
+    }
+    let _ = total.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        Some(cur.saturating_sub(delta))
+    });
+}
+
+fn feed_bounded_packet_merger(
+    packet_mergers: &DashMap<PacketMergerKey, PacketMerger>,
+    total_buffered_bytes: &AtomicUsize,
+    key: &PacketMergerKey,
+    packet: RpcPacket,
+) -> std::result::Result<Option<RpcPacket>, crate::proto::rpc_types::error::Error> {
+    if (packet.total_pieces == 0 || packet.total_pieces == 1) && packet.piece_idx == 0 {
+        if packet.total_pieces == 1 && packet.descriptor.is_none() {
+            return Err(crate::proto::rpc_types::error::Error::MalformatRpcPacket(
+                "descriptor is missing".to_owned(),
+            ));
+        }
+        return Ok(Some(packet));
+    }
+
+    let is_existing = packet_mergers.contains_key(key);
+    if !is_existing && packet_mergers.len() >= MAX_CONCURRENT_PACKET_MERGERS {
+        return Err(crate::proto::rpc_types::error::Error::MalformatRpcPacket(
+            "rpc packet merger concurrency limit exceeded".to_owned(),
+        ));
+    }
+
+    let incoming_bytes = packet.body.len();
+    if total_buffered_bytes
+        .load(Ordering::Relaxed)
+        .saturating_add(incoming_bytes)
+        > MAX_PACKET_MERGER_BUFFERED_BYTES
+    {
+        return Err(crate::proto::rpc_types::error::Error::MalformatRpcPacket(
+            "rpc packet merger buffered bytes limit exceeded".to_owned(),
+        ));
+    }
+
+    let (ret, before_bytes, after_bytes) = {
+        let mut entry = packet_mergers.entry(key.clone()).or_default();
+        let before = entry.buffered_bytes();
+        let ret = entry.feed(packet);
+        let after = entry.buffered_bytes();
+        (ret, before, after)
+    };
+
+    if after_bytes >= before_bytes {
+        total_buffered_bytes.fetch_add(after_bytes - before_bytes, Ordering::Relaxed);
+    } else {
+        sub_buffered_bytes(total_buffered_bytes, before_bytes - after_bytes);
+    }
+
+    match ret {
+        Ok(Some(merged)) => {
+            if let Some((_, removed)) = packet_mergers.remove(key) {
+                sub_buffered_bytes(total_buffered_bytes, removed.buffered_bytes());
+            }
+            Ok(Some(merged))
+        }
+        Ok(None) => Ok(None),
+        Err(err) => {
+            if !is_existing
+                && let Some((_, removed)) = packet_mergers.remove(key)
+            {
+                sub_buffered_bytes(total_buffered_bytes, removed.buffered_bytes());
+            }
+            Err(err)
+        }
+    }
 }
 
 pub struct Server {
@@ -54,6 +132,7 @@ pub struct Server {
     handler_tasks: Arc<Mutex<JoinSet<()>>>,
     stopped: Arc<AtomicBool>,
     packet_mergers: Arc<DashMap<PacketMergerKey, PacketMerger>>,
+    packet_merger_buffered_bytes: Arc<AtomicUsize>,
     metrics: Option<ArcRpcMetrics>,
 }
 
@@ -79,6 +158,7 @@ impl Server {
             handler_tasks: Arc::new(Mutex::new(JoinSet::new())),
             stopped: Arc::new(AtomicBool::new(false)),
             packet_mergers: Arc::new(DashMap::with_shard_amount(small_map_shard_amount())),
+            packet_merger_buffered_bytes: Arc::new(AtomicUsize::new(0)),
             metrics: None,
         }
     }
@@ -131,6 +211,7 @@ impl Server {
         let mpsc = self.mpsc.lock().unwrap().take().unwrap();
 
         let packet_merges = self.packet_mergers.clone();
+        let packet_merger_buffered_bytes = self.packet_merger_buffered_bytes.clone();
         let reg = self.registry.clone();
         let tunnel_info = tunnel_info.or_else(|| mpsc.tunnel_info());
         let metrics = self.metrics.clone();
@@ -175,11 +256,15 @@ impl Server {
 
                 tracing::trace!(?key, ?packet, "Received request packet");
 
-                let ret = packet_merges.entry(key.clone()).or_default().feed(packet);
+                let ret = feed_bounded_packet_merger(
+                    &packet_merges,
+                    &packet_merger_buffered_bytes,
+                    &key,
+                    packet,
+                );
 
                 match ret {
                     Ok(Some(packet)) => {
-                        packet_merges.remove(&key);
                         let Some(handler_tasks) = handler_tasks_weak.upgrade() else {
                             tracing::error!("rpc server handler task set is dropped");
                             return;
@@ -205,11 +290,19 @@ impl Server {
         });
 
         let packet_mergers = self.packet_mergers.clone();
+        let packet_merger_buffered_bytes = self.packet_merger_buffered_bytes.clone();
         self.tasks.lock().unwrap().spawn(async move {
             loop {
                 crate::foundation::time::sleep(crate::foundation::time::Duration::from_secs(5))
                     .await;
-                packet_mergers.retain(|_, v| v.last_updated().elapsed().as_secs() < 10);
+                packet_mergers.retain(|_, v| {
+                    if v.last_updated().elapsed().as_secs() < 10 {
+                        true
+                    } else {
+                        sub_buffered_bytes(&packet_merger_buffered_bytes, v.buffered_bytes());
+                        false
+                    }
+                });
                 packet_mergers.shrink_to_fit();
             }
         });
@@ -344,5 +437,89 @@ mod test_utils {
         pub fn inflight_count(&self) -> usize {
             self.packet_mergers.len()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_fragment(tx_id: i64, piece_idx: u32, total_pieces: u32, body_len: usize) -> RpcPacket {
+        RpcPacket {
+            from_peer: 1,
+            to_peer: 2,
+            descriptor: (piece_idx == 0).then(common::RpcDescriptor::default),
+            is_request: true,
+            total_pieces,
+            piece_idx,
+            transaction_id: tx_id,
+            body: vec![0xAB; body_len],
+            trace_id: 0,
+            compression_info: None,
+        }
+    }
+
+    #[test]
+    fn packet_merger_enforces_concurrency_cap() {
+        let mergers = DashMap::new();
+        let bytes = AtomicUsize::new(0);
+        for tx_id in 0..MAX_CONCURRENT_PACKET_MERGERS as i64 {
+            let key = PacketMergerKey {
+                from_peer_id: 1,
+                transaction_id: tx_id,
+            };
+            assert!(
+                feed_bounded_packet_merger(&mergers, &bytes, &key, make_fragment(tx_id, 0, 2, 16))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let overflow_key = PacketMergerKey {
+            from_peer_id: 1,
+            transaction_id: 99999,
+        };
+        assert!(
+            feed_bounded_packet_merger(
+                &mergers,
+                &bytes,
+                &overflow_key,
+                make_fragment(99999, 0, 2, 16)
+            )
+            .is_err()
+        );
+        assert_eq!(mergers.len(), MAX_CONCURRENT_PACKET_MERGERS);
+    }
+
+    #[test]
+    fn packet_merger_enforces_total_buffered_bytes_cap() {
+        let mergers = DashMap::new();
+        let bytes = AtomicUsize::new(0);
+        let chunk_size = 1024 * 1024; // 1 MiB
+        for tx_id in 0..8 {
+            let key = PacketMergerKey {
+                from_peer_id: 1,
+                transaction_id: tx_id,
+            };
+            assert!(
+                feed_bounded_packet_merger(
+                    &mergers,
+                    &bytes,
+                    &key,
+                    make_fragment(tx_id, 0, 2, chunk_size)
+                )
+                .unwrap()
+                .is_none()
+            );
+        }
+        assert_eq!(bytes.load(Ordering::Relaxed), MAX_PACKET_MERGER_BUFFERED_BYTES);
+
+        let key_over = PacketMergerKey {
+            from_peer_id: 1,
+            transaction_id: 9,
+        };
+        assert!(
+            feed_bounded_packet_merger(&mergers, &bytes, &key_over, make_fragment(9, 0, 2, 1))
+                .is_err()
+        );
     }
 }

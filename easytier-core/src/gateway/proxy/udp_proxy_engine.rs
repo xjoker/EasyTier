@@ -223,7 +223,22 @@ impl UdpProxyEngine {
             ctx.no_tun && Some(origin_dst_ip) == ctx.virtual_ipv4.as_ref().copied();
         if let Some(mapped_real_ip) = self.cidr_table.lookup_v4(origin_dst_ip) {
             real_dst_ip = mapped_real_ip;
-        } else if !is_exit_node && !no_tun_local_virtual_ip {
+        } else if no_tun_local_virtual_ip {
+            real_dst_ip = origin_dst_ip;
+        } else if ctx.enable_exit_node && is_exit_node {
+            if origin_dst_ip.is_loopback()
+                || origin_dst_ip.is_link_local()
+                || origin_dst_ip.is_unspecified()
+                || origin_dst_ip.is_broadcast()
+                || origin_dst_ip.is_multicast()
+            {
+                tracing::warn!(
+                    ?origin_dst_ip,
+                    "rejecting forbidden exit-node udp destination"
+                );
+                return UdpProxyAction::Drop;
+            }
+        } else {
             return UdpProxyAction::Pass;
         }
 
@@ -503,5 +518,78 @@ mod tests {
         assert_eq!(udp.src_port(), 12345);
         assert_eq!(udp.dst_port(), 53864);
         assert_eq!(udp.payload(), b"reply");
+    }
+
+    #[test]
+    fn udp_exit_node_requires_flag_and_blocks_ssrf_targets() {
+        let engine = UdpProxyEngine::new(Arc::new(ProxyCidrTable::new()), Duration::from_secs(60));
+        let build_udp = |dst: Ipv4Addr, exit_node: bool| {
+            let mut request = vec![0u8; smoltcp::wire::IPV4_HEADER_LEN + smoltcp::wire::UDP_HEADER_LEN + 4];
+            {
+                let mut ipv4 = Ipv4Packet::new_unchecked(&mut request);
+                ipv4.set_version(4);
+                ipv4.set_header_len(smoltcp::wire::IPV4_HEADER_LEN as u8);
+                ipv4.set_total_len(
+                    (smoltcp::wire::IPV4_HEADER_LEN + smoltcp::wire::UDP_HEADER_LEN + 4) as u16,
+                );
+                ipv4.set_hop_limit(64);
+                ipv4.set_next_header(IpProtocol::Udp);
+                ipv4.set_src_addr("10.144.144.206".parse().unwrap());
+                ipv4.set_dst_addr(dst);
+                ipv4.fill_checksum();
+            }
+            {
+                let mut udp = UdpPacket::new_unchecked(&mut request[smoltcp::wire::IPV4_HEADER_LEN..]);
+                udp.set_src_port(53864);
+                udp.set_dst_port(53);
+                udp.set_len((smoltcp::wire::UDP_HEADER_LEN + 4) as u16);
+                udp.payload_mut().copy_from_slice(b"test");
+                udp.fill_checksum(
+                    &IpAddress::Ipv4("10.144.144.206".parse().unwrap()),
+                    &IpAddress::Ipv4(dst),
+                );
+            }
+            let mut zc = ZCPacket::new_with_payload(&request);
+            zc.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+            zc.mut_peer_manager_header().unwrap().set_exit_node(exit_node);
+            zc
+        };
+
+        // Disabled exit node with no_tun=true must not forward arbitrary exit-node traffic.
+        let pkt = build_udp("1.1.1.1".parse().unwrap(), true);
+        let action = engine.handle_peer_packet(
+            &pkt,
+            UdpProxyPeerContext {
+                virtual_ipv4: Some("10.144.144.204".parse().unwrap()),
+                enable_exit_node: false,
+                no_tun: true,
+            },
+            &TestRuntime,
+        );
+        assert!(matches!(action, UdpProxyAction::Pass));
+
+        // Enabled exit node must drop loopback / IMDS / broadcast / multicast / unspecified.
+        for dst in [
+            "127.0.0.1",
+            "169.254.169.254",
+            "0.0.0.0",
+            "255.255.255.255",
+            "224.0.0.1",
+        ] {
+            let pkt = build_udp(dst.parse().unwrap(), true);
+            let action = engine.handle_peer_packet(
+                &pkt,
+                UdpProxyPeerContext {
+                    virtual_ipv4: Some("10.144.144.204".parse().unwrap()),
+                    enable_exit_node: true,
+                    no_tun: false,
+                },
+                &TestRuntime,
+            );
+            assert!(
+                matches!(action, UdpProxyAction::Drop),
+                "expected {dst} to be dropped"
+            );
+        }
     }
 }

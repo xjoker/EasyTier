@@ -51,7 +51,18 @@ read_req_field() {
     fi
 }
 
+NL='
+'
+
+has_newline() {
+    case "$1" in
+        *"$NL"*) return 0 ;;
+    esac
+    return 1
+}
+
 valid_rule_name() {
+    has_newline "$1" && return 1
     case "$1" in
         ''|*/*|*..*) return 1 ;;
     esac
@@ -59,14 +70,17 @@ valid_rule_name() {
 }
 
 valid_target() {
+    has_newline "$1" && return 1
     printf '%s\n' "$1" | grep -Eq '^[A-Za-z0-9.:_-]{1,253}$'
 }
 
 valid_repo() {
+    has_newline "$1" && return 1
     printf '%s\n' "$1" | grep -Eq '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'
 }
 
 valid_version() {
+    has_newline "$1" && return 1
     printf '%s\n' "$1" | grep -Eq '^(latest|v?[0-9]{8}\.[0-9]+)$'
 }
 
@@ -82,12 +96,20 @@ detect_arch() {
 
 http_get() {
     _url="$1"
+    case "$_url" in
+        https://*) ;;
+        *) return 1 ;;
+    esac
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --connect-timeout 10 --max-time 60 -H "User-Agent: luci-app-easytier" "$_url"
+        curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 60 -H "User-Agent: luci-app-easytier" "$_url"
     elif command -v uclient-fetch >/dev/null 2>&1; then
         uclient-fetch -q -O - "$_url"
     elif command -v wget >/dev/null 2>&1; then
-        wget -q -O - "$_url"
+        if wget --help 2>&1 | grep -q -- '--https-only'; then
+            wget --https-only -q -O - "$_url"
+        else
+            wget -q -O - "$_url"
+        fi
     else
         return 127
     fi
@@ -96,12 +118,20 @@ http_get() {
 http_download() {
     _url="$1"
     _out="$2"
+    case "$_url" in
+        https://*) ;;
+        *) return 1 ;;
+    esac
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --connect-timeout 10 --max-time 180 -H "User-Agent: luci-app-easytier" -o "$_out" "$_url"
+        curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 180 -H "User-Agent: luci-app-easytier" -o "$_out" "$_url"
     elif command -v uclient-fetch >/dev/null 2>&1; then
         uclient-fetch -q -O "$_out" "$_url"
     elif command -v wget >/dev/null 2>&1; then
-        wget -q -O "$_out" "$_url"
+        if wget --help 2>&1 | grep -q -- '--https-only'; then
+            wget --https-only -q -O "$_out" "$_url"
+        else
+            wget -q -O "$_out" "$_url"
+        fi
     else
         return 127
     fi
@@ -109,13 +139,21 @@ http_download() {
 
 mask_toml_secrets() {
     awk '
-        /^[[:space:]]*(network_secret|password|uuid|private_key|short_id|secret_key|token|psk|key)[[:space:]]*=/ {
+        /^[[:space:]]*(network_secret|password|uuid|private_key|wireguard_private_key|short_id|secret_key|token|psk|key)[[:space:]]*=/ {
             idx = index($0, "=")
             lhs = substr($0, 1, idx)
             print lhs " \"********\""
             next
         }
-        { print }
+        {
+            line = $0
+            gsub(/:\/\/[^\/@[:space:]"'\'']+@/, "://********@", line)
+            gsub(/\?pbk=[^&"'\''[:space:]]+/, "?pbk=********", line)
+            gsub(/&pbk=[^&"'\''[:space:]]+/, "\\&pbk=********", line)
+            gsub(/\?sid=[^&"'\''[:space:]]+/, "?sid=********", line)
+            gsub(/&sid=[^&"'\''[:space:]]+/, "\\&sid=********", line)
+            print line
+        }
     ' "$1"
 }
 
@@ -204,6 +242,10 @@ method_service_action() {
 
 method_get_config() {
     _reveal="$(read_req_field "$1" reveal)"
+    if [ -L "$CONFIG_FILE" ]; then
+        json_err "Symlinks are not permitted."
+        return 0
+    fi
     if [ ! -f "$CONFIG_FILE" ]; then
         printf '{"ok":true,"exists":false,"masked":true,"path":%s,"content":""}\n' "$(json_str "$CONFIG_FILE")"
         return 0
@@ -227,7 +269,11 @@ method_save_config() {
         return 0
     fi
     ensure_config_dir
-    _tmp="$CONFIG_DIR/.easytier.toml.tmp.$$"
+    if [ -L "$CONFIG_FILE" ]; then
+        json_err "Symlinks are not permitted."
+        return 0
+    fi
+    _tmp="$(umask 077 && mktemp "$CONFIG_DIR/.easytier.toml.XXXXXX")"
     (umask 077 && printf '%s\n' "$_content" > "$_tmp")
     chmod 0600 "$_tmp" 2>/dev/null || true
 
@@ -253,6 +299,10 @@ method_save_config() {
 }
 
 method_get_catproxy() {
+    if [ -L "$CATPROXY_FILE" ]; then
+        json_err "Symlinks are not permitted."
+        return 0
+    fi
     if [ ! -f "$CATPROXY_FILE" ]; then
         printf '{"ok":true,"exists":false,"path":%s,"content":""}\n' "$(json_str "$CATPROXY_FILE")"
         return 0
@@ -269,7 +319,11 @@ method_save_catproxy() {
         return 0
     fi
     ensure_config_dir
-    _tmp="$CATPROXY_DIR/.config.yaml.tmp.$$"
+    if [ -L "$CATPROXY_FILE" ]; then
+        json_err "Symlinks are not permitted."
+        return 0
+    fi
+    _tmp="$(umask 077 && mktemp "$CATPROXY_DIR/.config.yaml.XXXXXX")"
     (umask 077 && printf '%s\n' "$_content" > "$_tmp")
     chmod 0600 "$_tmp" 2>/dev/null || true
 
@@ -299,7 +353,7 @@ method_list_rule_files() {
     _first=1
     if [ -d "$RULES_DIR" ]; then
         for _f in "$RULES_DIR"/*; do
-            [ -f "$_f" ] || continue
+            [ -f "$_f" ] && [ ! -L "$_f" ] || continue
             _base="$(basename "$_f")"
             valid_rule_name "$_base" || continue
             _lines="$(wc -l < "$_f" 2>/dev/null | tr -d ' ')"
@@ -319,6 +373,10 @@ method_get_rule_file() {
         return 0
     fi
     _path="$RULES_DIR/$_name"
+    if [ -L "$_path" ]; then
+        json_err "Symlinks are not permitted."
+        return 0
+    fi
     if [ ! -f "$_path" ]; then
         printf '{"ok":true,"exists":false,"name":%s,"content":""}\n' "$(json_str "$_name")"
         return 0
@@ -337,12 +395,19 @@ method_save_rule_file() {
     fi
     ensure_config_dir
     _path="$RULES_DIR/$_name"
+    if [ -L "$_path" ]; then
+        json_err "Symlinks are not permitted."
+        return 0
+    fi
     _backup=""
     if [ -f "$_path" ]; then
-        _backup="$RULES_DIR/.$_name.bak.$$"
+        _backup="$(umask 077 && mktemp "$RULES_DIR/.$_name.bak.XXXXXX")"
         cp -p "$_path" "$_backup"
     fi
-    (umask 077 && printf '%s\n' "$_content" > "$_path")
+    _tmp="$(umask 077 && mktemp "$RULES_DIR/.$_name.tmp.XXXXXX")"
+    (umask 077 && printf '%s\n' "$_content" > "$_tmp")
+    chmod 0600 "$_tmp" 2>/dev/null || true
+    mv -f "$_tmp" "$_path"
     chmod 0600 "$_path" 2>/dev/null || true
 
     if [ -f "$CATPROXY_FILE" ] && [ -x "$CLI_BIN" ]; then
@@ -405,12 +470,12 @@ method_logs() {
 }
 
 method_check_update() {
-    _repo="$(read_req_field "$1" repo)"
-    [ -z "$_repo" ] && _repo="$DEFAULT_REPO"
-    if ! valid_repo "$_repo"; then
-        json_err "Invalid repository format."
+    _req_repo="$(read_req_field "$1" repo)"
+    if [ -n "$_req_repo" ] && [ "$_req_repo" != "$DEFAULT_REPO" ]; then
+        json_err "Repository override is not permitted."
         return 0
     fi
+    _repo="$DEFAULT_REPO"
     _arch="$(detect_arch)"
     _core_ver=""
     [ -x "$CORE_BIN" ] && _core_ver="$("$CORE_BIN" --version 2>/dev/null | head -n 1 | tr -d '\r')"
@@ -421,8 +486,8 @@ method_check_update() {
         return 0
     fi
     _tag="$(printf '%s' "$_api_json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
-    if [ -z "$_tag" ]; then
-        json_err "Could not parse latest release tag from GitHub."
+    if [ -z "$_tag" ] || [ "$_tag" = "latest" ] || ! valid_version "$_tag"; then
+        json_err "Could not parse valid latest release tag from GitHub."
         return 0
     fi
     _clean_tag="${_tag#v}"
@@ -440,15 +505,15 @@ method_check_update() {
 method_apply_update() {
     _mode="$(read_req_field "$1" mode)"
     _version="$(read_req_field "$1" version)"
-    _repo="$(read_req_field "$1" repo)"
+    _req_repo="$(read_req_field "$1" repo)"
     [ -z "$_mode" ] && _mode="bundle"
     [ -z "$_version" ] && _version="latest"
-    [ -z "$_repo" ] && _repo="$DEFAULT_REPO"
 
-    if ! valid_repo "$_repo"; then
-        json_err "Invalid repository format."
+    if [ -n "$_req_repo" ] && [ "$_req_repo" != "$DEFAULT_REPO" ]; then
+        json_err "Repository override is not permitted."
         return 0
     fi
+    _repo="$DEFAULT_REPO"
     if ! valid_version "$_version"; then
         json_err "Invalid version format."
         return 0
@@ -486,7 +551,10 @@ method_apply_update() {
         }
         _tag="$(printf '%s' "$_api_json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
     fi
-    [ -n "$_tag" ] || { json_err "Could not resolve release tag."; return 0; }
+    if [ -z "$_tag" ] || [ "$_tag" = "latest" ] || ! valid_version "$_tag"; then
+        json_err "Could not resolve valid release tag."
+        return 0
+    fi
 
     _clean_tag="${_tag#v}"
     _arch="$(detect_arch)"

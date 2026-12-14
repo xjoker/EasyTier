@@ -449,6 +449,16 @@ impl HandshakeChunkAssembler {
         ensure!(!inner.is_empty(), "empty reassembled handshake payload");
 
         let orig_packet_type = inner[0];
+        let is_allowed_handshake_type = orig_packet_type == PacketType::NoiseHandshakeMsg1 as u8
+            || orig_packet_type == PacketType::NoiseHandshakeMsg2 as u8
+            || orig_packet_type == PacketType::NoiseHandshakeMsg3 as u8
+            || orig_packet_type == PacketType::RelayHandshake as u8
+            || orig_packet_type == PacketType::RelayHandshakeAck as u8;
+        ensure!(
+            is_allowed_handshake_type,
+            "disallowed reassembled handshake packet type: {}",
+            orig_packet_type
+        );
         let mut rebuilt = ZCPacket::new_with_payload(&inner[1..]);
         rebuilt.fill_peer_manager_hdr(from_peer_id, to_peer_id, orig_packet_type);
         if let Some(rebuilt_hdr) = rebuilt.mut_peer_manager_header() {
@@ -613,6 +623,20 @@ mod tests {
             assert!(assembler.push(&pkt).unwrap().is_none());
         }
         assert!(assembler.pending_len() <= 2);
+    }
+
+    #[test]
+    fn assembler_rejects_non_handshake_orig_packet_type() {
+        let mut assembler = HandshakeChunkAssembler::with_limits(Duration::from_secs(10), 4);
+        let mut body = Vec::new();
+        body.extend_from_slice(&1u16.to_le_bytes());
+        body.push(0); // idx
+        body.push(1); // total
+        body.push(PacketType::Data as u8);
+        body.extend_from_slice(b"spoofed");
+        let mut pkt = ZCPacket::new_with_payload(&body);
+        pkt.fill_peer_manager_hdr(10, 20, PacketType::HandshakeChunk as u8);
+        assert!(assembler.push(&pkt).is_err());
     }
 
     #[test]

@@ -10,7 +10,6 @@
 					"link_stats",
 					"link_events",
 					"vpn_portal",
-					"get_config",
 					"get_catproxy",
 					"list_rule_files",
 					"get_rule_file",
@@ -25,6 +24,7 @@
 			"ubus": {
 				"luci.easytier": [
 					"service_action",
+					"get_config",
 					"save_config",
 					"save_catproxy",
 					"save_rule_file",

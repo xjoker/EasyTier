@@ -348,12 +348,18 @@ fn ws_request_path(path: &str) -> (String, usize) {
     (format!("{base}?{query}"), limit)
 }
 
+const MAX_WS_PAYLOAD_LEN: usize = 1024 * 1024;
+
+fn ws_limits() -> Limits {
+    Limits::default().max_payload_len(Some(MAX_WS_PAYLOAD_LEN))
+}
+
 async fn connect_ws(
     stream: BoxStream,
     uri: Uri,
     early_data: Option<String>,
 ) -> ProxyResult<BoxStream> {
-    let mut builder = ClientBuilder::from_uri(uri).limits(Limits::unlimited());
+    let mut builder = ClientBuilder::from_uri(uri).limits(ws_limits());
     if let Some(data) = early_data {
         let header = HeaderValue::from_str(&data).expect("base64url is a valid HTTP header value");
         builder = builder
@@ -516,7 +522,7 @@ impl WsServerTransport {
 
     pub async fn accept(&self, stream: BoxStream) -> ProxyResult<BoxStream> {
         let (_req, ws) = ServerBuilder::new()
-            .limits(Limits::unlimited())
+            .limits(ws_limits())
             .accept(stream)
             .await
             .map_err(|e| ProxyError::WebSocket(e.to_string()))?;

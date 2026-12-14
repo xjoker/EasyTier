@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use prost::{Message as _, length_delimiter_len};
 
 use crate::{
@@ -56,7 +58,9 @@ pub async fn decompress_packet(
 
 pub(crate) struct PacketMerger {
     first_piece: Option<RpcPacket>,
-    pieces: Vec<RpcPacket>,
+    total_pieces: u32,
+    pieces: BTreeMap<u32, RpcPacket>,
+    buffered_bytes: usize,
     last_updated: std::time::Instant,
 }
 
@@ -70,28 +74,28 @@ impl PacketMerger {
     pub fn new() -> Self {
         Self {
             first_piece: None,
-            pieces: Vec::new(),
+            total_pieces: 0,
+            pieces: BTreeMap::new(),
+            buffered_bytes: 0,
             last_updated: std::time::Instant::now(),
         }
     }
 
     fn try_merge_pieces(&self) -> Option<RpcPacket> {
-        if self.first_piece.is_none() || self.pieces.is_empty() {
+        if self.first_piece.is_none()
+            || self.total_pieces == 0
+            || self.pieces.len() != self.total_pieces as usize
+        {
             return None;
         }
 
-        for p in &self.pieces {
-            if p.total_pieces == 0 {
-                return None;
-            }
-        }
-
-        let mut body = Vec::new();
-        for p in &self.pieces {
+        let first = self.pieces.get(&0)?;
+        let mut body = Vec::with_capacity(self.buffered_bytes);
+        for p in self.pieces.values() {
             body.extend_from_slice(&p.body);
         }
 
-        let mut tmpl_packet = self.pieces[0].clone();
+        let mut tmpl_packet = first.clone();
         tmpl_packet.total_pieces = 1;
         tmpl_packet.piece_idx = 0;
         tmpl_packet.body = body;
@@ -126,22 +130,35 @@ impl PacketMerger {
             ));
         }
 
-        if self.first_piece.is_none()
+        let is_new_tx = self.first_piece.is_none()
             || self.first_piece.as_ref().unwrap().transaction_id != rpc_packet.transaction_id
-            || self.first_piece.as_ref().unwrap().from_peer != rpc_packet.from_peer
-        {
+            || self.first_piece.as_ref().unwrap().from_peer != rpc_packet.from_peer;
+        if is_new_tx {
             self.first_piece = Some(rpc_packet.clone());
+            self.total_pieces = total_pieces;
             self.pieces.clear();
+            self.buffered_bytes = 0;
             tracing::trace!(?rpc_packet, "got first piece");
+        } else if self.total_pieces != total_pieces {
+            return Err(Error::MalformatRpcPacket(format!(
+                "inconsistent total_pieces: expected {}, got {}",
+                self.total_pieces, total_pieces
+            )));
         }
 
-        self.pieces
-            .resize(total_pieces as usize, Default::default());
-        self.pieces[piece_idx as usize] = rpc_packet;
+        let new_len = rpc_packet.body.len();
+        if let Some(prev) = self.pieces.insert(piece_idx, rpc_packet) {
+            self.buffered_bytes = self.buffered_bytes.saturating_sub(prev.body.len());
+        }
+        self.buffered_bytes = self.buffered_bytes.saturating_add(new_len);
 
         self.last_updated = std::time::Instant::now();
 
         Ok(self.try_merge_pieces())
+    }
+
+    pub(crate) fn buffered_bytes(&self) -> usize {
+        self.buffered_bytes
     }
 
     pub(crate) fn last_updated(&self) -> std::time::Instant {
@@ -305,5 +322,61 @@ mod tests {
 
         assert_eq!(content, b"rpc body");
         assert_eq!(algorithm, CompressionAlgoPb::None);
+    }
+
+    #[test]
+    fn packet_merger_stores_pieces_sparsely_and_merges_out_of_order() {
+        use super::PacketMerger;
+        use crate::proto::common::{RpcDescriptor, RpcPacket};
+
+        let mut merger = PacketMerger::new();
+        // Single fragment advertising 32768 total pieces must only store 1 entry sparsely.
+        let p = RpcPacket {
+            from_peer: 1,
+            to_peer: 2,
+            descriptor: None,
+            is_request: true,
+            total_pieces: 32 * 1024,
+            piece_idx: 32 * 1024 - 1,
+            transaction_id: 99,
+            body: b"tail".to_vec(),
+            trace_id: 0,
+            compression_info: None,
+        };
+        assert!(merger.feed(p).unwrap().is_none());
+        assert_eq!(merger.pieces.len(), 1);
+        assert_eq!(merger.buffered_bytes(), 4);
+
+        // Out-of-order 2-piece reassembly succeeds and resets on new tx.
+        let mut merger2 = PacketMerger::new();
+        let piece1 = RpcPacket {
+            from_peer: 1,
+            to_peer: 2,
+            descriptor: None,
+            is_request: true,
+            total_pieces: 2,
+            piece_idx: 1,
+            transaction_id: 100,
+            body: b"world".to_vec(),
+            trace_id: 0,
+            compression_info: None,
+        };
+        let piece0 = RpcPacket {
+            from_peer: 1,
+            to_peer: 2,
+            descriptor: Some(RpcDescriptor::default()),
+            is_request: true,
+            total_pieces: 2,
+            piece_idx: 0,
+            transaction_id: 100,
+            body: b"hello ".to_vec(),
+            trace_id: 0,
+            compression_info: None,
+        };
+        assert!(merger2.feed(piece1).unwrap().is_none());
+        let merged = merger2.feed(piece0).unwrap().expect("merged packet");
+        assert_eq!(merged.body, b"hello world");
+        assert_eq!(merged.total_pieces, 1);
+        assert_eq!(merged.piece_idx, 0);
     }
 }

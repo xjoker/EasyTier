@@ -45,6 +45,9 @@ impl fmt::Debug for HttpConnectConnector {
 #[async_trait]
 impl ProxyConnector for HttpConnectConnector {
     async fn connect(&self, mut stream: BoxStream, target: &ProxyTarget) -> ProxyResult<BoxStream> {
+        if let ProxyTarget::Domain(host, _) = target {
+            ProxyTarget::validate_domain_host(host)?;
+        }
         let authority = target.to_authority();
         let mut req = format!(
             "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: Keep-Alive\r\n"

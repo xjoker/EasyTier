@@ -268,8 +268,10 @@ send_webhooks() {
 
     if [[ -n "${TG_BOT_TOKEN:-}" && -n "${TG_CHAT_ID:-}" ]]; then
         local tg_base="${TG_API_BASE:-https://api.telegram.org}"
-        curl --fail --silent --show-error --max-time 15 \
-            -X POST "${tg_base%/}/bot${TG_BOT_TOKEN}/sendMessage" \
+        local tg_url="${tg_base%/}/bot${TG_BOT_TOKEN}/sendMessage"
+        printf 'url = "%s"\n' "${tg_url//\"/\\\"}" | curl --fail --silent --show-error --max-time 15 \
+            -K - \
+            -X POST \
             --data-urlencode "chat_id=${TG_CHAT_ID}" \
             --data-urlencode "text=${full_msg}" >/dev/null || \
             warn "Telegram webhook delivery failed."
@@ -278,16 +280,19 @@ send_webhooks() {
     if [[ -n "${FEISHU_WEBHOOK_URL:-}" ]]; then
         local escaped
         escaped="$(json_escape "$full_msg")"
-        curl --fail --silent --show-error --max-time 15 \
+        printf 'url = "%s"\n' "${FEISHU_WEBHOOK_URL//\"/\\\"}" | curl --fail --silent --show-error --max-time 15 \
+            -K - \
             -H 'Content-Type: application/json' \
-            -X POST "$FEISHU_WEBHOOK_URL" \
+            -X POST \
             -d "{\"msg_type\":\"text\",\"content\":{\"text\":\"${escaped}\"}}" >/dev/null || \
             warn "Feishu webhook delivery failed."
     fi
 
     if [[ -n "${BARK_URL:-}" ]]; then
-        curl --fail --silent --show-error --max-time 15 \
-            -G "${BARK_URL%/}" \
+        local bark_url="${BARK_URL%/}"
+        printf 'url = "%s"\n' "${bark_url//\"/\\\"}" | curl --fail --silent --show-error --max-time 15 \
+            -K - \
+            -G \
             --data-urlencode "title=${title}" \
             --data-urlencode "body=${body}" >/dev/null || \
             warn "Bark webhook delivery failed."

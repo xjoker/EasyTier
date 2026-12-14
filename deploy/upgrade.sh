@@ -217,13 +217,21 @@ resolve_target_and_asset() {
 http_download() {
     _url="$1"
     _out="$2"
+    case "$_url" in
+        https://*) ;;
+        *) die "Refusing non-HTTPS download URL: $_url" ;;
+    esac
     if command -v curl >/dev/null 2>&1; then
         curl --fail --silent --show-error --location \
             --proto '=https' --proto-redir '=https' \
             --retry 3 --connect-timeout 15 --max-time 300 \
             -o "$_out" "$_url"
     elif command -v wget >/dev/null 2>&1; then
-        wget -q -O "$_out" "$_url"
+        if wget --help 2>&1 | grep -q -- '--https-only'; then
+            wget --https-only -q -O "$_out" "$_url"
+        else
+            wget -q -O "$_out" "$_url"
+        fi
     else
         die "Neither curl nor wget is available."
     fi
@@ -239,8 +247,16 @@ resolve_latest_version() {
             -o /dev/null -w '%{url_effective}' "$_latest_url")" || die "Failed to resolve latest release from $_latest_url"
         _resolved="${_effective##*/}"
     elif command -v wget >/dev/null 2>&1; then
-        _headers="$(wget --server-response --spider --max-redirect=5 "$_latest_url" 2>&1 || true)"
+        if wget --help 2>&1 | grep -q -- '--https-only'; then
+            _headers="$(wget --https-only --server-response --spider --max-redirect=5 "$_latest_url" 2>&1 || true)"
+        else
+            _headers="$(wget --server-response --spider --max-redirect=5 "$_latest_url" 2>&1 || true)"
+        fi
         _loc="$(printf '%s\n' "$_headers" | awk '/^[[:space:]]*[Ll]ocation:/ { url=$2 } END { gsub(/\r/, "", url); print url }')"
+        case "$_loc" in
+            https://*) ;;
+            *) die "Refusing non-HTTPS redirect target while resolving latest release." ;;
+        esac
         _resolved="${_loc##*/}"
     else
         die "Neither curl nor wget is available."

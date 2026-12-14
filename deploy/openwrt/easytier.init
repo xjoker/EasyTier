@@ -44,10 +44,8 @@ start_service() {
 }
 
 reload_service() {
-    local pid
-    pid="$(pidof easytier-core 2>/dev/null | awk '{print $1}')"
-    if [ -n "$pid" ]; then
-        kill -HUP "$pid" 2>/dev/null && return 0
+    if command -v procd_send_signal >/dev/null 2>&1; then
+        procd_send_signal easytier '*' HUP && return 0
     fi
     restart
 }

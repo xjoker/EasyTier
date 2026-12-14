@@ -92,8 +92,22 @@ impl IcmpProxyEngine {
         let mapped_destination = ipv4.dst_addr();
         let real_destination = self.cidr_table.lookup_v4(mapped_destination);
         let is_local_no_tun = context.no_tun && mapped_destination == virtual_ipv4;
-        if real_destination.is_none() && !header.is_exit_node() && !is_local_no_tun {
-            return IcmpProxyAction::Pass;
+        if real_destination.is_none() && !is_local_no_tun {
+            if !(context.enable_exit_node && header.is_exit_node()) {
+                return IcmpProxyAction::Pass;
+            }
+            if mapped_destination.is_loopback()
+                || mapped_destination.is_link_local()
+                || mapped_destination.is_unspecified()
+                || mapped_destination.is_broadcast()
+                || mapped_destination.is_multicast()
+            {
+                tracing::warn!(
+                    ?mapped_destination,
+                    "rejecting forbidden exit-node icmp destination"
+                );
+                return IcmpProxyAction::Pass;
+            }
         }
 
         let reassembled;
@@ -548,5 +562,56 @@ mod tests {
                 && header.to_peer_id.get() == 101
                 && header.is_no_proxy()
         }));
+    }
+
+    #[test]
+    fn icmp_exit_node_requires_flag_and_rejects_ssrf_targets() {
+        let engine = IcmpProxyEngine::new(Arc::new(ProxyCidrTable::new()), Duration::from_secs(60));
+        let mut pkt = echo_request_with_payload(
+            "10.0.0.2".parse().unwrap(),
+            "1.1.1.1".parse().unwrap(),
+            b"ping",
+        );
+        pkt.mut_peer_manager_header().unwrap().set_exit_node(true);
+        assert!(matches!(
+            engine.handle_peer_packet(
+                &pkt,
+                IcmpProxyContext {
+                    virtual_ipv4: Some("10.0.0.1".parse().unwrap()),
+                    enable_exit_node: false,
+                    no_tun: true,
+                },
+            ),
+            IcmpProxyAction::Pass
+        ));
+
+        for dst in [
+            "127.0.0.1",
+            "169.254.169.254",
+            "0.0.0.0",
+            "255.255.255.255",
+            "224.0.0.1",
+        ] {
+            let mut pkt = echo_request_with_payload(
+                "10.0.0.2".parse().unwrap(),
+                dst.parse().unwrap(),
+                b"ping",
+            );
+            pkt.mut_peer_manager_header().unwrap().set_exit_node(true);
+            assert!(
+                matches!(
+                    engine.handle_peer_packet(
+                        &pkt,
+                        IcmpProxyContext {
+                            virtual_ipv4: Some("10.0.0.1".parse().unwrap()),
+                            enable_exit_node: true,
+                            no_tun: false,
+                        },
+                    ),
+                    IcmpProxyAction::Pass
+                ),
+                "expected {dst} to be rejected"
+            );
+        }
     }
 }

@@ -301,9 +301,10 @@ impl TcpProxyEngine {
         };
         let is_syn = tcp_packet.syn() && !tcp_packet.ack();
 
-        let Some(real_dst_ip) = self.real_dst_ip_for_mode(mode, dest_ip, hdr.is_exit_node(), &ctx)
-        else {
-            return TcpProxyPacketAction::Pass;
+        let real_dst_ip = match self.real_dst_ip_for_mode(mode, dest_ip, hdr.is_exit_node(), &ctx) {
+            ResolvedTcpDst::Forward(ip) => ip,
+            ResolvedTcpDst::Pass => return TcpProxyPacketAction::Pass,
+            ResolvedTcpDst::Drop => return TcpProxyPacketAction::Drop,
         };
 
         let hdr = packet
@@ -541,24 +542,51 @@ impl TcpProxyEngine {
         local_ip.first_address()
     }
 
+    fn is_forbidden_exit_node_dst(ip: Ipv4Addr) -> bool {
+        ip.is_loopback()
+            || ip.is_link_local()
+            || ip.is_unspecified()
+            || ip.is_broadcast()
+            || ip.is_multicast()
+    }
+
     fn real_dst_ip_for_mode(
         &self,
         mode: TcpProxyMode,
         origin_ip: Ipv4Addr,
         is_exit_node: bool,
         ctx: &TcpProxyPeerContext,
-    ) -> Option<Ipv4Addr> {
+    ) -> ResolvedTcpDst {
         match mode {
             TcpProxyMode::Tcp => {
                 if let Some(real_ip) = self.cidr_table.lookup_v4(origin_ip) {
-                    return Some(real_ip);
+                    return ResolvedTcpDst::Forward(real_ip);
                 }
                 let no_tun_local_virtual_ip = ctx.no_tun && Some(origin_ip) == ctx.virtual_ipv4;
-                (is_exit_node || no_tun_local_virtual_ip).then_some(origin_ip)
+                if no_tun_local_virtual_ip {
+                    return ResolvedTcpDst::Forward(origin_ip);
+                }
+                if ctx.enable_exit_node && is_exit_node {
+                    if Self::is_forbidden_exit_node_dst(origin_ip) {
+                        tracing::warn!(
+                            ?origin_ip,
+                            "rejecting forbidden exit-node tcp destination"
+                        );
+                        return ResolvedTcpDst::Drop;
+                    }
+                    return ResolvedTcpDst::Forward(origin_ip);
+                }
+                ResolvedTcpDst::Pass
             }
-            TcpProxyMode::KcpSrc | TcpProxyMode::QuicSrc => Some(origin_ip),
+            TcpProxyMode::KcpSrc | TcpProxyMode::QuicSrc => ResolvedTcpDst::Forward(origin_ip),
         }
     }
+}
+
+enum ResolvedTcpDst {
+    Forward(Ipv4Addr),
+    Pass,
+    Drop,
 }
 
 #[cfg(test)]
@@ -1128,5 +1156,57 @@ mod tests {
         assert_eq!(engine.flow_map.len(), 1);
         assert_eq!(engine.translated_src_map.len(), 1);
         assert_eq!(engine.conn_map.len(), 1);
+    }
+
+    #[test]
+    fn exit_node_flag_rejected_when_exit_node_disabled() {
+        let engine = tcp_engine();
+        let src: SocketAddrV4 = "10.144.144.206:50000".parse().unwrap();
+        let dst: SocketAddrV4 = "1.1.1.1:443".parse().unwrap();
+        let mut pkt = build_tcp_packet(src, dst, true, false);
+        pkt.mut_peer_manager_header().unwrap().set_exit_node(true);
+
+        let mut ctx = peer_ctx();
+        ctx.enable_exit_node = false;
+        ctx.no_tun = true;
+
+        assert_eq!(
+            engine.try_handle_peer_packet(TcpProxyMode::Tcp, &mut pkt, ctx),
+            TcpProxyPacketAction::Pass
+        );
+    }
+
+    #[test]
+    fn exit_node_rejects_loopback_and_link_local_destinations() {
+        let engine = tcp_engine();
+        let src: SocketAddrV4 = "10.144.144.206:50000".parse().unwrap();
+        let mut ctx = peer_ctx();
+        ctx.enable_exit_node = true;
+
+        for forbidden in [
+            "127.0.0.1:8080",
+            "169.254.169.254:80",
+            "0.0.0.0:80",
+            "255.255.255.255:80",
+            "224.0.0.1:80",
+        ] {
+            let mut pkt = build_tcp_packet(src, forbidden.parse().unwrap(), true, false);
+            pkt.mut_peer_manager_header().unwrap().set_exit_node(true);
+            assert_eq!(
+                engine.try_handle_peer_packet(TcpProxyMode::Tcp, &mut pkt, ctx),
+                TcpProxyPacketAction::Drop,
+                "expected {forbidden} to be dropped on exit-node path"
+            );
+        }
+
+        let mut allowed = build_tcp_packet(src, "1.1.1.1:443".parse().unwrap(), true, false);
+        allowed
+            .mut_peer_manager_header()
+            .unwrap()
+            .set_exit_node(true);
+        assert_eq!(
+            engine.try_handle_peer_packet(TcpProxyMode::Tcp, &mut allowed, ctx),
+            TcpProxyPacketAction::Handled { new_syn: true }
+        );
     }
 }

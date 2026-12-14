@@ -1011,11 +1011,10 @@ impl SecureDatagramSession {
 
     fn record_decrypt_failure(&self) {
         let count = self.decrypt_fail_count.fetch_add(1, Ordering::Relaxed) + 1;
-        if count >= Self::DECRYPT_FAIL_THRESHOLD {
-            self.invalidate();
+        if count == Self::DECRYPT_FAIL_THRESHOLD || count.is_multiple_of(100) {
             tracing::warn!(
                 count,
-                "secure datagram session auto-invalidated after consecutive decrypt failures"
+                "secure datagram session observed repeated unauthenticated decrypt failures; dropping without invalidating session"
             );
         }
     }
@@ -1662,5 +1661,69 @@ mod tests {
         assert!(!debug_output.contains("deadbeef"));
         assert!(!debug_output.contains("DEADBEEF"));
         assert!(!debug_output.contains(&format!("{root_key:?}")));
+    }
+
+    #[cfg(all(
+        any(
+            feature = "aes-gcm",
+            feature = "openssl-crypto",
+            feature = "ring-crypto"
+        ),
+        any(feature = "chacha20", feature = "ring-crypto")
+    ))]
+    #[test]
+    fn unauthenticated_decrypt_failures_do_not_invalidate_session() {
+        let root_key = [0x42u8; 32];
+        let attacker_key = [0x99u8; 32];
+        let sender = SecureDatagramSession::new(
+            root_key,
+            1,
+            0,
+            "aes-256-gcm".to_string(),
+            "aes-256-gcm".to_string(),
+        );
+        let receiver = SecureDatagramSession::new(
+            root_key,
+            1,
+            0,
+            "aes-256-gcm".to_string(),
+            "aes-256-gcm".to_string(),
+        );
+        let attacker = SecureDatagramSession::new(
+            attacker_key,
+            1,
+            0,
+            "aes-256-gcm".to_string(),
+            "aes-256-gcm".to_string(),
+        );
+
+        for i in 0..25u32 {
+            let mut forged = ZCPacket::new_with_payload(format!("forged-{i}").as_bytes());
+            forged.fill_peer_manager_hdr(10, 20, PacketType::Data as u8);
+            attacker
+                .encrypt_payload(SecureDatagramDirection::AToB, &mut forged)
+                .unwrap();
+            assert!(
+                receiver
+                    .decrypt_payload(SecureDatagramDirection::AToB, &mut forged)
+                    .is_err()
+            );
+            assert!(
+                receiver.is_valid(),
+                "session must remain valid after {i} forged packets"
+            );
+        }
+
+        let mut legitimate = ZCPacket::new_with_payload(b"still-alive");
+        legitimate.fill_peer_manager_hdr(10, 20, PacketType::Data as u8);
+        sender
+            .encrypt_payload(SecureDatagramDirection::AToB, &mut legitimate)
+            .unwrap();
+        receiver
+            .decrypt_payload(SecureDatagramDirection::AToB, &mut legitimate)
+            .unwrap();
+        assert_eq!(legitimate.payload(), b"still-alive");
+        assert!(receiver.is_valid());
+        assert_eq!(receiver.decrypt_fail_count.load(Ordering::Relaxed), 0);
     }
 }

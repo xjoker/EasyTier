@@ -148,6 +148,14 @@ impl SplitDnsHandler {
                 // Write IP decisions & install routes BEFORE returning DNS reply to client.
                 let now = Instant::now();
                 for (ip, ttl_secs) in extract_ipv4_answers(&resp_wire) {
+                    if !is_proxyable_ipv4(ip) {
+                        tracing::debug!(
+                            %ip,
+                            %qname,
+                            "cat_proxy ignoring non-global IPv4 DNS answer"
+                        );
+                        continue;
+                    }
                     let ttl = Duration::from_secs(u64::from(ttl_secs));
                     let updated = self
                         .cache
@@ -198,6 +206,19 @@ pub fn build_empty_response(req: &Message, rcode: ResponseCode) -> anyhow::Resul
     resp.to_bytes().context("failed to encode DNS response")
 }
 
+pub(crate) fn is_proxyable_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    let is_cgnat = o[0] == 100 && (o[1] & 0b1100_0000) == 64;
+    !(o[0] == 0
+        || ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || is_cgnat
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || o[0] >= 240)
+}
+
 fn extract_ipv4_answers(resp_wire: &[u8]) -> Vec<(Ipv4Addr, u32)> {
     let Ok(msg) = Message::from_bytes(resp_wire) else {
         return Vec::new();
@@ -232,9 +253,14 @@ mod net_impl {
     use tokio::{
         io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _},
         net::{TcpListener, TcpStream, UdpSocket},
+        sync::Semaphore,
         task::JoinHandle,
     };
     use tokio_util::sync::CancellationToken;
+
+    const MAX_INFLIGHT_UDP_QUERIES: usize = 256;
+    const MAX_CONCURRENT_TCP_CONNS: usize = 64;
+    const TCP_DNS_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
     /// Serve RFC 1035 2-byte length-prefixed DNS messages over any async stream (TCP or in-memory duplex).
     pub async fn serve_tcp_stream<S>(mut stream: S, handler: SplitDnsHandler)
@@ -242,13 +268,19 @@ mod net_impl {
         S: AsyncRead + AsyncWrite + Unpin,
     {
         let mut len_buf = [0u8; 2];
-        while stream.read_exact(&mut len_buf).await.is_ok() {
+        while matches!(
+            tokio::time::timeout(TCP_DNS_IO_TIMEOUT, stream.read_exact(&mut len_buf)).await,
+            Ok(Ok(_))
+        ) {
             let len = u16::from_be_bytes(len_buf) as usize;
             if len == 0 || len > 16384 {
                 break;
             }
             let mut query = vec![0u8; len];
-            if stream.read_exact(&mut query).await.is_err() {
+            if !matches!(
+                tokio::time::timeout(TCP_DNS_IO_TIMEOUT, stream.read_exact(&mut query)).await,
+                Ok(Ok(_))
+            ) {
                 break;
             }
             let Ok(resp) = handler.handle_query_wire(&query).await else {
@@ -260,7 +292,10 @@ mod net_impl {
             let mut framed = Vec::with_capacity(2 + resp.len());
             framed.extend_from_slice(&resp_len.to_be_bytes());
             framed.extend_from_slice(&resp);
-            if stream.write_all(&framed).await.is_err() {
+            if !matches!(
+                tokio::time::timeout(TCP_DNS_IO_TIMEOUT, stream.write_all(&framed)).await,
+                Ok(Ok(()))
+            ) {
                 break;
             }
         }
@@ -390,6 +425,7 @@ mod net_impl {
                 })?;
                 bound_tcp_addrs.push(tcp.local_addr()?);
 
+                let udp_sem = Arc::new(Semaphore::new(MAX_INFLIGHT_UDP_QUERIES));
                 let h_udp = handler.clone();
                 let c_udp = cancel.clone();
                 tasks.push(tokio::spawn(async move {
@@ -401,10 +437,15 @@ mod net_impl {
                                 let Ok((n, peer)) = res else {
                                     break;
                                 };
+                                let Ok(permit) = udp_sem.clone().try_acquire_owned() else {
+                                    tracing::debug!("cat_proxy UDP DNS concurrency limit reached; dropping query");
+                                    continue;
+                                };
                                 let query = buf[..n].to_vec();
                                 let sock = udp.clone();
                                 let handler = h_udp.clone();
                                 tokio::spawn(async move {
+                                    let _permit = permit;
                                     if let Ok(resp) = handler.handle_query_wire(&query).await {
                                         let _ = sock.send_to(&resp, peer).await;
                                     }
@@ -414,6 +455,7 @@ mod net_impl {
                     }
                 }));
 
+                let tcp_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_TCP_CONNS));
                 let h_tcp = handler.clone();
                 let c_tcp = cancel.clone();
                 tasks.push(tokio::spawn(async move {
@@ -424,8 +466,16 @@ mod net_impl {
                                 let Ok((stream, _peer)) = res else {
                                     break;
                                 };
+                                let Ok(permit) = tcp_sem.clone().try_acquire_owned() else {
+                                    tracing::debug!("cat_proxy TCP DNS concurrency limit reached; dropping connection");
+                                    drop(stream);
+                                    continue;
+                                };
                                 let handler = h_tcp.clone();
-                                tokio::spawn(serve_tcp_stream(stream, handler));
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    serve_tcp_stream(stream, handler).await;
+                                });
                             }
                         }
                     }
@@ -472,3 +522,33 @@ mod net_impl {
 
 #[cfg(not(target_family = "wasm"))]
 pub use net_impl::{SocketDnsUpstream, SplitDnsServer, serve_tcp_stream};
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn non_global_ipv4_addresses_are_rejected_for_proxy_routing() {
+        for blocked in [
+            "0.0.0.0",
+            "0.1.2.3",
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "100.127.255.254",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+        ] {
+            let ip: Ipv4Addr = blocked.parse().unwrap();
+            assert!(!is_proxyable_ipv4(ip), "expected {blocked} to be rejected");
+        }
+        for allowed in ["1.1.1.1", "8.8.8.8", "100.128.0.1", "203.0.113.5"] {
+            let ip: Ipv4Addr = allowed.parse().unwrap();
+            assert!(is_proxyable_ipv4(ip), "expected {allowed} to be allowed");
+        }
+    }
+}

@@ -437,15 +437,44 @@ impl PathQualityRegistry {
         let Ok(json) = serde_json::to_string(&entries) else {
             return;
         };
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, json).is_ok() {
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("udp_qos_cooldowns.json");
+        let mut created: Option<(std::path::PathBuf, std::fs::File)> = None;
+        for _ in 0..8 {
+            let suffix: u64 = rand::random();
+            let candidate = parent.join(format!(".{file_name}.{suffix:016x}.tmp"));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
             }
-            let _ = std::fs::rename(&tmp, path);
+            match opts.open(&candidate) {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return,
+            }
         }
+        let Some((tmp, mut file)) = created else {
+            return;
+        };
+        use std::io::Write;
+        if file.write_all(json.as_bytes()).is_ok()
+            && file.sync_all().is_ok()
+            && std::fs::rename(&tmp, path).is_ok()
+        {
+            return;
+        }
+        let _ = std::fs::remove_file(&tmp);
     }
 
     /// Monotonically increasing version counter bumped whenever a link's damped

@@ -6,10 +6,11 @@
 //!   and startup system DNS cache flush command builders.
 
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     net::Ipv4Addr,
 };
 
+use anyhow::anyhow;
 use cidr::Ipv4Cidr;
 use parking_lot::Mutex;
 
@@ -19,6 +20,22 @@ pub const DEFAULT_PROXY_FWMARK: u32 = 0x51a1;
 pub const DEFAULT_BYPASS_SOCKET_MARK: u32 = 0x51a0;
 pub const DEFAULT_WAN_CONNMARK: u32 = 0x51a2;
 pub const DEFAULT_IP_RULE_PREF: u32 = 1000;
+pub const MAX_DYNAMIC_32_HOSTS: usize = 2048;
+
+pub fn validate_iface_name(name: &str) -> anyhow::Result<()> {
+    if name.is_empty()
+        || name.len() > 15
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(anyhow!(
+            "invalid network interface name {:?}: must match ^[A-Za-z0-9._-]{{1,15}}$",
+            name
+        ));
+    }
+    Ok(())
+}
 
 /// Built-in non-routable / private / link-local / CGNAT IPv4 prefixes that must never be
 /// marked for proxy forwarding.
@@ -84,7 +101,23 @@ impl Default for NftChnrouteConfig {
 /// - `prerouting` (LAN clients) & `output` (local host) fwmark selection bypassing `socket_mark` & `cn_v4`
 /// - `postrouting` LAN masquerade out the EasyTier TUN interface
 /// - `forward` TCP SYN MSS clamping (`rt mtu`) to prevent PMTUD blackholes
+pub fn try_render_nft_chnroute_ruleset(
+    cfg: &NftChnrouteConfig,
+    cn_v4_cidrs: &[Ipv4Cidr],
+) -> anyhow::Result<String> {
+    validate_iface_name(&cfg.tun_iface)?;
+    for iface in &cfg.wan_ifaces {
+        validate_iface_name(iface)?;
+    }
+    Ok(render_nft_chnroute_ruleset_inner(cfg, cn_v4_cidrs))
+}
+
 pub fn render_nft_chnroute_ruleset(cfg: &NftChnrouteConfig, cn_v4_cidrs: &[Ipv4Cidr]) -> String {
+    try_render_nft_chnroute_ruleset(cfg, cn_v4_cidrs)
+        .expect("invalid interface name in NftChnrouteConfig")
+}
+
+fn render_nft_chnroute_ruleset_inner(cfg: &NftChnrouteConfig, cn_v4_cidrs: &[Ipv4Cidr]) -> String {
     let mut elements = Vec::with_capacity(
         RESERVED_BYPASS_V4_CIDRS.len() + cfg.extra_bypass_cidrs.len() + cn_v4_cidrs.len(),
     );
@@ -401,11 +434,16 @@ pub fn static_cidr_add_command(
     }
 }
 
+struct InstalledHostsState {
+    set: HashSet<Ipv4Addr>,
+    order: VecDeque<Ipv4Addr>,
+}
+
 /// Stateful tracker for `dynamic_32` routes (tracks installed `/32` and static CIDRs for cleanup).
 pub struct Dynamic32RouteManager {
     platform: DynamicRoutePlatform,
     tun_iface: String,
-    installed_hosts: Mutex<HashSet<Ipv4Addr>>,
+    installed_hosts: Mutex<InstalledHostsState>,
     installed_cidrs: Mutex<Vec<Ipv4Cidr>>,
 }
 
@@ -414,7 +452,10 @@ impl Dynamic32RouteManager {
         Self {
             platform,
             tun_iface: tun_iface.into(),
-            installed_hosts: Mutex::new(HashSet::new()),
+            installed_hosts: Mutex::new(InstalledHostsState {
+                set: HashSet::new(),
+                order: VecDeque::new(),
+            }),
             installed_cidrs: Mutex::new(Vec::new()),
         }
     }
@@ -431,18 +472,43 @@ impl Dynamic32RouteManager {
         cmds
     }
 
-    pub fn plan_install_host(&self, ip: Ipv4Addr) -> Option<CommandSpec> {
-        let mut guard = self.installed_hosts.lock();
-        if guard.insert(ip) {
-            Some(dynamic_32_add_command(self.platform, ip, &self.tun_iface))
-        } else {
-            None
+    pub fn plan_install_host_with_eviction(
+        &self,
+        ip: Ipv4Addr,
+    ) -> (Vec<CommandSpec>, Option<CommandSpec>) {
+        if !super::dns::is_proxyable_ipv4(ip) {
+            return (Vec::new(), None);
         }
+        let mut guard = self.installed_hosts.lock();
+        if guard.set.contains(&ip) {
+            return (Vec::new(), None);
+        }
+        let mut evictions = Vec::new();
+        while guard.set.len() >= MAX_DYNAMIC_32_HOSTS {
+            if let Some(oldest) = guard.order.pop_front() {
+                if guard.set.remove(&oldest) {
+                    evictions.push(dynamic_32_delete_command(self.platform, oldest));
+                }
+            } else {
+                break;
+            }
+        }
+        guard.set.insert(ip);
+        guard.order.push_back(ip);
+        (
+            evictions,
+            Some(dynamic_32_add_command(self.platform, ip, &self.tun_iface)),
+        )
+    }
+
+    pub fn plan_install_host(&self, ip: Ipv4Addr) -> Option<CommandSpec> {
+        self.plan_install_host_with_eviction(ip).1
     }
 
     pub fn plan_remove_host(&self, ip: Ipv4Addr) -> Option<CommandSpec> {
         let mut guard = self.installed_hosts.lock();
-        if guard.remove(&ip) {
+        if guard.set.remove(&ip) {
+            guard.order.retain(|&x| x != ip);
             Some(dynamic_32_delete_command(self.platform, ip))
         } else {
             None
@@ -453,7 +519,8 @@ impl Dynamic32RouteManager {
         let mut cmds = Vec::new();
         let hosts: Vec<Ipv4Addr> = {
             let mut guard = self.installed_hosts.lock();
-            guard.drain().collect()
+            guard.order.clear();
+            guard.set.drain().collect()
         };
         for ip in hosts {
             cmds.push(dynamic_32_delete_command(self.platform, ip));
@@ -569,10 +636,11 @@ mod exec_impl {
         cfg: &NftChnrouteConfig,
         cn_v4_cidrs: &[Ipv4Cidr],
     ) -> anyhow::Result<()> {
+        let ruleset = try_render_nft_chnroute_ruleset(cfg, cn_v4_cidrs)?;
+
         // Crash-recovery cleanup first (best effort, ignores missing table/rule).
         cleanup_nft_chnroute(executor, cfg);
 
-        let ruleset = render_nft_chnroute_ruleset(cfg, cn_v4_cidrs);
         let nft_spec = CommandSpec::new("nft", vec!["-f".into(), "-".into()]);
         if let Err(err) = executor.run_with_stdin(&nft_spec, &ruleset) {
             cleanup_nft_chnroute(executor, cfg);
@@ -650,7 +718,18 @@ mod exec_impl {
             let mgr_hook = mgr.clone();
             let exec_hook = executor.clone();
             let hook: ProxyIpHook = Arc::new(move |ip: Ipv4Addr| {
-                if let Some(cmd) = mgr_hook.plan_install_host(ip)
+                let (evictions, add_cmd) = mgr_hook.plan_install_host_with_eviction(ip);
+                for evict_cmd in evictions {
+                    if let Err(err) = exec_hook.run(&evict_cmd) {
+                        tracing::debug!(
+                            program = %evict_cmd.program,
+                            args = ?evict_cmd.args,
+                            error = %err,
+                            "cat_proxy failed to evict dynamic /32 host route"
+                        );
+                    }
+                }
+                if let Some(cmd) = add_cmd
                     && let Err(err) = exec_hook.run(&cmd)
                 {
                     tracing::warn!(
@@ -691,3 +770,52 @@ pub use exec_impl::{
     ActivePlatformRoute, CommandExecutor, OsCommandExecutor, apply_nft_chnroute,
     cleanup_nft_chnroute,
 };
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn nft_ruleset_rejects_injected_interface_names() {
+        let mut cfg = NftChnrouteConfig {
+            tun_iface: "tun0\" }\nflush ruleset\n#".to_string(),
+            ..Default::default()
+        };
+        assert!(try_render_nft_chnroute_ruleset(&cfg, &[]).is_err());
+
+        cfg.tun_iface = "tun0".to_string();
+        cfg.wan_ifaces = vec!["eth0".to_string(), "wan0\"; drop".to_string()];
+        assert!(try_render_nft_chnroute_ruleset(&cfg, &[]).is_err());
+
+        cfg.wan_ifaces = vec!["eth0.2".to_string(), "pppoe-wan".to_string()];
+        assert!(try_render_nft_chnroute_ruleset(&cfg, &[]).is_ok());
+
+        // Over 15 chars rejected (IFNAMSIZ - 1).
+        assert!(validate_iface_name("abcdefghijklmnop").is_err());
+        assert!(validate_iface_name("").is_err());
+    }
+
+    #[test]
+    fn dynamic_32_manager_caps_hosts_and_evicts_oldest() {
+        let mgr = Dynamic32RouteManager::new(DynamicRoutePlatform::Linux, "tun0");
+        // Non-global IPs are rejected directly.
+        assert!(mgr.plan_install_host(Ipv4Addr::new(127, 0, 0, 1)).is_none());
+        assert!(mgr.plan_install_host(Ipv4Addr::new(192, 168, 1, 1)).is_none());
+
+        for i in 0..MAX_DYNAMIC_32_HOSTS {
+            let b2 = ((i >> 8) & 0xff) as u8;
+            let b3 = (i & 0xff) as u8;
+            let ip = Ipv4Addr::new(1, 2, b2, b3);
+            let (evictions, add) = mgr.plan_install_host_with_eviction(ip);
+            assert!(evictions.is_empty());
+            assert!(add.is_some());
+        }
+        assert_eq!(mgr.installed_hosts.lock().set.len(), MAX_DYNAMIC_32_HOSTS);
+
+        let (evictions, add) = mgr.plan_install_host_with_eviction(Ipv4Addr::new(8, 8, 8, 8));
+        assert_eq!(evictions.len(), 1);
+        assert!(evictions[0].args.contains(&"1.2.0.0/32".to_string()));
+        assert!(add.is_some());
+        assert_eq!(mgr.installed_hosts.lock().set.len(), MAX_DYNAMIC_32_HOSTS);
+    }
+}
