@@ -1,0 +1,23 @@
+services:
+  control-plane:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: easytier-control-plane
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    environment:
+      PORT: "8787"
+      DATA_DIR: "/data"
+      TELEMETRY_STALE_SEC: "120"
+      TELEMETRY_PUBLIC_READ: "true"
+      # Optional: protect initial vault creation on first boot
+      # BOOTSTRAP_TOKEN: "change-me-on-first-boot"
+      # Optional: static telemetry reporter tokens JSON map
+      # TELEMETRY_TOKENS_JSON: '{"edge-01":"replace-with-random-token"}'
+    volumes:
+      - control_plane_data:/data
+
+volumes:
+  control_plane_data:

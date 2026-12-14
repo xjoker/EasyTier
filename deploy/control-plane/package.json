@@ -1,0 +1,20 @@
+{
+  "name": "easytier-control-plane",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Zero-Knowledge Cloudflare Worker + Docker Control Plane and Global Mesh Telemetry Dashboard for EasyTier",
+  "workspaces": [
+    "shared",
+    "server",
+    "web"
+  ],
+  "scripts": {
+    "build": "npm run build --workspace=shared && npm run build --workspace=server && npm run build --workspace=web",
+    "build:server": "npm run build --workspace=shared && npm run build --workspace=server",
+    "build:web": "npm run build --workspace=shared && npm run build --workspace=web",
+    "test": "npm test --workspace=server",
+    "dev:server": "npm run dev --workspace=server",
+    "dev:web": "npm run dev --workspace=web",
+    "start": "npm run start --workspace=server"
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "name": "@easytier-cp/server",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/node.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/node.js",
+    "dev": "tsx watch src/node.ts",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@easytier-cp/shared": "*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}

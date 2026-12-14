@@ -1,0 +1,8 @@
+node_modules/
+dist/
+shared/dist/
+server/dist/
+web/dist/
+data/
+.wrangler/
+.dev.vars

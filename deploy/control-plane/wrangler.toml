@@ -1,0 +1,20 @@
+name = "easytier-control-plane"
+main = "server/dist/worker.js"
+compatibility_date = "2025-01-01"
+
+[assets]
+directory = "./web/dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+
+[[kv_namespaces]]
+binding = "CONTROL_PLANE_KV"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+
+[vars]
+TELEMETRY_STALE_SEC = "120"
+TELEMETRY_PUBLIC_READ = "true"
+# Set secrets via `wrangler secret put`:
+#   BOOTSTRAP_TOKEN       (optional one-time token protecting initial vault creation)
+#   TELEMETRY_TOKENS_JSON (optional JSON map: {"node-1":"secret-bearer-token"})
+#   ALLOWED_ORIGINS       (optional comma-separated origins for /api/* CORS)
