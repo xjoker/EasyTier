@@ -137,6 +137,7 @@ pub struct CatProxyRuntime {
     startup_apply_routes: bool,
     startup_route_mode: config::RouteMode,
     startup_dns_listen: Vec<SocketAddr>,
+    startup_static_proxy_v4_cidrs: Vec<cidr::Ipv4Cidr>,
 }
 
 impl CatProxyRuntime {
@@ -149,6 +150,7 @@ impl CatProxyRuntime {
         let startup_apply_routes = config.apply_routes;
         let startup_route_mode = config.route_mode;
         let startup_dns_listen = config.dns.listen.clone();
+        let startup_static_proxy_v4_cidrs = compiled.static_proxy_v4_cidrs();
         let snapshot = Arc::new(ArcSwap::from_pointee(CatProxySnapshot {
             config,
             compiled,
@@ -163,6 +165,7 @@ impl CatProxyRuntime {
             startup_apply_routes,
             startup_route_mode,
             startup_dns_listen,
+            startup_static_proxy_v4_cidrs,
         })
     }
 
@@ -226,6 +229,12 @@ impl CatProxyRuntime {
         if next_config.dns.listen != self.startup_dns_listen {
             restart_required_fields.push("dns.listen");
         }
+        let next_static_cidrs = next_compiled.static_proxy_v4_cidrs();
+        if (self.startup_apply_routes || next_config.apply_routes)
+            && next_static_cidrs != self.startup_static_proxy_v4_cidrs
+        {
+            restart_required_fields.push("static-cidr-routes");
+        }
         if !restart_required_fields.is_empty() {
             tracing::warn!(
                 source_file = %source_file,
@@ -258,7 +267,10 @@ impl CatProxyRuntime {
     pub fn resolve_ipv4(&self, dst: Ipv4Addr) -> CatProxyIpv4Action {
         let snap = self.snapshot.load();
         let now = Instant::now();
-        let target = if let Some(cached) = self.cache.lookup_and_touch(dst, now) {
+        let target = if let Some(cached) = self
+            .cache
+            .lookup_and_touch_for_generation(dst, snap.generation, now)
+        {
             cached
         } else {
             match snap.compiled.eval_ip(IpAddr::V4(dst)) {

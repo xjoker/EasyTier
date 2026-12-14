@@ -248,7 +248,57 @@ impl PeerMap {
             .map_or(0, |v| *v)
     }
 
-    pub async fn add_new_peer_conn(&self, mut peer_conn: PeerConn) -> Result<(), Error> {
+    pub async fn add_new_peer_conn(&self, peer_conn: PeerConn) -> Result<(), Error> {
+        let _ = self
+            .add_new_peer_conn_with_budget(peer_conn, None, None)
+            .await?;
+        Ok(())
+    }
+
+    /// Admits `peer_conn` into the map, optionally enforcing `budget` BEFORE inserting the
+    /// connection into `Peer::conns` so `live_conns <= target` holds at every instant.
+    ///
+    /// When `reserved_peer_id == Some(peer_conn.get_peer_id())`, the caller already holds a
+    /// `PeerConnSlotGuard` for this peer, so no additional slot is reserved here.
+    /// Otherwise, if `budget` is `Some`, a slot is atomically reserved under the per-peer
+    /// slot lock before `Peer::add_peer_conn` is called; if the peer is already at or above
+    /// budget (counting live + in-flight), returns `Ok(false)` without publishing the
+    /// connection in `Peer::conns`.
+    pub async fn add_new_peer_conn_with_budget(
+        &self,
+        mut peer_conn: PeerConn,
+        budget: Option<&PeerConnBudget>,
+        reserved_peer_id: Option<PeerId>,
+    ) -> Result<bool, Error> {
+        let peer_id = peer_conn.get_peer_id();
+        let _admit_slot_guard = if let Some(budget) = budget
+            && reserved_peer_id != Some(peer_id)
+        {
+            let resolved_budget = match budget {
+                PeerConnBudget::DirectClientSameProtocol { target } => {
+                    match peer_conn
+                        .get_conn_info()
+                        .tunnel
+                        .as_ref()
+                        .map(|t| t.tunnel_type.clone())
+                    {
+                        Some(tunnel_type) => PeerConnBudget::DirectClientProtocol {
+                            tunnel_type,
+                            target: *target,
+                        },
+                        None => PeerConnBudget::Direct { target: *target },
+                    }
+                }
+                other => other.clone(),
+            };
+            let Some(guard) = self.try_reserve_conn_slot(peer_id, &resolved_budget) else {
+                return Ok(false);
+            };
+            Some(guard)
+        } else {
+            None
+        };
+
         if let Some(slots) = self.context.send_queue_slots() {
             peer_conn.set_network_queue_slots(slots);
         }
@@ -256,7 +306,6 @@ impl PeerMap {
             peer_conn.set_send_queue_full_counter(counter);
         }
         let _ = self.maintain_alive_client_urls(&peer_conn);
-        let peer_id = peer_conn.get_peer_id();
         let (peer, admission_guard) = {
             let _lifecycle_guard = self.lock_peer_lifecycle(peer_id);
             match self.peer_map.entry(peer_id) {
@@ -319,7 +368,7 @@ impl PeerMap {
             }
             drop(admission_guard);
         }
-        Ok(())
+        Ok(true)
     }
 
     fn maintain_alive_client_urls(&self, peer_conn: &PeerConn) -> Option<()> {

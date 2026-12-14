@@ -1429,3 +1429,129 @@ rules:
         vec!["enabled", "apply-routes", "route-mode", "dns.listen"]
     );
 }
+
+#[test]
+fn decision_cache_lookup_for_generation_rejects_mismatched_generation() {
+    let cache = IpDecisionCache::default();
+    let now = Instant::now();
+    let ip = Ipv4Addr::new(93, 184, 216, 34);
+    let gen1 = cache.current_generation();
+    assert!(cache.record_if_generation(
+        ip,
+        PolicyTarget::ExitGroup("ai".to_owned()),
+        Some("example.com"),
+        Duration::from_secs(60),
+        now,
+        gen1,
+    ));
+
+    // Exact generation matches.
+    assert_eq!(
+        cache.lookup_and_touch_for_generation(ip, gen1, now),
+        Some(PolicyTarget::ExitGroup("ai".to_owned()))
+    );
+    // Stale or future expected_gen returns None without leaking cross-generation entries.
+    assert_eq!(cache.lookup_and_touch_for_generation(ip, gen1 + 1, now), None);
+
+    // After advancing generation and inserting a new entry, an old snapshot's expected_gen
+    // MUST NOT observe the newer generation's cache entry.
+    let (gen2, _) = cache.advance_generation_and_clear();
+    assert!(cache.record_if_generation(
+        ip,
+        PolicyTarget::ExitGroup("new_group".to_owned()),
+        Some("example.com"),
+        Duration::from_secs(60),
+        now,
+        gen2,
+    ));
+    assert_eq!(cache.lookup_and_touch_for_generation(ip, gen1, now), None);
+    assert_eq!(
+        cache.lookup_and_touch_for_generation(ip, gen2, now),
+        Some(PolicyTarget::ExitGroup("new_group".to_owned()))
+    );
+}
+
+#[test]
+fn hot_reload_reports_static_cidr_routes_restart_required_when_apply_routes_enabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.yaml");
+
+    let yaml_v1 = r#"
+enabled: true
+apply-routes: true
+route-mode: dynamic_32
+exits:
+  ai:
+    mode: auto
+    nodes:
+      - 10.144.0.20
+dns:
+  listen:
+    - 127.0.0.1:5353
+  domestic:
+    - 127.0.0.1:5301
+  overseas:
+    - 127.0.0.1:5302
+rules:
+  - IP-CIDR,198.51.100.0/24,ai,no-resolve
+  - MATCH,DIRECT
+"#;
+    std::fs::write(&cfg_path, yaml_v1).unwrap();
+    let cfg = CatProxyConfig::load_from_file(&cfg_path).unwrap();
+    let rt = CatProxyRuntime::from_config(cfg).unwrap();
+
+    // Unchanged static CIDRs -> no restart-required fields.
+    let summary_same = rt.reload_from_file().unwrap();
+    assert!(
+        summary_same.restart_required_fields.is_empty(),
+        "unchanged static CIDRs should not require restart: {:?}",
+        summary_same.restart_required_fields
+    );
+
+    // Changing static IPv4 CIDR rules while apply-routes is true -> reports static-cidr-routes.
+    let yaml_v2 = r#"
+enabled: true
+apply-routes: true
+route-mode: dynamic_32
+exits:
+  ai:
+    mode: auto
+    nodes:
+      - 10.144.0.20
+dns:
+  listen:
+    - 127.0.0.1:5353
+  domestic:
+    - 127.0.0.1:5301
+  overseas:
+    - 127.0.0.1:5302
+rules:
+  - IP-CIDR,198.51.100.0/24,ai,no-resolve
+  - IP-CIDR,203.0.113.0/24,ai,no-resolve
+  - MATCH,DIRECT
+"#;
+    std::fs::write(&cfg_path, yaml_v2).unwrap();
+    let summary_changed = rt.reload_from_file().unwrap();
+    assert_eq!(
+        summary_changed.restart_required_fields,
+        vec!["static-cidr-routes"]
+    );
+
+    // When apply-routes is false at both startup and reload, static CIDR changes do not require restart.
+    let cfg_no_routes_path = dir.path().join("config_no_routes.yaml");
+    std::fs::write(
+        &cfg_no_routes_path,
+        yaml_v1.replace("apply-routes: true", "apply-routes: false"),
+    )
+    .unwrap();
+    let rt_no_routes =
+        CatProxyRuntime::from_config(CatProxyConfig::load_from_file(&cfg_no_routes_path).unwrap())
+            .unwrap();
+    std::fs::write(
+        &cfg_no_routes_path,
+        yaml_v2.replace("apply-routes: true", "apply-routes: false"),
+    )
+    .unwrap();
+    let summary_no_routes = rt_no_routes.reload_from_file().unwrap();
+    assert!(summary_no_routes.restart_required_fields.is_empty());
+}

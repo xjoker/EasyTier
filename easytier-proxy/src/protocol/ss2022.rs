@@ -265,16 +265,22 @@ impl SessionCipher {
     }
 
     #[inline]
-    fn next_nonce(&mut self) -> Nonce {
+    fn next_nonce(&mut self) -> ProxyResult<Nonce> {
+        let current = self.nonce_counter;
+        self.nonce_counter = current.checked_add(1).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "ss2022 AEAD nonce exhausted",
+            )
+        })?;
         let mut nonce = [0u8; NONCE_LEN];
-        nonce[..8].copy_from_slice(&self.nonce_counter.to_le_bytes());
-        self.nonce_counter = self.nonce_counter.wrapping_add(1);
-        Nonce::assume_unique_for_key(nonce)
+        nonce[..8].copy_from_slice(&current.to_le_bytes());
+        Ok(Nonce::assume_unique_for_key(nonce))
     }
 
     #[inline]
     fn seal_in_place_separate_tag(&mut self, in_out: &mut [u8]) -> ProxyResult<[u8; TAG_LEN]> {
-        let nonce = self.next_nonce();
+        let nonce = self.next_nonce()?;
         let tag = self
             .key
             .seal_in_place_separate_tag(nonce, Aad::empty(), in_out)
@@ -301,7 +307,7 @@ impl SessionCipher {
 
     #[inline]
     fn decrypt_in_place_slice<'a>(&mut self, in_out: &'a mut [u8]) -> ProxyResult<&'a [u8]> {
-        let nonce = self.next_nonce();
+        let nonce = self.next_nonce()?;
         let plain = self
             .key
             .open_in_place(nonce, Aad::empty(), in_out)
@@ -1647,5 +1653,39 @@ mod tests {
             Ss2022Connector::from_base64(Ss2022Cipher::ChaCha20Poly1305, &format!("{k32}:{k32}")),
             Err(ProxyError::Config(_))
         ));
+    }
+
+    #[test]
+    fn ss2022_session_cipher_rejects_nonce_exhaustion_without_wrapping() {
+        let psk = [0x11u8; KEY_LEN];
+        let salt = [0x22u8; KEY_LEN];
+        let mut cipher = SessionCipher::new(Ss2022Cipher::Aes256Gcm, &psk, &salt);
+        cipher.nonce_counter = u64::MAX;
+
+        let mut buf = b"payload".to_vec();
+        let err = cipher.encrypt_in_place(&mut buf).unwrap_err();
+        match err {
+            ProxyError::Io(io_err) => {
+                assert_eq!(io_err.kind(), std::io::ErrorKind::InvalidData);
+                assert!(
+                    io_err.to_string().contains("ss2022 AEAD nonce exhausted"),
+                    "unexpected error message: {io_err}"
+                );
+            }
+            other => panic!("expected ProxyError::Io(InvalidData), got {other:?}"),
+        }
+        assert_eq!(
+            cipher.nonce_counter,
+            u64::MAX,
+            "nonce counter must never wrap to 0 on exhaustion"
+        );
+
+        let mut decrypt_buf = vec![0u8; TAG_LEN + 4];
+        let decrypt_err = cipher.decrypt_in_place(&mut decrypt_buf).unwrap_err();
+        assert!(matches!(
+            decrypt_err,
+            ProxyError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::InvalidData
+        ));
+        assert_eq!(cipher.nonce_counter, u64::MAX);
     }
 }

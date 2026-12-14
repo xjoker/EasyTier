@@ -1428,14 +1428,22 @@ where
             drop(tunnel);
             return Ok(None);
         };
-        let (peer_id, conn_id) = self
+        let Some((peer_id, conn_id)) = self
             .peer_manager
-            .add_client_tunnel_with_peer_id_hint(
+            .add_client_tunnel_with_budget(
                 tunnel,
                 PeerConnectionOrigin::Direct,
                 Some(dst_peer_id),
+                Some(budget.clone()),
+                Some(dst_peer_id),
             )
-            .await?;
+            .await?
+        else {
+            peer_slot_guard.release();
+            remaining_slots.close();
+            slot_guard.commit();
+            return Ok(None);
+        };
         peer_slot_guard.release();
         if (peer_id == dst_peer_id || self.options.testing)
             && peer_map.try_drop_excess_conn(peer_id, &conn_id, &budget)
@@ -2348,54 +2356,88 @@ mod tests {
             "final live connections must be exactly 1"
         );
 
-        // Part 2: Reset peer and run a real concurrent Manual + Direct admission race with target = 1.
-        peer_map.force_evict_peer(server_peer_id).await.unwrap();
-        assert_eq!(peer_manager.direct_conn_count(server_peer_id), 0);
+        // Part 2: Reset peer and run real concurrent unknown-peer Manual + Direct admission
+        // races with target = 1, continuously observing live_conns so transient overshoot (> 1)
+        // is impossible at EVERY instant.
+        for round in 0..8 {
+            peer_map.force_evict_peer(server_peer_id).await.unwrap();
+            assert_eq!(peer_manager.direct_conn_count(server_peer_id), 0);
 
-        let (c_manual2, s_manual2) = create_ring_tunnel_pair();
-        let (c_direct2, s_direct2) = create_ring_tunnel_pair();
-        let direct_slots = SlotBudget::new(target_conns);
-        let pm_for_manual = peer_manager.clone();
-        let manual_race = async move {
-            let (peer_id, conn_id) = pm_for_manual
-                .add_client_tunnel_with_peer_id_hint(c_manual2, PeerConnectionOrigin::Manual, None)
-                .await
-                .unwrap();
-            pm_for_manual.get_peer_map().try_drop_excess_conn(
-                peer_id,
-                &conn_id,
-                &PeerConnBudget::DirectClientSameProtocol {
+            let (c_manual2, s_manual2) = create_ring_tunnel_pair();
+            let (c_direct2, s_direct2) = create_ring_tunnel_pair();
+            let direct_slots = SlotBudget::new(target_conns);
+
+            let stop_observer = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let max_observed_live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let observer_pm = peer_manager.clone();
+            let observer_stop = stop_observer.clone();
+            let observer_max = max_observed_live.clone();
+            let observer = tokio::spawn(async move {
+                while !observer_stop.load(Ordering::Relaxed) {
+                    let live = observer_pm.direct_conn_count(server_peer_id);
+                    observer_max.fetch_max(live, Ordering::SeqCst);
+                    tokio::task::yield_now().await;
+                }
+                let live = observer_pm.direct_conn_count(server_peer_id);
+                observer_max.fetch_max(live, Ordering::SeqCst);
+            });
+
+            let pm_for_manual = peer_manager.clone();
+            let manual_race = async move {
+                let post_budget = PeerConnBudget::DirectClientSameProtocol {
                     target: target_conns,
-                },
+                };
+                if let Some((peer_id, conn_id)) = pm_for_manual
+                    .add_client_tunnel_with_budget(
+                        c_manual2,
+                        PeerConnectionOrigin::Manual,
+                        None,
+                        Some(post_budget.clone()),
+                        None,
+                    )
+                    .await
+                    .unwrap()
+                {
+                    pm_for_manual.get_peer_map().try_drop_excess_conn(
+                        peer_id,
+                        &conn_id,
+                        &post_budget,
+                    );
+                }
+            };
+            let direct_race = async {
+                let _ = data
+                    .admit(
+                        c_direct2,
+                        server_peer_id,
+                        &direct_slots,
+                        target_conns,
+                        1,
+                        false,
+                    )
+                    .await
+                    .unwrap();
+            };
+            let ((), (), _res_s_m2, _res_s_d2) = tokio::join!(
+                manual_race,
+                direct_race,
+                server_pm.add_tunnel_as_server(s_manual2),
+                server_pm.add_tunnel_as_server(s_direct2),
             );
-        };
-        let direct_race = async {
-            let _ = data
-                .admit(
-                    c_direct2,
-                    server_peer_id,
-                    &direct_slots,
-                    target_conns,
-                    1,
-                    false,
-                )
-                .await
-                .unwrap();
-        };
-        let ((), (), res_s_m2, res_s_d2) = tokio::join!(
-            manual_race,
-            direct_race,
-            server_pm.add_tunnel_as_server(s_manual2),
-            server_pm.add_tunnel_as_server(s_direct2),
-        );
-        res_s_m2.unwrap();
-        res_s_d2.unwrap();
+            stop_observer.store(true, Ordering::SeqCst);
+            observer.await.unwrap();
 
-        assert_eq!(
-            peer_manager.direct_conn_count(server_peer_id),
-            1,
-            "concurrent Manual + Direct race with target=1 must settle at exactly 1 live connection"
-        );
-        assert_eq!(peer_map.inflight_conn_reservations(server_peer_id), 0);
+            let max_live = max_observed_live.load(Ordering::SeqCst);
+            assert!(
+                max_live <= 1,
+                "round {round}: max_observed_live must never exceed target=1 (got {max_live})"
+            );
+            assert_eq!(
+                peer_manager.direct_conn_count(server_peer_id),
+                1,
+                "round {round}: concurrent Manual + Direct race with target=1 must settle at exactly 1 live connection"
+            );
+            assert_eq!(peer_map.inflight_conn_reservations(server_peer_id), 0);
+        }
     }
 }

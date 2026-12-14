@@ -5,17 +5,17 @@
  *
  * Pinned HEAD revision: d2df88dd
  * Modeled Rust source ranges:
- *   - easytier-core/src/peers/conn/peer_map.rs:58-122,164-242
+ *   - easytier-core/src/peers/conn/peer_map.rs:59-122,164-370
  *       (PeerConnBudget incl. DirectClientSameProtocol scoping, PeerConnSlotState,
  *        PeerConnSlotGuard RAII release, PeerMap::try_reserve_conn_slot,
- *        PeerMap::try_drop_excess_conn)
- *   - easytier-core/src/connectivity/manual/mod.rs:247-257,333-355,1219-1272,1468-1531
+ *        PeerMap::try_drop_excess_conn, PeerMap::add_new_peer_conn_with_budget)
+ *   - easytier-core/src/connectivity/manual/mod.rs:247-257,333-355,1219-1272,1468-1544
  *       (manual_post_admit_budget DirectClientSameProtocol scoping,
  *        missing_conns_for_url, reconnect_url ManualSlotBudget,
- *        admit_manual_tunnel try_reserve_conn_slot + try_drop_excess_conn)
- *   - easytier-core/src/connectivity/direct/mod.rs:680-693,1400-1449
+ *        admit_manual_tunnel try_reserve_conn_slot + pre-insert budget + try_drop_excess_conn)
+ *   - easytier-core/src/connectivity/direct/mod.rs:680-693,1400-1460
  *       (missing_slots & SlotBudget, DirectConnector::admit
- *        try_reserve_conn_slot + try_drop_excess_conn + SlotReservationGuard)
+ *        try_reserve_conn_slot + pre-insert budget + try_drop_excess_conn + SlotReservationGuard)
  *
  * Controls:
  *   - CrossConnector_pass.cfg            (HEAD d2df88dd: SharedBudget = TRUE via

@@ -10,15 +10,15 @@
  *
  * Pinned HEAD revision: d2df88dd
  * Modeled Rust source ranges:
- *   - easytier-core/src/cat_proxy/mod.rs:131-272
+ *   - easytier-core/src/cat_proxy/mod.rs:131-285
  *       (CatProxyRuntime, ArcSwap<CatProxySnapshot>, reload_from_file, resolve_ipv4)
- *   - easytier-core/src/cat_proxy/decision.rs:29-191
+ *   - easytier-core/src/cat_proxy/decision.rs:29-220
  *       (IpDecisionCache current_generation / advance_generation_and_clear /
- *        record_if_generation / lookup_and_touch)
+ *        record_if_generation / lookup_and_touch_for_generation)
  *   - easytier-core/src/cat_proxy/dns.rs:50-226
  *       (SplitDnsHandler in-flight DNS resolution with generation-fenced cache writes)
- *   - easytier-core/src/peers/peer_manager.rs:3009-3108
- *       (select_priority_exit_peer, fail_action: reject | default)
+ *   - easytier-core/src/peers/peer_manager.rs:3061-3180
+ *       (select_priority_exit_peer, select_usable_auto_exit_peer, fail_action: reject | default)
  *
  * Historical / mutation controls:
  *   - CatProxyReload_pass.cfg                 (generation fencing + no unusable fallback -> MUST PASS)

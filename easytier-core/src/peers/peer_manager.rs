@@ -385,6 +385,26 @@ pub(crate) async fn add_new_peer_conn(
     local_secure_mode: bool,
     peer_conn: PeerConn,
 ) -> Result<PeerId, Error> {
+    let admitted = add_new_peer_conn_with_budget(
+        peer_map,
+        local_identity,
+        local_secure_mode,
+        peer_conn,
+        None,
+        None,
+    )
+    .await?;
+    Ok(admitted.expect("unbounded peer conn admission always admits"))
+}
+
+pub(crate) async fn add_new_peer_conn_with_budget(
+    peer_map: &PeerMap,
+    local_identity: &NetworkIdentity,
+    local_secure_mode: bool,
+    peer_conn: PeerConn,
+    budget: Option<&crate::peers::conn::peer_map::PeerConnBudget>,
+    reserved_peer_id: Option<PeerId>,
+) -> Result<Option<PeerId>, Error> {
     let peer_identity = peer_conn.get_network_identity();
     let conn_info = peer_conn.get_conn_info();
     let peer_secure_mode = !conn_info.noise_remote_static_pubkey.is_empty();
@@ -414,8 +434,10 @@ pub(crate) async fn add_new_peer_conn(
         ));
     }
     let peer_id = peer_conn.get_peer_id();
-    peer_map.add_new_peer_conn(peer_conn).await?;
-    Ok(peer_id)
+    let admitted = peer_map
+        .add_new_peer_conn_with_budget(peer_conn, budget, reserved_peer_id)
+        .await?;
+    Ok(admitted.then_some(peer_id))
 }
 
 pub(crate) async fn close_untrusted_credential_peers<F>(
@@ -1699,6 +1721,19 @@ impl PeerManagerCore {
             .await
     }
 
+    pub(crate) async fn add_client_tunnel_with_budget(
+        &self,
+        tunnel: Box<dyn Tunnel>,
+        origin: PeerConnectionOrigin,
+        peer_id_hint: Option<PeerId>,
+        budget: Option<crate::peers::conn::peer_map::PeerConnBudget>,
+        reserved_peer_id: Option<PeerId>,
+    ) -> Result<Option<(PeerId, PeerConnId)>, Error> {
+        self.peer_connection_admission
+            .add_client_tunnel_with_budget(tunnel, origin, peer_id_hint, budget, reserved_peer_id)
+            .await
+    }
+
     pub(crate) async fn add_attached_ring_client_tunnel(
         &self,
         tunnel: Box<dyn Tunnel>,
@@ -2120,9 +2155,25 @@ impl PeerConnectionAdmission {
         origin: PeerConnectionOrigin,
         peer_id_hint: Option<PeerId>,
     ) -> Result<(PeerId, PeerConnId), Error> {
+        let admitted = crate::foundation::time::timeout(
+            ADMISSION_TIMEOUT,
+            self.admit_client(tunnel, origin, peer_id_hint, None, None),
+        )
+        .await??;
+        Ok(admitted.expect("unbounded client tunnel admission always admits"))
+    }
+
+    pub async fn add_client_tunnel_with_budget(
+        &self,
+        tunnel: Box<dyn Tunnel>,
+        origin: PeerConnectionOrigin,
+        peer_id_hint: Option<PeerId>,
+        budget: Option<crate::peers::conn::peer_map::PeerConnBudget>,
+        reserved_peer_id: Option<PeerId>,
+    ) -> Result<Option<(PeerId, PeerConnId)>, Error> {
         crate::foundation::time::timeout(
             ADMISSION_TIMEOUT,
-            self.admit_client(tunnel, origin, peer_id_hint),
+            self.admit_client(tunnel, origin, peer_id_hint, budget, reserved_peer_id),
         )
         .await?
     }
@@ -2132,7 +2183,9 @@ impl PeerConnectionAdmission {
         tunnel: Box<dyn Tunnel>,
         origin: PeerConnectionOrigin,
         peer_id_hint: Option<PeerId>,
-    ) -> Result<(PeerId, PeerConnId), Error> {
+        budget: Option<crate::peers::conn::peer_map::PeerConnBudget>,
+        reserved_peer_id: Option<PeerId>,
+    ) -> Result<Option<(PeerId, PeerConnId)>, Error> {
         let mut peer = PeerConn::new_with_peer_id_hint_and_origin(
             self.my_peer_id,
             self.context.clone(),
@@ -2159,18 +2212,30 @@ impl PeerConnectionAdmission {
                 .as_ref()
                 .map(|cfg| cfg.enabled)
                 .unwrap_or(false);
-            let peer_id = add_new_peer_conn(
+            let Some(peer_id) = add_new_peer_conn_with_budget(
                 self.peers.as_ref(),
                 &local_identity,
                 local_secure_mode,
                 peer,
+                budget.as_ref(),
+                reserved_peer_id,
             )
-            .await?;
+            .await?
+            else {
+                return Ok(None);
+            };
             self.recent_traffic.clear(peer_id);
         } else {
-            self.foreign_network_client.add_new_peer_conn(peer).await?;
+            let admitted = self
+                .foreign_network_client
+                .get_peer_map()
+                .add_new_peer_conn_with_budget(peer, budget.as_ref(), reserved_peer_id)
+                .await?;
+            if !admitted {
+                return Ok(None);
+            }
         }
-        Ok((peer_id, conn_id))
+        Ok(Some((peer_id, conn_id)))
     }
 
     #[tracing::instrument(ret, skip(self, tunnel))]
@@ -3013,6 +3078,20 @@ impl PeerOutboundPacketRouter {
             .map(|c| c.peer_id)
     }
 
+    pub(crate) fn select_usable_auto_exit_peer(
+        candidates: &[ExitCandidate],
+        flow_key: Option<crate::packet::FlowKey>,
+        bindings: &mut ExitFlowBindings,
+        now: std::time::Instant,
+    ) -> Option<PeerId> {
+        let usable_candidates: Vec<ExitCandidate> =
+            candidates.iter().filter(|c| !c.unusable).cloned().collect();
+        if usable_candidates.is_empty() {
+            return None;
+        }
+        select_sticky_exit_peer(&usable_candidates, flow_key, bindings, now)
+    }
+
     async fn select_best_exit_peer(
         &self,
         candidate_peers: Vec<PeerId>,
@@ -3041,15 +3120,21 @@ impl PeerOutboundPacketRouter {
                 candidate_peers.push(peer_id);
             }
         }
+        if candidate_peers.is_empty() {
+            return None;
+        }
+        let candidates = self.build_exit_candidates(candidate_peers).await;
         match mode {
             crate::cat_proxy::config::ExitSelectionMode::Auto => {
-                self.select_best_exit_peer(candidate_peers, flow_key).await
+                let mut bindings = self.exit_flow_bindings.lock();
+                Self::select_usable_auto_exit_peer(
+                    &candidates,
+                    flow_key,
+                    &mut bindings,
+                    std::time::Instant::now(),
+                )
             }
             crate::cat_proxy::config::ExitSelectionMode::Priority => {
-                if candidate_peers.is_empty() {
-                    return None;
-                }
-                let candidates = self.build_exit_candidates(candidate_peers).await;
                 Self::select_priority_exit_peer(&candidates)
             }
         }
@@ -6207,5 +6292,77 @@ rules:
         );
 
         core.clear_resources().await;
+    }
+
+    #[test]
+    fn cat_proxy_auto_and_default_exit_never_select_unusable_candidates() {
+        let now = std::time::Instant::now();
+        let mut bindings = ExitFlowBindings::default();
+        let flow = Some(crate::packet::FlowKey {
+            src: std::net::SocketAddr::new(
+                std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+                12345,
+            ),
+            dst: std::net::SocketAddr::new(
+                std::net::IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+                443,
+            ),
+            protocol: 6,
+        });
+
+        // When one candidate is usable and one is unusable, Auto selects the usable one.
+        let mixed = vec![
+            ExitCandidate {
+                peer_id: 101,
+                cost: 10,
+                path_len: 1,
+                unusable: true,
+            },
+            ExitCandidate {
+                peer_id: 102,
+                cost: 50,
+                path_len: 1,
+                unusable: false,
+            },
+        ];
+        assert_eq!(
+            PeerOutboundPacketRouter::select_usable_auto_exit_peer(
+                &mixed,
+                flow,
+                &mut bindings,
+                now,
+            ),
+            Some(102)
+        );
+
+        // When ALL candidates become unusable (even with an existing sticky binding to 102),
+        // Auto / default-exit MUST return None instead of routing to an unusable peer.
+        let all_unusable = vec![
+            ExitCandidate {
+                peer_id: 101,
+                cost: 10,
+                path_len: 1,
+                unusable: true,
+            },
+            ExitCandidate {
+                peer_id: 102,
+                cost: 50,
+                path_len: 1,
+                unusable: true,
+            },
+        ];
+        assert_eq!(
+            PeerOutboundPacketRouter::select_usable_auto_exit_peer(
+                &all_unusable,
+                flow,
+                &mut bindings,
+                now,
+            ),
+            None
+        );
+        assert_eq!(
+            PeerOutboundPacketRouter::select_priority_exit_peer(&all_unusable),
+            None
+        );
     }
 }

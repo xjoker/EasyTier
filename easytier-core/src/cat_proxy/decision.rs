@@ -178,8 +178,36 @@ impl IpDecisionCache {
     /// Look up an active decision and refresh `last_flow_active_at` so long-lived flows stay alive.
     pub fn lookup_and_touch(&self, ip: Ipv4Addr, now: Instant) -> Option<PolicyTarget> {
         let mut map = self.entries.write();
+        Self::lookup_and_touch_locked(&mut map, ip, now, self.route_grace, self.flow_idle_timeout)
+    }
+
+    /// Look up an active decision and refresh `last_flow_active_at` ONLY if
+    /// `current_generation() == expected_gen`.
+    ///
+    /// Prevents a reader holding an older `CatProxySnapshot` from combining that snapshot with
+    /// cache entries populated under a newer reload generation.
+    pub fn lookup_and_touch_for_generation(
+        &self,
+        ip: Ipv4Addr,
+        expected_gen: u64,
+        now: Instant,
+    ) -> Option<PolicyTarget> {
+        let mut map = self.entries.write();
+        if self.generation.load(Ordering::Acquire) != expected_gen {
+            return None;
+        }
+        Self::lookup_and_touch_locked(&mut map, ip, now, self.route_grace, self.flow_idle_timeout)
+    }
+
+    fn lookup_and_touch_locked(
+        map: &mut HashMap<Ipv4Addr, IpDecisionEntry>,
+        ip: Ipv4Addr,
+        now: Instant,
+        route_grace: Duration,
+        flow_idle_timeout: Duration,
+    ) -> Option<PolicyTarget> {
         let entry = map.get_mut(&ip)?;
-        if entry.is_alive(now, self.route_grace, self.flow_idle_timeout) {
+        if entry.is_alive(now, route_grace, flow_idle_timeout) {
             entry.last_flow_active_at = now;
             Some(entry.target.clone())
         } else {

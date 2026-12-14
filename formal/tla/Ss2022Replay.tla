@@ -13,8 +13,8 @@
  *       (MAX_CHUNK_LEN = 0x3FFF)
  *   - easytier-proxy/src/protocol/ss2022.rs:128-200
  *       (derive_session_subkey, derive_identity_subkey, EIH block encrypt/decrypt)
- *   - easytier-proxy/src/protocol/ss2022.rs:231-315
- *       (salt replay window & AEAD 12-byte LE nonce counter)
+ *   - easytier-proxy/src/protocol/ss2022.rs:231-325
+ *       (salt replay window & checked AEAD 12-byte LE nonce counter exhaustion guard)
  *
  * Historical / mutation controls:
  *   - Ss2022Replay_pass.cfg            (replay filter + nonce wrap guard -> MUST PASS)

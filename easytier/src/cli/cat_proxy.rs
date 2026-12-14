@@ -18,15 +18,15 @@ pub(crate) enum CatProxyCommand {
         /// Domain name or IPv4/IPv6 address to explain.
         target: String,
     },
-    /// Validate an optional cat-proxy YAML config and send SIGHUP to running easytier-core process(es)
+    /// Validate an optional cat-proxy YAML config and send SIGHUP to a running easytier-core process
     /// for zero-downtime hot reload.
     Reload {
         /// Optional path to the cat-proxy YAML configuration file to validate before sending SIGHUP.
         #[arg(long)]
         config: Option<PathBuf>,
-        /// Target easytier-core PID to signal with SIGHUP (auto-discovered via pgrep if omitted).
+        /// Target easytier-core PID to signal with SIGHUP.
         #[arg(long)]
-        pid: Option<u32>,
+        pid: u32,
     },
 }
 
@@ -107,59 +107,27 @@ impl CatProxyCommand {
 }
 
 #[cfg(unix)]
-fn send_sighup_reload(pid: Option<u32>) -> anyhow::Result<()> {
-    let pids = match pid {
-        Some(0) => return Err(anyhow!("--pid must be a positive process ID (>= 1)")),
-        Some(p) => vec![p],
-        None => {
-            let output = std::process::Command::new("pgrep")
-                .args(["-x", "easytier-core"])
-                .output()
-                .map_err(|e| {
-                    anyhow!(
-                        "failed to run `pgrep -x easytier-core` ({e}); pass `--pid <pid>` or run `kill -HUP <pid>` directly"
-                    )
-                })?;
-            if !output.status.success() {
-                return Err(anyhow!(
-                    "no running `easytier-core` process found; pass `--pid <pid>` or run `kill -HUP <pid>`"
-                ));
-            }
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let parsed: Vec<u32> = stdout
-                .lines()
-                .filter_map(|line| line.trim().parse::<u32>().ok())
-                .filter(|&p| p > 0)
-                .collect();
-            if parsed.is_empty() {
-                return Err(anyhow!(
-                    "no running `easytier-core` PIDs parsed; pass `--pid <pid>` or run `kill -HUP <pid>`"
-                ));
-            }
-            parsed
-        }
-    };
-
-    for target_pid in pids {
-        let status = std::process::Command::new("kill")
-            .args(["-HUP", &target_pid.to_string()])
-            .status()
-            .map_err(|e| anyhow!("failed to execute `kill -HUP {target_pid}`: {e}"))?;
-        if !status.success() {
-            return Err(anyhow!(
-                "`kill -HUP {target_pid}` failed with exit status {status}"
-            ));
-        }
-        println!(
-            "Sent SIGHUP to easytier-core (pid={target_pid}); check easytier-core logs for hot-reload summary."
-        );
+fn send_sighup_reload(pid: u32) -> anyhow::Result<()> {
+    if pid == 0 {
+        return Err(anyhow!("--pid must be a positive process ID (>= 1)"));
     }
+
+    let status = std::process::Command::new("kill")
+        .args(["-HUP", &pid.to_string()])
+        .status()
+        .map_err(|e| anyhow!("failed to execute `kill -HUP {pid}`: {e}"))?;
+    if !status.success() {
+        return Err(anyhow!("`kill -HUP {pid}` failed with exit status {status}"));
+    }
+    println!(
+        "Sent SIGHUP to easytier-core (pid={pid}); check easytier-core logs for hot-reload summary."
+    );
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn send_sighup_reload(pid: Option<u32>) -> anyhow::Result<()> {
-    if pid == Some(0) {
+fn send_sighup_reload(pid: u32) -> anyhow::Result<()> {
+    if pid == 0 {
         return Err(anyhow!("--pid must be a positive process ID (>= 1)"));
     }
     Err(anyhow!(
@@ -169,13 +137,21 @@ fn send_sighup_reload(pid: Option<u32>) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
+
     use super::*;
+
+    #[derive(Debug, Parser)]
+    struct TestCli {
+        #[command(subcommand)]
+        cmd: CatProxyCommand,
+    }
 
     #[test]
     fn reload_rejects_pid_zero() {
         let err = CatProxyCommand::Reload {
             config: None,
-            pid: Some(0),
+            pid: 0,
         }
         .run()
         .unwrap_err();
@@ -184,5 +160,23 @@ mod tests {
                 .contains("--pid must be a positive process ID (>= 1)"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn reload_requires_explicit_pid_flag() {
+        let err = TestCli::try_parse_from(["cat-proxy", "reload"]).unwrap_err();
+        assert!(
+            err.to_string().contains("--pid"),
+            "expected missing --pid error, got: {err}"
+        );
+
+        let parsed = TestCli::try_parse_from(["cat-proxy", "reload", "--pid", "4242"]).unwrap();
+        match parsed.cmd {
+            CatProxyCommand::Reload { config, pid } => {
+                assert!(config.is_none());
+                assert_eq!(pid, 4242);
+            }
+            other => panic!("expected Reload, got {other:?}"),
+        }
     }
 }

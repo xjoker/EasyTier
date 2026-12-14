@@ -1480,12 +1480,12 @@ async fn admit_manual_tunnel<H: ManualConnectorHost + ?Sized>(
         drop(tunnel);
         return Ok(None);
     }
-    let peer_slot_guard = if let Some((known_map, known_peer_id)) =
+    let (peer_slot_guard, reserved_peer_id) = if let Some((known_map, known_peer_id)) =
         known_peer_map_and_id_for_url(peer_manager, normalized_url)
     {
         let pre_budget = manual_pre_admit_budget(host, normalized_url);
         match known_map.try_reserve_conn_slot(known_peer_id, &pre_budget) {
-            Some(guard) => Some(guard),
+            Some(guard) => (Some(guard), Some(known_peer_id)),
             None => {
                 remaining_slots.close();
                 drop(tunnel);
@@ -1493,7 +1493,7 @@ async fn admit_manual_tunnel<H: ManualConnectorHost + ?Sized>(
             }
         }
     } else {
-        None
+        (None, None)
     };
     let Some(mut slot_guard) = ManualSlotReservationGuard::try_claim(Arc::clone(remaining_slots))
     else {
@@ -1501,15 +1501,29 @@ async fn admit_manual_tunnel<H: ManualConnectorHost + ?Sized>(
         drop(tunnel);
         return Ok(None);
     };
+    let post_budget = manual_post_admit_budget(host, normalized_url);
+    let post_budget_for_admit = post_budget.clone();
     let peer_manager_for_handshake = peer_manager.clone();
-    let (peer_id, conn_id) =
+    let Some((peer_id, conn_id)) =
         with_timeout_budget("handshake", started_at, connect_timeout, async move {
             peer_manager_for_handshake
-                .add_client_tunnel_with_peer_id_hint(tunnel, PeerConnectionOrigin::Manual, None)
+                .add_client_tunnel_with_budget(
+                    tunnel,
+                    PeerConnectionOrigin::Manual,
+                    None,
+                    Some(post_budget_for_admit),
+                    reserved_peer_id,
+                )
                 .await
                 .map_err(anyhow::Error::from)
         })
-        .await?;
+        .await?
+    else {
+        drop(peer_slot_guard);
+        remaining_slots.close();
+        slot_guard.commit();
+        return Ok(None);
+    };
     drop(peer_slot_guard);
     let target_map = {
         let local_map = peer_manager.get_peer_map();
@@ -1519,7 +1533,6 @@ async fn admit_manual_tunnel<H: ManualConnectorHost + ?Sized>(
             peer_manager.get_foreign_network_client().get_peer_map()
         }
     };
-    let post_budget = manual_post_admit_budget(host, normalized_url);
     if target_map.try_drop_excess_conn(peer_id, &conn_id, &post_budget) {
         remaining_slots.close();
         slot_guard.commit();

@@ -13,7 +13,7 @@
 #
 # Zero-downtime hot reload (validates & compiles before atomic swap; keeps active rules on error):
 #   kill -HUP <easytier-core-pid>
-#   easytier-cli cat-proxy reload --config /etc/easytier/cat-proxy/config.yaml
+#   easytier-cli cat-proxy reload --pid <easytier-core-pid> --config /etc/easytier/cat-proxy/config.yaml
 
 # Master switch for cat_proxy (true | false).
 enabled: true
