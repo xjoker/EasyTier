@@ -68,12 +68,6 @@ impl PeerMap {
         }
     }
 
-    async fn add_new_peer(&self, peer: Peer) {
-        let peer_id = peer.peer_node_id;
-        self.peer_map.insert(peer_id, Arc::new(peer));
-        self.context.issue_event(PeerEvent::PeerAdded(peer_id));
-    }
-
     pub async fn add_new_peer_conn(&self, mut peer_conn: PeerConn) -> Result<(), Error> {
         if let Some(slots) = self.context.send_queue_slots() {
             peer_conn.set_network_queue_slots(slots);
@@ -84,14 +78,28 @@ impl PeerMap {
         let _ = self.maintain_alive_client_urls(&peer_conn);
         let peer_id = peer_conn.get_peer_id();
         self.register_conn_abort_handle(peer_id, &peer_conn);
-        let no_entry = self.peer_map.get(&peer_id).is_none();
-        if no_entry {
-            let new_peer = Peer::new(peer_id, self.packet_send.clone(), self.context.clone());
-            new_peer.add_peer_conn(peer_conn).await?;
-            self.add_new_peer(new_peer).await;
-        } else {
-            let peer = self.peer_map.get(&peer_id).unwrap().clone();
-            peer.add_peer_conn(peer_conn).await?;
+        let (peer, is_creator) = match self.peer_map.entry(peer_id) {
+            dashmap::mapref::entry::Entry::Occupied(entry) => (entry.get().clone(), false),
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                let peer = Arc::new(Peer::new(
+                    peer_id,
+                    self.packet_send.clone(),
+                    self.context.clone(),
+                ));
+                entry.insert(peer.clone());
+                (peer, true)
+            }
+        };
+        if let Err(err) = peer.add_peer_conn(peer_conn).await {
+            if !peer.has_live_conns() {
+                self.peer_map.remove_if(&peer_id, |_, current| {
+                    Arc::ptr_eq(current, &peer) && !current.has_live_conns()
+                });
+            }
+            return Err(err);
+        }
+        if is_creator {
+            self.context.issue_event(PeerEvent::PeerAdded(peer_id));
         }
         Ok(())
     }
@@ -140,6 +148,13 @@ impl PeerMap {
 
     pub fn is_client_url_alive(&self, url: &url::Url) -> bool {
         self.alive_client_urls.lock().contains_key(url)
+    }
+
+    pub fn client_url_conn_count(&self, url: &url::Url) -> usize {
+        self.alive_client_urls
+            .lock()
+            .get(url)
+            .map_or(0, HashSet::len)
     }
 
     pub fn peer_id_for_client_url(&self, url: &url::Url) -> Option<PeerId> {
@@ -733,5 +748,49 @@ mod tests {
     #[test]
     fn sub_millisecond_lan_latency_is_still_reported() {
         assert_eq!(min_measured_latency_us([400]), Some(400));
+    }
+
+    #[tokio::test]
+    async fn concurrent_first_admission_preserves_both_connections() {
+        let context: ArcPeerContext = Arc::new(NoopPeerContext::default());
+        let (sender, _receiver) = create_packet_recv_chan();
+        let peers = Arc::new(PeerMap::new(sender, context.clone(), 1));
+        let sessions = Arc::new(PeerSessionStore::new());
+        let (remote_sender, _remote_receiver) = create_packet_recv_chan();
+
+        let mut clients = Vec::new();
+        let mut servers = Vec::new();
+        for _ in 0..2 {
+            let (left, right) = create_ring_tunnel_pair();
+            let mut client = PeerConn::new(1, context.clone(), left, sessions.clone());
+            let mut server = PeerConn::new(2, context.clone(), right, sessions.clone());
+            let (left_res, right_res) = tokio::join!(
+                client.do_handshake_as_client(),
+                server.do_handshake_as_server_ext(|_, _| Ok(())),
+            );
+            left_res.unwrap();
+            right_res.unwrap();
+            server.start_recv_loop(remote_sender.clone()).await;
+            clients.push(client);
+            servers.push(server);
+        }
+
+        let mut iter = clients.into_iter();
+        let conn_a = iter.next().unwrap();
+        let conn_b = iter.next().unwrap();
+        let (res_a, res_b) = tokio::join!(
+            peers.add_new_peer_conn(conn_a),
+            peers.add_new_peer_conn(conn_b),
+        );
+        res_a.unwrap();
+        res_b.unwrap();
+
+        let conns = peers.list_peer_conns(2).await.unwrap();
+        assert_eq!(
+            conns.len(),
+            2,
+            "concurrent first admission must preserve both connections"
+        );
+        drop(servers);
     }
 }

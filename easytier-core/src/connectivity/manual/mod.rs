@@ -40,7 +40,7 @@ use crate::{
 const MANUAL_PREFLIGHT_DEFAULT_PORT: u16 = 1000;
 const MAX_MANUAL_ENDPOINT_HOPS: usize = 16;
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(60);
-const DEFAULT_PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_MANUAL_ZONE_PROXY_CONNS: usize = 8;
 
 fn parse_proxy_connect_timeout_secs(raw: Option<&str>) -> Duration {
@@ -63,11 +63,11 @@ fn is_manual_endpoint_scheme(scheme: &str) -> bool {
 }
 
 /// Returns `true` when `url` targets an outbound proxy or stealth protocol
-/// (`ss2022://`, `vless://`, or any URL carrying `?proxy=<profile>`) that must
-/// be dispatched through `ManualConnectorHost::connect_external_tunnel` before
-/// local DNS resolution.
+/// (`ss://`, `ss2022://`, `vless://`, or any URL carrying `?proxy=<profile>`)
+/// that must be dispatched through `ManualConnectorHost::connect_external_tunnel`
+/// before local DNS resolution.
 pub fn is_external_proxy_url(url: &Url) -> bool {
-    matches!(url.scheme(), "ss2022" | "vless")
+    matches!(url.scheme(), "ss" | "ss2022" | "vless")
         || url.query_pairs().any(|(k, v)| k == "proxy" && !v.is_empty())
 }
 
@@ -99,6 +99,36 @@ fn desired_conns_for_url<H: ManualConnectorHost + ?Sized>(host: &H, url: &Url) -
     desired_conns_for_url_with_tcp_target(host, url, super::direct::configured_tcp_conns())
 }
 
+fn live_conn_count_in_peer_map(
+    peer_map: &crate::peers::conn::peer_map::PeerMap,
+    url: &Url,
+) -> Option<usize> {
+    let peer_id = peer_map.peer_id_for_client_url(url)?;
+    let peer = peer_map.get_peer_by_id(peer_id)?;
+    let count = if zone_proxy_target_zone(url).is_some() {
+        peer.direct_conn_count()
+    } else if url.scheme() == "tcp" {
+        peer.direct_tcp_conn_count()
+    } else {
+        peer.direct_conn_count()
+    };
+    Some(count)
+}
+
+fn live_conn_count_for_url(peer_manager: &PeerManagerCore, url: &Url) -> usize {
+    let local_map = peer_manager.get_peer_map();
+    if let Some(count) = live_conn_count_in_peer_map(&local_map, url) {
+        return count;
+    }
+    let foreign_map = peer_manager.get_foreign_network_client().get_peer_map();
+    if let Some(count) = live_conn_count_in_peer_map(&foreign_map, url) {
+        return count;
+    }
+    local_map
+        .client_url_conn_count(url)
+        .max(foreign_map.client_url_conn_count(url))
+}
+
 fn missing_conns_for_url<H: ManualConnectorHost + ?Sized>(
     peer_manager: &PeerManagerCore,
     host: &H,
@@ -108,17 +138,7 @@ fn missing_conns_for_url<H: ManualConnectorHost + ?Sized>(
     if desired <= 1 {
         return 1;
     }
-    let current = peer_manager
-        .get_peer_map()
-        .peer_id_for_client_url(url)
-        .map(|peer_id| {
-            if zone_proxy_target_zone(url).is_some() {
-                peer_manager.direct_conn_count(peer_id)
-            } else {
-                peer_manager.direct_tcp_conn_count(peer_id)
-            }
-        })
-        .unwrap_or(0);
+    let current = live_conn_count_for_url(peer_manager, url);
     desired.saturating_sub(current).max(1)
 }
 
@@ -126,7 +146,7 @@ fn missing_conns_for_url<H: ManualConnectorHost + ?Sized>(
 pub fn validate_manual_url(url: &Url) -> anyhow::Result<()> {
     if ManualTransport::from_url(url).is_ok()
         || is_manual_endpoint_scheme(url.scheme())
-        || matches!(url.scheme(), "ss2022" | "vless")
+        || matches!(url.scheme(), "ss" | "ss2022" | "vless")
     {
         Ok(())
     } else {
@@ -835,14 +855,7 @@ fn client_url_is_alive<H: ManualConnectorHost + ?Sized>(
     }
     let desired = desired_conns_for_url(host, url);
     if desired > 1 {
-        if let Some(peer_id) = peer_manager.get_peer_map().peer_id_for_client_url(url) {
-            if zone_proxy_target_zone(url).is_some() {
-                return peer_manager.direct_conn_count(peer_id) >= desired;
-            }
-            if url.scheme() == "tcp" {
-                return peer_manager.direct_tcp_conn_count(peer_id) >= desired;
-            }
-        }
+        return live_conn_count_for_url(peer_manager, url) >= desired;
     }
     true
 }
@@ -2232,5 +2245,17 @@ mod tests {
         assert_eq!(desired_conns_for_url_with_tcp_target(&host, &zone_hk_url, 3), 4);
         assert_eq!(desired_conns_for_url_with_tcp_target(&host, &zone_hk_url, 6), 6);
         assert_eq!(desired_conns_for_url_with_tcp_target(&host, &zone_hk_url, 12), 8);
+    }
+
+    #[test]
+    fn direct_ss_manual_url_is_validated_and_classified_as_external_proxy() {
+        let ss_url: Url = "ss://aes-256-gcm:test-pass@198.51.100.20:8388".parse().unwrap();
+        assert!(validate_manual_url(&ss_url).is_ok());
+        assert!(is_external_proxy_url(&ss_url));
+        assert_eq!(
+            ManualTransport::from_url(&ss_url).unwrap(),
+            ManualTransport::Tcp(TcpSocketPurpose::ManualConnect)
+        );
+        assert_eq!(DEFAULT_PROXY_CONNECT_TIMEOUT, Duration::from_secs(15));
     }
 }

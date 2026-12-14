@@ -1,7 +1,10 @@
 use std::{
     collections::HashSet,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -82,9 +85,20 @@ fn peer_needs_direct_conns(
     peer_id: PeerId,
     target_conns: usize,
     tcp_target: usize,
+    is_zone_proxied: bool,
 ) -> bool {
-    peer_manager.direct_conn_count(peer_id) < target_conns
-        || (tcp_target > 1 && peer_manager.direct_tcp_conn_count(peer_id) < tcp_target)
+    if is_zone_proxied {
+        peer_manager.direct_conn_count(peer_id) < target_conns
+    } else {
+        peer_manager.direct_conn_count(peer_id) < target_conns
+            || (tcp_target > 1 && peer_manager.direct_tcp_conn_count(peer_id) < tcp_target)
+    }
+}
+
+fn try_claim_slot(remaining_slots: &AtomicUsize) -> bool {
+    remaining_slots
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+        .is_ok()
 }
 
 const DIRECT_CONNECTOR_BLACKLIST_TIMEOUT: Duration = Duration::from_secs(300);
@@ -400,12 +414,16 @@ where
                         policy.disable_p2p,
                         policy.need_p2p,
                     ) && data.peer_manager.has_recent_traffic(route.peer_id, now)));
+                let tcp_target = configured_tcp_conns();
                 let target_conns = if zone_proxy_allowed {
-                    direct_zone_proxy_target_conns(data.host.as_ref(), remote_zone.as_deref())
+                    direct_zone_proxy_target_conns_with_tcp_target(
+                        data.host.as_ref(),
+                        remote_zone.as_deref(),
+                        tcp_target,
+                    )
                 } else {
                     1
                 };
-                let tcp_target = configured_tcp_conns();
                 route.peer_id != my_peer_id
                     && !data.peer_manager.is_auto_p2p_refused_by_peer(route.peer_id)
                     && (static_allowed || dynamic_allowed || zone_proxy_allowed)
@@ -414,6 +432,7 @@ where
                         route.peer_id,
                         target_conns,
                         tcp_target,
+                        zone_proxy_allowed,
                     )
                     && !data.peer_blacklist.contains(&route.peer_id)
             })
@@ -482,15 +501,25 @@ where
                 Err(error) => return Err(error.into()),
             };
 
-            let target_conns =
-                direct_zone_proxy_target_conns(self.host.as_ref(), proxy_zone.as_deref());
+            let is_zone_proxied = proxy_zone.is_some();
+            let tcp_target = configured_tcp_conns();
+            let target_conns = direct_zone_proxy_target_conns_with_tcp_target(
+                self.host.as_ref(),
+                proxy_zone.as_deref(),
+                tcp_target,
+            );
             tracing::info!(?ip_list, dst_peer_id, ?proxy_zone, target_conns, "got direct-connect IP list");
             let result = self
                 .try_direct_connect_with_ip_list_for_zone(dst_peer_id, ip_list, proxy_zone.as_deref())
                 .await;
             tracing::info!(?result, dst_peer_id, "direct-connect attempt returned");
-            let tcp_target = configured_tcp_conns();
-            if !peer_needs_direct_conns(&self.peer_manager, dst_peer_id, target_conns, tcp_target) {
+            if !peer_needs_direct_conns(
+                &self.peer_manager,
+                dst_peer_id,
+                target_conns,
+                tcp_target,
+                is_zone_proxied,
+            ) {
                 return Ok(());
             }
         }
@@ -550,13 +579,20 @@ where
             .map(Ipv4Addr::from)
             .collect();
 
-        let target_conns = direct_zone_proxy_target_conns(self.host.as_ref(), proxy_zone);
+        let is_zone_proxied = proxy_zone.is_some();
         let tcp_target = configured_tcp_conns();
+        let target_conns = direct_zone_proxy_target_conns_with_tcp_target(
+            self.host.as_ref(),
+            proxy_zone,
+            tcp_target,
+        );
+        let mut last_error: Option<anyhow::Error> = None;
 
         while !available_listeners.is_empty() {
             let need_any = self.peer_manager.direct_conn_count(dst_peer_id) < target_conns;
-            let need_tcp =
-                tcp_target > 1 && self.peer_manager.direct_tcp_conn_count(dst_peer_id) < tcp_target;
+            let need_tcp = !is_zone_proxied
+                && tcp_target > 1
+                && self.peer_manager.direct_tcp_conn_count(dst_peer_id) < tcp_target;
             if !need_any && !need_tcp {
                 return Ok(());
             }
@@ -572,6 +608,22 @@ where
                 }
                 continue;
             }
+            let is_multi_tcp_scheme = !is_zone_proxied && tcp_target > 1 && current_scheme == "tcp";
+            let missing_slots = if is_multi_tcp_scheme {
+                tcp_target
+                    .saturating_sub(self.peer_manager.direct_tcp_conn_count(dst_peer_id))
+                    .max(
+                        target_conns
+                            .saturating_sub(self.peer_manager.direct_conn_count(dst_peer_id)),
+                    )
+            } else {
+                target_conns.saturating_sub(self.peer_manager.direct_conn_count(dst_peer_id))
+            };
+            if missing_slots == 0 {
+                return Ok(());
+            }
+            let remaining_slots = Arc::new(AtomicUsize::new(missing_slots));
+
             let mut candidates = Vec::new();
             let mut tasks = JoinSet::new();
             let mut domain_listeners = Vec::new();
@@ -608,18 +660,23 @@ where
                 &interface_ipv4s,
                 fallback_at,
                 target_conns,
+                is_zone_proxied,
+                remaining_slots.clone(),
                 &mut tasks,
             );
             // Slow DNS must not hold numeric candidates outside the window.
             // Domains are fallback candidates because their eventual dial can
             // resolve to a different address than this observation.
             for listener in domain_listeners {
-                if !peer_needs_direct_conns(
-                    &self.peer_manager,
-                    dst_peer_id,
-                    target_conns,
-                    tcp_target,
-                ) {
+                if remaining_slots.load(Ordering::Acquire) == 0
+                    || !peer_needs_direct_conns(
+                        &self.peer_manager,
+                        dst_peer_id,
+                        target_conns,
+                        tcp_target,
+                        is_zone_proxied,
+                    )
+                {
                     break;
                 }
                 let mut candidates = Vec::new();
@@ -636,17 +693,41 @@ where
                     &interface_ipv4s,
                     fallback_at,
                     target_conns,
+                    is_zone_proxied,
+                    remaining_slots.clone(),
                     &mut tasks,
                 );
             }
-            let _ = tasks.join_all().await;
-            if !peer_needs_direct_conns(&self.peer_manager, dst_peer_id, target_conns, tcp_target) {
+            for result in tasks.join_all().await {
+                if let Err(err) = result {
+                    last_error = Some(err);
+                }
+            }
+            if !peer_needs_direct_conns(
+                &self.peer_manager,
+                dst_peer_id,
+                target_conns,
+                tcp_target,
+                is_zone_proxied,
+            ) {
                 return Ok(());
             }
         }
-        Ok(())
+        if !peer_needs_direct_conns(
+            &self.peer_manager,
+            dst_peer_id,
+            target_conns,
+            tcp_target,
+            is_zone_proxied,
+        ) {
+            return Ok(());
+        }
+        Err(last_error.unwrap_or_else(|| {
+            anyhow::anyhow!("direct connect did not reach target for peer {dst_peer_id}")
+        }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_direct_connect_tasks(
         self: &Arc<Self>,
         dst_peer_id: PeerId,
@@ -654,40 +735,44 @@ where
         interface_ipv4s: &HashSet<Ipv4Addr>,
         fallback_at: Option<crate::foundation::time::Instant>,
         target_conns: usize,
+        is_zone_proxied: bool,
+        remaining_slots: Arc<AtomicUsize>,
         tasks: &mut JoinSet<anyhow::Result<()>>,
     ) {
         let tcp_target = configured_tcp_conns();
-        let missing = target_conns
-            .saturating_sub(self.peer_manager.direct_conn_count(dst_peer_id))
-            .max(1);
-        let missing_tcp = tcp_target
-            .saturating_sub(self.peer_manager.direct_tcp_conn_count(dst_peer_id))
-            .max(1);
+        let missing = remaining_slots.load(Ordering::Acquire);
+        if missing == 0 {
+            return;
+        }
         for url in candidates {
             let delay_until =
                 fallback_at.filter(|_| !is_interface_candidate(&url, interface_ipv4s));
             // When maintaining a multi-connection zone-proxy pool (`target_conns > 1`)
             // or opt-in multi-TCP (`ET_TCP_CONNS > 1`), spawn parallel dial slots.
-            let slots = if target_conns > 1
-                && url.query_pairs().any(|(k, v)| k == "proxy" && !v.is_empty())
-            {
-                missing
+            let slots = if is_zone_proxied {
+                if target_conns > 1 { missing } else { 1 }
             } else if tcp_target > 1 && url.scheme() == "tcp" {
-                missing_tcp
+                missing
             } else {
                 1
             };
             for _ in 0..slots {
                 let data = self.clone();
                 let url_str = url.to_string();
+                let remaining_slots = remaining_slots.clone();
                 tasks.spawn(async move {
                     if let Some(deadline) = delay_until {
                         crate::foundation::time::sleep_until(deadline).await;
                     }
                     // The existing URL guard skips dialing if another candidate
                     // authenticated during the interface candidate's head start.
-                    data.try_connect_to_url_with_target(dst_peer_id, url_str, target_conns)
-                        .await
+                    data.try_connect_to_url_with_target(
+                        dst_peer_id,
+                        url_str,
+                        target_conns,
+                        remaining_slots,
+                    )
+                    .await
                 });
             }
         }
@@ -792,6 +877,7 @@ where
         dst_peer_id: PeerId,
         url: String,
         target_conns: usize,
+        remaining_slots: Arc<AtomicUsize>,
     ) -> anyhow::Result<()> {
         self.listener_blacklist.cleanup();
         let key = ListenerBlacklistKey(dst_peer_id, url.clone());
@@ -799,21 +885,27 @@ where
             anyhow::bail!("direct listener URL is blacklisted");
         }
 
+        let has_proxy_param = Url::parse(&url)
+            .ok()
+            .is_some_and(|u| u.query_pairs().any(|(k, v)| k == "proxy" && !v.is_empty()));
         let tcp_target = configured_tcp_conns();
-        let is_multi_tcp = tcp_target > 1 && url.starts_with("tcp://");
+        let is_multi_tcp = !has_proxy_param && tcp_target > 1 && url.starts_with("tcp://");
         let reached_target = || {
-            if is_multi_tcp {
-                self.peer_manager.direct_tcp_conn_count(dst_peer_id) >= tcp_target
-            } else {
-                self.peer_manager.direct_conn_count(dst_peer_id) >= target_conns
-            }
+            remaining_slots.load(Ordering::Acquire) == 0
+                || if is_multi_tcp {
+                    self.peer_manager.direct_tcp_conn_count(dst_peer_id) >= tcp_target
+                } else {
+                    self.peer_manager.direct_conn_count(dst_peer_id) >= target_conns
+                }
         };
         let backoffs_ms = [1000i64, 2000, 4000];
         for attempt in 0..=backoffs_ms.len() {
             if reached_target() {
                 return Ok(());
             }
-            let result = self.connect_to_url_once(dst_peer_id, &url).await;
+            let result = self
+                .connect_to_url_once(dst_peer_id, &url, &remaining_slots)
+                .await;
             if result.is_ok() || reached_target() {
                 return Ok(());
             }
@@ -834,33 +926,53 @@ where
         unreachable!("direct URL retry loop must return")
     }
 
-    async fn connect_to_url_once(&self, dst_peer_id: PeerId, raw_url: &str) -> anyhow::Result<()> {
+    async fn connect_to_url_once(
+        &self,
+        dst_peer_id: PeerId,
+        raw_url: &str,
+        remaining_slots: &AtomicUsize,
+    ) -> anyhow::Result<()> {
         let url = Url::parse(raw_url)?;
         let has_proxy_param = url
             .query_pairs()
             .any(|(k, v)| k == "proxy" && !v.is_empty());
-        let (peer_id, conn_id) = if has_proxy_param {
-            self.connect_via_external_tunnel(dst_peer_id, url.clone())
+        let admitted = if has_proxy_param {
+            self.connect_via_external_tunnel(dst_peer_id, url.clone(), remaining_slots)
                 .await?
         } else if url.scheme() == "udp" {
             match url.host() {
-                Some(Host::Ipv6(_)) => self.connect_public_ipv6(dst_peer_id, &url).await?,
+                Some(Host::Ipv6(_)) => {
+                    self.connect_public_ipv6(dst_peer_id, &url, remaining_slots)
+                        .await?
+                }
                 Some(Host::Ipv4(ip)) if is_public_ipv4(ip) => {
-                    match self.connect_public_ipv4(dst_peer_id, &url).await {
+                    match self
+                        .connect_public_ipv4(dst_peer_id, &url, remaining_slots)
+                        .await
+                    {
                         Ok(result) => result,
                         Err(error) => {
                             tracing::debug!(?error, %url, "public IPv4 UDP punch failed; fallback");
-                            self.connect_ordinary(dst_peer_id, url.clone()).await?
+                            self.connect_ordinary(dst_peer_id, url.clone(), remaining_slots)
+                                .await?
                         }
                     }
                 }
-                _ => self.connect_ordinary(dst_peer_id, url.clone()).await?,
+                _ => {
+                    self.connect_ordinary(dst_peer_id, url.clone(), remaining_slots)
+                        .await?
+                }
             }
         } else {
-            self.connect_ordinary(dst_peer_id, url.clone()).await?
+            self.connect_ordinary(dst_peer_id, url.clone(), remaining_slots)
+                .await?
         };
 
+        let Some((peer_id, conn_id)) = admitted else {
+            return Ok(());
+        };
         if peer_id != dst_peer_id && !self.options.testing {
+            remaining_slots.fetch_add(1, Ordering::Release);
             self.peer_manager.close_peer_conn(peer_id, &conn_id).await?;
             anyhow::bail!("direct peer mismatch for {url}: expected {dst_peer_id}, got {peer_id}");
         }
@@ -871,7 +983,8 @@ where
         &self,
         dst_peer_id: PeerId,
         url: Url,
-    ) -> anyhow::Result<(PeerId, PeerConnId)> {
+        remaining_slots: &AtomicUsize,
+    ) -> anyhow::Result<Option<(PeerId, PeerConnId)>> {
         let tunnel = crate::foundation::time::timeout(
             ZONE_PROXY_CONNECT_TIMEOUT,
             self.host.connect_external_tunnel(&url),
@@ -883,14 +996,15 @@ where
                 crate::config::redact_url_for_log(&url)
             )
         })?;
-        self.admit(tunnel, dst_peer_id).await
+        self.admit(tunnel, dst_peer_id, remaining_slots).await
     }
 
     async fn connect_ordinary(
         &self,
         dst_peer_id: PeerId,
         url: Url,
-    ) -> anyhow::Result<(PeerId, PeerConnId)> {
+        remaining_slots: &AtomicUsize,
+    ) -> anyhow::Result<Option<(PeerId, PeerConnId)>> {
         let transport = DirectTransport::from_url(&url)?;
         let normalized = convert_idn_to_ascii(url.clone())?;
         let default_port = mapped_listener_port(&normalized)
@@ -942,7 +1056,7 @@ where
                 ),
             };
             let tunnel = self.protocol.upgrade_client(connected, url).await?;
-            self.admit(tunnel, dst_peer_id).await
+            self.admit(tunnel, dst_peer_id, remaining_slots).await
         })
         .await?
     }
@@ -951,7 +1065,8 @@ where
         &self,
         dst_peer_id: PeerId,
         url: &Url,
-    ) -> anyhow::Result<(PeerId, PeerConnId)> {
+        remaining_slots: &AtomicUsize,
+    ) -> anyhow::Result<Option<(PeerId, PeerConnId)>> {
         let socket = self
             .host
             .bind_udp(
@@ -979,14 +1094,15 @@ where
             .protocol
             .upgrade_client(ConnectedTransport::Udp(connected), url.clone())
             .await?;
-        self.admit(tunnel, dst_peer_id).await
+        self.admit(tunnel, dst_peer_id, remaining_slots).await
     }
 
     async fn connect_public_ipv6(
         &self,
         dst_peer_id: PeerId,
         url: &Url,
-    ) -> anyhow::Result<(PeerId, PeerConnId)> {
+        remaining_slots: &AtomicUsize,
+    ) -> anyhow::Result<Option<(PeerId, PeerConnId)>> {
         let default_port = mapped_listener_port(url)
             .ok_or_else(|| anyhow::anyhow!("listener has no port: {url}"))?;
         let remote_addr = resolve_remote_addr(
@@ -1036,7 +1152,7 @@ where
             .protocol
             .upgrade_client(ConnectedTransport::Udp(connected), url.clone())
             .await?;
-        self.admit(tunnel, dst_peer_id).await
+        self.admit(tunnel, dst_peer_id, remaining_slots).await
     }
 
     async fn collect_ipv6_hole_punch_candidates(&self) -> anyhow::Result<Vec<Ipv6Addr>> {
@@ -1122,15 +1238,27 @@ where
         &self,
         tunnel: Box<dyn Tunnel>,
         dst_peer_id: PeerId,
-    ) -> anyhow::Result<(PeerId, PeerConnId)> {
-        self.peer_manager
+        remaining_slots: &AtomicUsize,
+    ) -> anyhow::Result<Option<(PeerId, PeerConnId)>> {
+        if !try_claim_slot(remaining_slots) {
+            drop(tunnel);
+            return Ok(None);
+        }
+        match self
+            .peer_manager
             .add_client_tunnel_with_peer_id_hint(
                 tunnel,
                 PeerConnectionOrigin::Direct,
                 Some(dst_peer_id),
             )
             .await
-            .map_err(Into::into)
+        {
+            Ok(res) => Ok(Some(res)),
+            Err(err) => {
+                remaining_slots.fetch_add(1, Ordering::Release);
+                Err(err.into())
+            }
+        }
     }
 }
 
@@ -1420,14 +1548,26 @@ fn connector_addrs_from_request(
 
 const MAX_DIRECT_ZONE_PROXY_CONNS: usize = 8;
 
+fn direct_zone_proxy_target_conns_with_tcp_target<H: ManualConnectorHost + ?Sized>(
+    host: &H,
+    proxy_zone: Option<&str>,
+    tcp_target: usize,
+) -> usize {
+    match proxy_zone {
+        Some(z) => host
+            .zone_proxy_target_parallel(z)
+            .max(tcp_target)
+            .clamp(1, MAX_DIRECT_ZONE_PROXY_CONNS),
+        None => 1,
+    }
+}
+
+#[cfg(test)]
 fn direct_zone_proxy_target_conns<H: ManualConnectorHost + ?Sized>(
     host: &H,
     proxy_zone: Option<&str>,
 ) -> usize {
-    proxy_zone
-        .map(|z| host.zone_proxy_target_parallel(z))
-        .unwrap_or(1)
-        .clamp(1, MAX_DIRECT_ZONE_PROXY_CONNS)
+    direct_zone_proxy_target_conns_with_tcp_target(host, proxy_zone, configured_tcp_conns())
 }
 
 fn mapped_listener_port(url: &Url) -> Option<u16> {
@@ -1639,8 +1779,13 @@ mod tests {
             peer_blacklist: ExpiringSet::default(),
         };
 
+        let remaining_slots = AtomicUsize::new(1);
         let error = data
-            .connect_public_ipv6(2, &"udp://[2001:db8::2]:11010".parse().unwrap())
+            .connect_public_ipv6(
+                2,
+                &"udp://[2001:db8::2]:11010".parse().unwrap(),
+                &remaining_slots,
+            )
             .await
             .unwrap_err();
 
@@ -1756,5 +1901,25 @@ mod tests {
             direct_zone_proxy_target_conns(&host, Some("huge")),
             MAX_DIRECT_ZONE_PROXY_CONNS
         );
+        assert_eq!(
+            direct_zone_proxy_target_conns_with_tcp_target(&host, Some("auto"), 4),
+            4
+        );
+        assert_eq!(
+            direct_zone_proxy_target_conns_with_tcp_target(&host, Some("auto"), 2),
+            3
+        );
+        assert_eq!(
+            direct_zone_proxy_target_conns_with_tcp_target(&host, Some("huge"), 12),
+            MAX_DIRECT_ZONE_PROXY_CONNS
+        );
+    }
+
+    #[test]
+    fn atomic_slot_reservation_never_over_admits() {
+        let slots = AtomicUsize::new(2);
+        let claimed = (0..8).filter(|_| try_claim_slot(&slots)).count();
+        assert_eq!(claimed, 2);
+        assert_eq!(slots.load(Ordering::Acquire), 0);
     }
 }

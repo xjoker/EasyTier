@@ -22,7 +22,7 @@ pub(crate) enum ProtocolTransport {
 
 pub(crate) const fn protocol_transport(scheme: &str) -> Option<ProtocolTransport> {
     match scheme.as_bytes() {
-        b"tcp" | b"ws" | b"wss" => Some(ProtocolTransport::Tcp),
+        b"tcp" | b"ws" | b"wss" | b"ss" => Some(ProtocolTransport::Tcp),
         b"faketcp" => Some(ProtocolTransport::FakeTcp),
         b"udp" => Some(ProtocolTransport::Udp(UdpSessionMode::EasyTierMux)),
         b"wg" => Some(ProtocolTransport::Udp(UdpSessionMode::Classified(

@@ -51,11 +51,12 @@ const PROXY_STREAM_MAX_PACKET_SIZE: usize = 4096;
 /// 32 KiB read buffer for high-BDP cross-border proxy streams, amortizing AEAD
 /// decryption and syscall overhead across multiple MTU-sized EasyTier packets.
 const PROXY_STREAM_READ_BUF_SIZE: usize = 32 * 1024;
-const DEFAULT_PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const ZONE_PROXY_PER_PROFILE_TIMEOUT: Duration = Duration::from_secs(4);
-const ZONE_PROXY_POOL_TIMEOUT: Duration = Duration::from_secs(10);
+const ZONE_PROXY_POOL_TIMEOUT: Duration = Duration::from_secs(12);
 const ZONE_PROXY_STAGGER_DELAY: Duration = Duration::from_millis(350);
 const ZONE_PROXY_MAX_CONCURRENT_RACERS: usize = 3;
+const ZONE_PROXY_MAX_TARGET_PARALLEL: usize = 8;
 const DEFAULT_ZONE_PROXY_PROFILE_COOLDOWN: Duration = Duration::from_secs(30);
 const ZONE_PROXY_RTT_EWMA_ALPHA: f64 = 0.3;
 /// Consecutive failed probe rounds double the delay at most this many times (8x).
@@ -605,7 +606,7 @@ fn compute_target_parallel(
         .max(1);
     let available = healthy_count.unwrap_or(total_profiles).clamp(1, total_profiles);
 
-    match strategy {
+    let target = match strategy {
         CoreProxyPoolStrategy::UrlTest => per_profile.clamp(1, ZONE_PROXY_MAX_URL_TEST_CONNS),
         CoreProxyPoolStrategy::RoundRobin => {
             let active = configured_max_active
@@ -624,28 +625,28 @@ fn compute_target_parallel(
         }
         CoreProxyPoolStrategy::Auto => {
             if total_profiles == 1 {
-                return per_profile.clamp(1, ZONE_PROXY_MAX_URL_TEST_CONNS);
-            }
-            if let Some(within) = auto_within_1_5x {
+                per_profile.clamp(1, ZONE_PROXY_MAX_URL_TEST_CONNS)
+            } else if let Some(within) = auto_within_1_5x {
                 if within <= 1 {
-                    return per_profile.clamp(1, ZONE_PROXY_MAX_URL_TEST_CONNS);
-                }
-                let pool_cap = configured_max_active.max(ZONE_PROXY_MAX_AUTO_POOL);
-                let active = within.min(pool_cap).min(available).max(1);
-                let conns = per_profile.saturating_mul(active);
-                return if configured_max_active <= 1 && per_profile <= 1 {
-                    conns.clamp(2, ZONE_PROXY_MAX_DEFAULT_ACTIVE)
+                    per_profile.clamp(1, ZONE_PROXY_MAX_URL_TEST_CONNS)
                 } else {
-                    conns
-                };
-            }
-            if configured_max_active > 1 || per_profile > 1 {
+                    let pool_cap = configured_max_active.max(ZONE_PROXY_MAX_AUTO_POOL);
+                    let active = within.min(pool_cap).min(available).max(1);
+                    let conns = per_profile.saturating_mul(active);
+                    if configured_max_active <= 1 && per_profile <= 1 {
+                        conns.clamp(2, ZONE_PROXY_MAX_DEFAULT_ACTIVE)
+                    } else {
+                        conns
+                    }
+                }
+            } else if configured_max_active > 1 || per_profile > 1 {
                 per_profile.saturating_mul(configured_max_active.min(available))
             } else {
                 available.min(ZONE_PROXY_MAX_AUTO_POOL).max(1)
             }
         }
-    }
+    };
+    target.clamp(1, ZONE_PROXY_MAX_TARGET_PARALLEL)
 }
 
 /// Resolves the target number of concurrent outbound proxy connections for
@@ -844,11 +845,13 @@ impl ZoneProxyPoolState {
         if has_unknown {
             return None;
         }
-        let best_us = best_rtt.as_micros();
+        let best_ns = best_rtt.as_nanos();
         let count = sorted_available
             .iter()
             .take_while(|p| match self.probe_health(entries, p) {
-                ProbeHealth::Healthy(rtt) => rtt.as_micros().saturating_mul(2) <= best_us.saturating_mul(3),
+                ProbeHealth::Healthy(rtt) => {
+                    rtt.as_nanos().saturating_mul(2) <= best_ns.saturating_mul(3)
+                }
                 _ => false,
             })
             .count();
@@ -887,6 +890,7 @@ impl ZoneProxyPoolState {
 pub(crate) struct ZoneProxyPool {
     cooldown: Duration,
     state: Mutex<ZoneProxyPoolState>,
+    racer_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl ZoneProxyPool {
@@ -894,11 +898,19 @@ impl ZoneProxyPool {
         Self {
             cooldown,
             state: Mutex::new(ZoneProxyPoolState::default()),
+            racer_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                ZONE_PROXY_MAX_CONCURRENT_RACERS,
+            )),
         }
     }
 
     pub(crate) fn default_pool() -> Self {
         Self::new(DEFAULT_ZONE_PROXY_PROFILE_COOLDOWN)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn racer_semaphore(&self) -> Arc<tokio::sync::Semaphore> {
+        self.racer_semaphore.clone()
     }
 
     /// Computes live strategy-aware target parallel connections for `target_zone`,
@@ -996,15 +1008,13 @@ impl ZoneProxyPool {
                     );
                 }
                 CoreProxyPoolStrategy::RoundRobin => {
-                    let window = configured_max_active
-                        .max(available.len().min(ZONE_PROXY_MAX_DEFAULT_ACTIVE))
-                        .min(available.len())
-                        .max(1);
-                    let mut active_set = available[..window].to_vec();
+                    let len = available.len();
+                    let mut active_set = available.clone();
                     active_set.sort();
                     let cursor = state.cursors.entry(zone_key.clone()).or_insert(0);
-                    available[..window].rotate_left(*cursor % window);
-                    *cursor = cursor.wrapping_add(1);
+                    let idx = *cursor % len;
+                    available.rotate_left(idx);
+                    *cursor = (idx + 1) % len;
                     let primary = available[0].clone();
                     state.log_selection_if_changed(
                         &zone_key,
@@ -1063,8 +1073,9 @@ impl ZoneProxyPool {
                             let mut active_set = available[..window].to_vec();
                             active_set.sort();
                             let cursor = state.cursors.entry(zone_key.clone()).or_insert(0);
-                            available[..window].rotate_left(*cursor % window);
-                            *cursor = cursor.wrapping_add(1);
+                            let idx = *cursor % window;
+                            available[..window].rotate_left(idx);
+                            *cursor = (idx + 1) % window;
                             let primary = available[0].clone();
                             state.log_selection_if_changed(
                                 &zone_key,
@@ -1075,20 +1086,26 @@ impl ZoneProxyPool {
                             );
                         }
                         None => {
-                            // Unmeasured or partially measured pool: rotate across available
-                            // profiles so connect RTTs are gathered for all candidates.
-                            let window = configured_max_active
-                                .max(available.len().min(ZONE_PROXY_MAX_AUTO_POOL))
-                                .min(available.len())
-                                .max(1);
+                            // Unmeasured or partially measured pool: rotate across all healthy
+                            // available profiles (not truncated to the 3-profile measured window)
+                            // so every unmeasured profile gets a turn as primary and connect RTTs
+                            // are gathered for all candidates.
+                            let len = available.len();
                             let cursor = state.cursors.entry(zone_key).or_insert(0);
-                            available[..window].rotate_left(*cursor % window);
-                            *cursor = cursor.wrapping_add(1);
+                            let idx = *cursor % len;
+                            available.rotate_left(idx);
+                            *cursor = (idx + 1) % len;
                         }
                     }
                 }
             }
         } else if let Some(primary) = available.first().cloned() {
+            if matches!(
+                strategy,
+                CoreProxyPoolStrategy::UrlTest | CoreProxyPoolStrategy::Auto
+            ) {
+                state.apply_url_test_hysteresis(&zone_key, &entries, &mut available, tolerance);
+            }
             state.log_selection_if_changed(
                 &zone_key,
                 strategy,
@@ -1591,16 +1608,34 @@ impl ProxyTunnelConnector {
         }
 
         let won = AtomicBool::new(false);
+        let pool_deadline = tokio::time::Instant::now() + ZONE_PROXY_POOL_TIMEOUT;
 
         if candidates.len() == 1 {
             let profile_name = &candidates[0];
+            let permit_budget =
+                pool_deadline.saturating_duration_since(tokio::time::Instant::now());
+            let Ok(Ok(_permit)) = tokio::time::timeout(
+                permit_budget,
+                self.zone_pool.racer_semaphore.clone().acquire_owned(),
+            )
+            .await
+            else {
+                bail!(
+                    "all zone proxy profiles failed for zone '{target_zone}': {profile_name}: connect timed out after {}ms",
+                    ZONE_PROXY_POOL_TIMEOUT.as_millis()
+                );
+            };
+            let remaining = pool_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                bail!(
+                    "all zone proxy profiles failed for zone '{target_zone}': {profile_name}: connect timed out after {}ms",
+                    ZONE_PROXY_POOL_TIMEOUT.as_millis()
+                );
+            }
             let guard = AttemptCooldownGuard::new(&self.zone_pool, profile_name, &won);
             let started = Instant::now();
-            let attempt = tokio::time::timeout(
-                DEFAULT_PROXY_CONNECT_TIMEOUT,
-                self.connect_via_profile(url, profile_name),
-            )
-            .await;
+            let attempt =
+                tokio::time::timeout(remaining, self.connect_via_profile(url, profile_name)).await;
 
             return match attempt {
                 Ok(Ok(tunnel)) => {
@@ -1618,7 +1653,8 @@ impl ProxyTunnelConnector {
                     Ok(tunnel)
                 }
                 Ok(Err(err)) => {
-                    drop(guard);
+                    guard.defuse();
+                    self.zone_pool.mark_failed(profile_name);
                     tracing::warn!(
                         %target_zone,
                         %profile_name,
@@ -1633,13 +1669,13 @@ impl ProxyTunnelConnector {
                     tracing::warn!(
                         %target_zone,
                         %profile_name,
-                        timeout_ms = DEFAULT_PROXY_CONNECT_TIMEOUT.as_millis() as u64,
+                        timeout_ms = remaining.as_millis() as u64,
                         url = %sanitize_url_for_info(url),
                         "zone proxy profile timed out"
                     );
                     bail!(
                         "all zone proxy profiles failed for zone '{target_zone}': {profile_name}: connect timed out after {}ms",
-                        DEFAULT_PROXY_CONNECT_TIMEOUT.as_millis()
+                        remaining.as_millis()
                     )
                 }
             };
@@ -1647,15 +1683,31 @@ impl ProxyTunnelConnector {
 
         // Staggered parallel racing (Happy Eyeballs) for multi-profile pools:
         // launch candidates[0] immediately; if it hasn't won within 350ms (or fails
-        // immediately), launch the next candidate concurrently, up to 3 in flight.
-        let pool_deadline = tokio::time::Instant::now() + ZONE_PROXY_POOL_TIMEOUT;
+        // immediately), launch the next candidate concurrently, capped at 3 racers
+        // pool-wide via `self.zone_pool.racer_semaphore`.
         let mut errors = Vec::with_capacity(candidates.len());
         let mut in_flight = FuturesUnordered::new();
         let mut next_idx = 0usize;
 
-        let make_racer = |profile_name: String, attempt_budget: Duration| {
+        let make_racer = |profile_name: String| {
             let won_ref = &won;
+            let sem = self.zone_pool.racer_semaphore.clone();
             async move {
+                let permit_budget =
+                    pool_deadline.saturating_duration_since(tokio::time::Instant::now());
+                let Ok(Ok(_permit)) =
+                    tokio::time::timeout(permit_budget, sem.acquire_owned()).await
+                else {
+                    let msg = format!("{profile_name}: zone proxy pool racer budget exhausted");
+                    return (profile_name, Err(msg));
+                };
+                let attempt_budget = pool_deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .min(ZONE_PROXY_PER_PROFILE_TIMEOUT);
+                if attempt_budget.is_zero() {
+                    let msg = format!("{profile_name}: zone proxy pool connect budget exhausted");
+                    return (profile_name, Err(msg));
+                }
                 let guard = AttemptCooldownGuard::new(&self.zone_pool, &profile_name, won_ref);
                 let started = Instant::now();
                 let attempt = tokio::time::timeout(
@@ -1670,7 +1722,8 @@ impl ProxyTunnelConnector {
                         (profile_name, Ok((tunnel, started.elapsed())))
                     }
                     Ok(Err(err)) => {
-                        drop(guard);
+                        guard.defuse();
+                        self.zone_pool.mark_failed(&profile_name);
                         tracing::warn!(
                             %target_zone,
                             %profile_name,
@@ -1701,10 +1754,7 @@ impl ProxyTunnelConnector {
         };
 
         // Launch primary candidate immediately.
-        let initial_budget = pool_deadline
-            .saturating_duration_since(tokio::time::Instant::now())
-            .min(ZONE_PROXY_PER_PROFILE_TIMEOUT);
-        in_flight.push(make_racer(candidates[next_idx].clone(), initial_budget));
+        in_flight.push(make_racer(candidates[next_idx].clone()));
         next_idx += 1;
         let mut stagger_at = tokio::time::Instant::now() + ZONE_PROXY_STAGGER_DELAY;
 
@@ -1716,6 +1766,7 @@ impl ProxyTunnelConnector {
                 next_idx < candidates.len() && in_flight.len() < ZONE_PROXY_MAX_CONCURRENT_RACERS;
 
             tokio::select! {
+                biased;
                 Some((profile_name, outcome)) = in_flight.next() => {
                     match outcome {
                         Ok((tunnel, elapsed)) => {
@@ -1740,11 +1791,7 @@ impl ProxyTunnelConnector {
                                 let remaining = pool_deadline
                                     .saturating_duration_since(tokio::time::Instant::now());
                                 if !remaining.is_zero() {
-                                    let budget = remaining.min(ZONE_PROXY_PER_PROFILE_TIMEOUT);
-                                    in_flight.push(make_racer(
-                                        candidates[next_idx].clone(),
-                                        budget,
-                                    ));
+                                    in_flight.push(make_racer(candidates[next_idx].clone()));
                                     next_idx += 1;
                                     stagger_at =
                                         tokio::time::Instant::now() + ZONE_PROXY_STAGGER_DELAY;
@@ -1761,8 +1808,7 @@ impl ProxyTunnelConnector {
                         errors.push("zone proxy pool connect budget exhausted".to_owned());
                         break;
                     }
-                    let budget = remaining.min(ZONE_PROXY_PER_PROFILE_TIMEOUT);
-                    in_flight.push(make_racer(candidates[next_idx].clone(), budget));
+                    in_flight.push(make_racer(candidates[next_idx].clone()));
                     next_idx += 1;
                     stagger_at = tokio::time::Instant::now() + ZONE_PROXY_STAGGER_DELAY;
                 }
@@ -3291,5 +3337,123 @@ probe_interval_secs = 0
         send.close().await.unwrap();
         peer_task.await.unwrap();
         ss_task.await.unwrap();
+    }
+
+    #[test]
+    fn target_parallel_clamps_non_empty_to_eight_and_returns_zero_for_unmatched() {
+        let pool = ZoneProxyPool::default_pool();
+        let zones = [CoreZoneProxyConfig {
+            target_zone: "jp".to_owned(),
+            strategy: CoreProxyPoolStrategy::RoundRobin,
+            profiles: (0..10).map(|i| format!("p{i}")).collect(),
+            max_active_profiles: 10,
+            parallel_conns_per_profile: 4,
+            ..Default::default()
+        }];
+        assert_eq!(pool.target_parallel(&zones, "jp"), 8);
+        assert_eq!(pool.target_parallel(&zones, "unmatched"), 0);
+    }
+
+    #[test]
+    fn round_robin_rotates_across_all_five_healthy_profiles() {
+        let pool = ZoneProxyPool::default_pool();
+        let zones = [CoreZoneProxyConfig {
+            target_zone: "jp".to_owned(),
+            strategy: CoreProxyPoolStrategy::RoundRobin,
+            profiles: vec![
+                "A".to_owned(),
+                "B".to_owned(),
+                "C".to_owned(),
+                "D".to_owned(),
+                "E".to_owned(),
+            ],
+            ..Default::default()
+        }];
+        let picks: Vec<String> = (0..10)
+            .map(|_| pool.ordered_profiles(&zones, "jp")[0].clone())
+            .collect();
+        assert_eq!(
+            picks,
+            vec!["A", "B", "C", "D", "E", "A", "B", "C", "D", "E"]
+        );
+    }
+
+    #[test]
+    fn auto_samples_unmeasured_fourth_profile_before_restricting_window() {
+        let pool = ZoneProxyPool::default_pool();
+        let zones = [CoreZoneProxyConfig {
+            target_zone: "jp".to_owned(),
+            strategy: CoreProxyPoolStrategy::Auto,
+            profiles: vec![
+                "p1".to_owned(),
+                "p2".to_owned(),
+                "p3".to_owned(),
+                "p4".to_owned(),
+            ],
+            probe_url: "http://probe/".to_owned(),
+            ..Default::default()
+        }];
+        // Measure p1, p2, p3 while leaving p4 unmeasured (Unknown).
+        pool.record_probe("http://probe/", "p1", Some(Duration::from_millis(20)));
+        pool.record_probe("http://probe/", "p2", Some(Duration::from_millis(25)));
+        pool.record_probe("http://probe/", "p3", Some(Duration::from_millis(30)));
+
+        // Auto must give the unmeasured 4th profile (p4) a turn as primary
+        // within one full rotation (not truncated to the 3-profile window).
+        let unmeasured_picks: Vec<String> = (0..4)
+            .map(|_| pool.ordered_profiles(&zones, "jp")[0].clone())
+            .collect();
+        assert_eq!(unmeasured_picks, vec!["p1", "p2", "p3", "p4"]);
+
+        // Once p4 is measured and slower than 1.5x, Auto restricts to measured window.
+        pool.record_probe("http://probe/", "p4", Some(Duration::from_millis(200)));
+        assert_eq!(pool.target_parallel(&zones, "jp"), 3);
+        let picks: Vec<String> = (0..3)
+            .map(|_| pool.ordered_profiles(&zones, "jp")[0].clone())
+            .collect();
+        assert!(!picks.contains(&"p4".to_owned()));
+    }
+
+    #[test]
+    fn url_test_updates_sole_healthy_incumbent() {
+        let pool = ZoneProxyPool::default_pool();
+        let zones = [CoreZoneProxyConfig {
+            target_zone: "jp".to_owned(),
+            strategy: CoreProxyPoolStrategy::UrlTest,
+            profiles: vec!["p1".to_owned(), "p2".to_owned()],
+            probe_url: "http://probe/".to_owned(),
+            tolerance_ms: 20,
+            ..Default::default()
+        }];
+        pool.record_probe("http://probe/", "p1", Some(Duration::from_millis(20)));
+        pool.record_probe("http://probe/", "p2", Some(Duration::from_millis(30)));
+        assert_eq!(pool.ordered_profiles(&zones, "jp")[0], "p1");
+
+        // p1 becomes unhealthy; p2 is the sole healthy candidate and must become incumbent.
+        pool.record_probe("http://probe/", "p1", None);
+        assert_eq!(pool.ordered_profiles(&zones, "jp")[0], "p2");
+
+        // When p1 recovers slightly faster (within 20ms tolerance), p2 stays incumbent.
+        pool.record_probe("http://probe/", "p1", Some(Duration::from_millis(25)));
+        assert_eq!(pool.ordered_profiles(&zones, "jp")[0], "p2");
+    }
+
+    #[tokio::test]
+    async fn zone_pool_enforces_pool_wide_three_racer_semaphore_cap() {
+        let pool = ZoneProxyPool::default_pool();
+        let sem = pool.racer_semaphore();
+        assert_eq!(sem.available_permits(), ZONE_PROXY_MAX_CONCURRENT_RACERS);
+        assert_eq!(ZONE_PROXY_MAX_CONCURRENT_RACERS, 3);
+
+        let p1 = sem.clone().try_acquire_owned().unwrap();
+        let p2 = sem.clone().try_acquire_owned().unwrap();
+        let p3 = sem.clone().try_acquire_owned().unwrap();
+        assert!(sem.clone().try_acquire_owned().is_err());
+
+        drop(p1);
+        let p4 = sem.clone().try_acquire_owned().unwrap();
+        assert!(sem.clone().try_acquire_owned().is_err());
+        drop((p2, p3, p4));
+        assert_eq!(sem.available_permits(), 3);
     }
 }
