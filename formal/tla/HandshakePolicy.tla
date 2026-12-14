@@ -25,22 +25,27 @@
  *       (responder Noise handshake PQC downgrade check)
  *
  * Historical / mutation controls:
- *   - HandshakePolicy_pass.cfg          (HEAD: all enforcement branches active)
- *   - HandshakePolicy_neg_downgrade.cfg (drops responder PQC enforcement ->
- *                                        MUST FAIL NoClassicalOverUntrustedProxy)
+ *   - HandshakePolicy_pass.cfg              (HEAD: all classification & enforcement branches active)
+ *   - HandshakePolicy_neg_downgrade.cfg     (drops proxy PQC escalation ->
+ *                                            MUST FAIL NoClassicalOverUntrustedProxy)
+ *   - HandshakePolicy_neg_missing_query.cfg (drops ?proxy= query classification ->
+ *                                            MUST FAIL NoClassicalOverUntrustedProxy)
  *)
 EXTENDS Naturals
 
 CONSTANTS
     EnforceResponderPqc,     \* TRUE on HEAD (peer_conn.rs:1604-1619)
     EnforceProxyEscalation,  \* TRUE on HEAD (pqc.rs:111)
-    EnforceLegacyReject      \* TRUE on HEAD (peer_conn.rs:671-690)
+    EnforceLegacyReject,     \* TRUE on HEAD (peer_conn.rs:671-690)
+    CheckProxyQuery,         \* TRUE on HEAD (security.rs:93-103: ?proxy=<domain> classification)
+    CheckResolvedAddr        \* TRUE on HEAD (peer_conn.rs:620-625: resolved_remote_addr check)
 
 VARIABLES
     phase,                   \* "init" | "evaluated"
     role,                    \* "initiator" | "responder"
     tunnelType,              \* "tcp" | "udp" | "tcp+proxy" | "ss2022" | "vless"
-    remoteHasProxyQuery,     \* BOOLEAN (?proxy=<domain> on remote/resolved URL)
+    remoteHasProxyQuery,     \* BOOLEAN (?proxy=<domain> on remote_addr URL)
+    resolvedHasProxy,        \* BOOLEAN (proxy scheme or ?proxy= on resolved_remote_addr)
     globalPqcPolicy,         \* "off" | "prefer" | "strict"
     globalRequirePqc,        \* BOOLEAN (ET_REQUIRE_PQC env override)
     requirePqcOverProxy,     \* BOOLEAN ([security] require_pqc_over_proxy)
@@ -50,9 +55,9 @@ VARIABLES
     handshakeKind,           \* "legacy" | "noise_classical" | "noise_pqc"
     outcome                  \* "pending" | "accepted_pqc" | "accepted_classical" | "rejected"
 
-vars == <<phase, role, tunnelType, remoteHasProxyQuery, globalPqcPolicy,
-          globalRequirePqc, requirePqcOverProxy, requireEncOverProxy,
-          secureMode, enableEncryption, handshakeKind, outcome>>
+vars == <<phase, role, tunnelType, remoteHasProxyQuery, resolvedHasProxy,
+          globalPqcPolicy, globalRequirePqc, requirePqcOverProxy,
+          requireEncOverProxy, secureMode, enableEncryption, handshakeKind, outcome>>
 
 Roles == {"initiator", "responder"}
 TunnelTypes == {"tcp", "udp", "tcp+proxy", "ss2022", "vless"}
@@ -60,11 +65,17 @@ PqcPolicies == {"off", "prefer", "strict"}
 HandshakeKinds == {"legacy", "noise_classical", "noise_pqc"}
 Outcomes == {"pending", "accepted_pqc", "accepted_classical", "rejected"}
 
-\* --- Derived policy predicates mirroring Rust implementation ---
+\* --- Ground-truth security oracle (independent of implementation classification flags) ---
 
-\* security.rs:76-107 + peer_conn.rs:615-627
-IsUntrustedProxy(tt, hasProxyQ) ==
-    (tt \in {"tcp+proxy", "ss2022", "vless"}) \/ hasProxyQ
+TrulyUntrustedProxy(tt, hasProxyQ, hasResolvedProxy) ==
+    (tt \in {"tcp+proxy", "ss2022", "vless"}) \/ hasProxyQ \/ hasResolvedProxy
+
+\* --- Implementation classifier under test (security.rs:76-107 + peer_conn.rs:615-627) ---
+
+ClassifiedAsUntrustedProxy(tt, hasProxyQ, hasResolvedProxy) ==
+    \/ (tt \in {"tcp+proxy", "ss2022", "vless"})
+    \/ (CheckProxyQuery /\ hasProxyQ)
+    \/ (CheckResolvedAddr /\ hasResolvedProxy)
 
 \* pqc.rs:105-113 (resolve_for_link)
 EffectivePqcPolicy(raw, globReq, isProxy, reqOverProxy) ==
@@ -76,9 +87,10 @@ EffectivePqcPolicy(raw, globReq, isProxy, reqOverProxy) ==
 EncryptionAllowed(isProxy, reqEnc, secMode, encFlag) ==
     ~(isProxy /\ reqEnc /\ ~secMode /\ ~encFlag)
 
-\* Derived handshake decision from all policy inputs (no hardcoded outcome table)
-EvaluateHandshake(r, tt, hasProxyQ, rawPqc, globReq, reqPqcProxy, reqEncProxy, secMode, encFlag, hsKind) ==
-    LET isProxy == IsUntrustedProxy(tt, hasProxyQ)
+\* Derived handshake decision from all policy inputs (uses implementation classifier)
+EvaluateHandshake(r, tt, hasProxyQ, hasResolvedProxy, rawPqc, globReq,
+                  reqPqcProxy, reqEncProxy, secMode, encFlag, hsKind) ==
+    LET isProxy == ClassifiedAsUntrustedProxy(tt, hasProxyQ, hasResolvedProxy)
         effPqc  == EffectivePqcPolicy(rawPqc, globReq, isProxy, reqPqcProxy)
         encOk   == EncryptionAllowed(isProxy, reqEncProxy, secMode, encFlag)
     IN
@@ -106,6 +118,7 @@ TypeOK ==
     /\ role \in Roles
     /\ tunnelType \in TunnelTypes
     /\ remoteHasProxyQuery \in BOOLEAN
+    /\ resolvedHasProxy \in BOOLEAN
     /\ globalPqcPolicy \in PqcPolicies
     /\ globalRequirePqc \in BOOLEAN
     /\ requirePqcOverProxy \in BOOLEAN
@@ -120,6 +133,7 @@ Init ==
     /\ role = "initiator"
     /\ tunnelType = "tcp"
     /\ remoteHasProxyQuery = FALSE
+    /\ resolvedHasProxy = FALSE
     /\ globalPqcPolicy = "prefer"
     /\ globalRequirePqc = FALSE
     /\ requirePqcOverProxy = TRUE
@@ -135,6 +149,7 @@ RunHandshake ==
     /\ \E r \in Roles,
           tt \in TunnelTypes,
           hasProxyQ \in BOOLEAN,
+          hasResolvedProxy \in BOOLEAN,
           rawPqc \in PqcPolicies,
           globReq \in BOOLEAN,
           reqPqcProxy \in BOOLEAN,
@@ -146,6 +161,7 @@ RunHandshake ==
         /\ role' = r
         /\ tunnelType' = tt
         /\ remoteHasProxyQuery' = hasProxyQ
+        /\ resolvedHasProxy' = hasResolvedProxy
         /\ globalPqcPolicy' = rawPqc
         /\ globalRequirePqc' = globReq
         /\ requirePqcOverProxy' = reqPqcProxy
@@ -153,7 +169,7 @@ RunHandshake ==
         /\ secureMode' = secMode
         /\ enableEncryption' = encFlag
         /\ handshakeKind' = hsKind
-        /\ outcome' = EvaluateHandshake(r, tt, hasProxyQ, rawPqc, globReq,
+        /\ outcome' = EvaluateHandshake(r, tt, hasProxyQ, hasResolvedProxy, rawPqc, globReq,
                                         reqPqcProxy, reqEncProxy, secMode, encFlag, hsKind)
 
 Quiescent ==
@@ -164,20 +180,21 @@ Next == RunHandshake \/ Quiescent
 
 Spec == Init /\ [][Next]_vars
 
-\* --- Independent Security Invariants (stated over inputs & outcome, not implementation flags) ---
+\* --- Independent Security Invariants (stated over ground-truth inputs & outcome) ---
 
-\* No classical-only handshake may ever succeed over an untrusted proxy link when
+\* No classical-only handshake may ever succeed over a truly untrusted proxy link when
 \* require_pqc_over_proxy is enabled, regardless of role (initiator or responder),
 \* global pqc_policy ("off"/"prefer"/"strict"), or legacy vs Noise handshake.
 NoClassicalOverUntrustedProxy ==
     (outcome = "accepted_classical") =>
-        ~(IsUntrustedProxy(tunnelType, remoteHasProxyQuery) /\ requirePqcOverProxy)
+        ~(TrulyUntrustedProxy(tunnelType, remoteHasProxyQuery, resolvedHasProxy)
+          /\ requirePqcOverProxy)
 
-\* No handshake may succeed over an untrusted proxy link without inner encryption
+\* No handshake may succeed over a truly untrusted proxy link without inner encryption
 \* or [secure_mode] when require_encryption_over_proxy is enabled.
 NoPlaintextOverUntrustedProxy ==
     (outcome \in {"accepted_classical", "accepted_pqc"}) =>
-        ~(IsUntrustedProxy(tunnelType, remoteHasProxyQuery)
+        ~(TrulyUntrustedProxy(tunnelType, remoteHasProxyQuery, resolvedHasProxy)
           /\ requireEncOverProxy /\ ~secureMode /\ ~enableEncryption)
 
 \* Legacy (non-Noise) handshakes must never succeed when strict PQC is required
@@ -186,7 +203,8 @@ NoLegacyUnderStrictPqc ==
     (outcome \in {"accepted_classical", "accepted_pqc"} /\ handshakeKind = "legacy") =>
         ~(globalPqcPolicy = "strict"
           \/ globalRequirePqc
-          \/ (IsUntrustedProxy(tunnelType, remoteHasProxyQuery) /\ requirePqcOverProxy))
+          \/ (TrulyUntrustedProxy(tunnelType, remoteHasProxyQuery, resolvedHasProxy)
+              /\ requirePqcOverProxy))
 
 \* Classical-only handshakes must never succeed when strict PQC is required globally.
 NoClassicalUnderStrictGlobal ==

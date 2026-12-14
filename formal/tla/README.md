@@ -1,6 +1,6 @@
 # EasyTier TLA+ Formal Verification Suite
 
-This directory holds revision-pinned TLA+ models for core concurrency and security invariants in `easytier-core`, together with **negative-control** configurations that reproduce historical bugs to prove every invariant is non-vacuous.
+This directory holds revision-pinned TLA+ models for core concurrency, framing, routing, and security invariants across `easytier-core`, `easytier`, and `easytier-proxy`, together with **negative-control** configurations that reproduce historical or mutated bugs to prove every invariant is non-vacuous.
 
 ## Prerequisites
 
@@ -15,21 +15,26 @@ bash formal/tla/run_tlc.sh
 
 The runner executes every positive (`*_pass.cfg`) and negative-control (`*_neg_*.cfg`) configuration in an isolated temporary directory so TLC never pollutes the git working tree:
 
-- **Positive configs** must exit `0` with all invariants satisfied.
-- **Negative-control configs** must exit non-zero **and** report an invariant violation (syntax/config errors are rejected as test failures).
-- The script exits `0` only when 100% of positive configs pass and 100% of negative controls fail with their expected invariant violation.
+- **Positive configs** (`pass`) must exit `0` with all invariants and temporal properties satisfied.
+- **Negative-control configs** (`fail:<ExactInvariantName>`) must exit non-zero **and** report the **exact** expected invariant violation (syntax/config errors, unexpected passes, or violations of a different invariant are rejected as test failures).
+- The script exits `0` only when 100% of positive configs pass and 100% of negative controls fail on their exact expected invariant.
 
-## Models & Controls
+## Models & Controls (9 Models, 24 Configs)
 
-| Model | Modeled Rust Sources | Positive Config (HEAD) | Negative Control(s) (Must Fail) |
+| Model | Modeled Rust Sources | Positive Config | Negative Control(s) (Exact Expected Violation) |
 |---|---|---|---|
-| `SlotsHead.tla` | `easytier-core/src/connectivity/direct/mod.rs:98-128,1000-1004,1263-1284` | `SlotsHead_pass.cfg` (lazy `then(\|\| ...)` + RAII `Drop`) | `SlotsHead_neg_eager.cfg` (`3e7b3067` eager `then_some` over-refund); `SlotsHead_neg_noraii.cfg` (`08495224` cancel leak) |
-| `PublicationHead.tla` | `easytier-core/src/peers/conn/peer_map.rs:39-54,88-131,452-476,497-539`, `peer.rs:706-720` | `PublicationHead_pass.cfg` (`pending_first` + generation/evict protection + event agreement) | `PublicationHead_neg_livefirst.cfg` (`3e7b3067` `live_first` orphans live conn) |
-| `HandshakePolicy.tla` | `easytier-core/src/config/security.rs:76-107`, `tunnel/pqc.rs:105-128`, `peers/conn/peer_conn.rs:615-690,1383-1402,1595-1623` | `HandshakePolicy_pass.cfg` (full proxy classification, PQC escalation, legacy reject, initiator+responder checks) | `HandshakePolicy_neg_downgrade.cfg` (dropped proxy PQC escalation violates `NoClassicalOverUntrustedProxy`) |
-| `CrossConnector.tla` | `easytier-core/src/connectivity/manual/mod.rs:209-220,1084-1113`, `direct/mod.rs:638-651,1263-1284` | `CrossConnector_pass.cfg` (shared per-peer reservation budget) | `CrossConnector_neg_independent.cfg` (independent budgets overshoot `Target`) |
+| `SlotsHead.tla` | `easytier-core/src/connectivity/direct/mod.rs:98-128,1000-1004,1263-1284` | `SlotsHead_pass.cfg` (lazy `then(\|\| ...)` + RAII `Drop`) | `SlotsHead_neg_eager.cfg` (`fail:Conservation` — eager `then_some` over-refund); `SlotsHead_neg_noraii.cfg` (`fail:Conservation` — cancel leak) |
+| `PublicationHead.tla` | `easytier-core/src/peers/conn/peer_map.rs:39-54,88-131,452-476,497-539`, `peer.rs:706-720` | `PublicationHead_pass.cfg` (`pending_first` + generation/evict protection + event agreement) | `PublicationHead_neg_livefirst.cfg` (`fail:NoOrphanLiveConn` — `live_first` orphans live conn) |
+| `HandshakePolicy.tla` | `easytier-core/src/config/security.rs:76-107`, `tunnel/pqc.rs:105-128`, `peers/conn/peer_conn.rs:615-690,1383-1402,1595-1623` | `HandshakePolicy_pass.cfg` (decoupled proxy classification, PQC escalation, legacy reject, initiator+responder checks) | `HandshakePolicy_neg_downgrade.cfg` (`fail:NoClassicalOverUntrustedProxy` — dropped proxy PQC escalation); `HandshakePolicy_neg_missing_query.cfg` (`fail:NoClassicalOverUntrustedProxy` — dropped `?proxy=` query classification) |
+| `CrossConnector.tla` | `easytier-core/src/connectivity/manual/mod.rs:209-220,1084-1113`, `direct/mod.rs:638-651,1263-1284` | `CrossConnector_pass.cfg` (shared per-peer reservation budget) | `CrossConnector_neg_independent.cfg` (`fail:BoundedTotal` — independent budgets overshoot `Target`) |
+| `CatProxyReload.tla` | `easytier-core/src/cat_proxy/mod.rs:104-210`, `decision.rs:28-137`, `dns.rs:50-140`, `peers/peer_manager.rs:3009-3109` | `CatProxyReload_pass.cfg` (`ArcSwap<CatProxySnapshot>` + `reload_lock` + monotonic `IpDecisionCache` generation + `Priority` failover) | `CatProxyReload_neg_stale_dns.cfg` (`fail:NoStaleDnsOverride` — generation check disabled); `CatProxyReload_neg_unusable_fallback.cfg` (`fail:PriorityNeverPicksUnusable` — `.or_else(first)` fallback enabled) |
+| `ZoneProxyPool.tla` | `easytier/src/tunnel/proxy_connector.rs:58,607-649,887-915,1134-1225,1425-1435,1619-1795` | `ZoneProxyPool_pass.cfg` (3-permit semaphore, RAII release, cooldown/degraded recovery, target `1..=8`, `WF` liveness `EventualPermitReturn`) | `ZoneProxyPool_neg_permit_leak.cfg` (`fail:NoPermitLeak` — cancelled waiter drops without releasing permit) |
+| `Ss2022Replay.tla` | `easytier-proxy/src/protocol/ss2022.rs:42,128-200,231-315` | `Ss2022Replay_pass.cfg` (SIP022 EIH salt replay admission filter + monotonic AEAD nonce counter + chunk cap + half-close/EOF) | `Ss2022Replay_neg_replay.cfg` (`fail:NoReplayAccepted` — replay filter disabled); `Ss2022Replay_neg_nonce_reuse.cfg` (`fail:NoNonceReuse` — nonce wraparound) |
+| `ObfsFraming.tla` | `easytier-proxy/src/transport/obfs.rs:21-24,194-356,474-640,850-895` | `ObfsFraming_pass.cfg` (`obfs-http` split `\r\n\r\n` + trailing byte preservation + 16 KiB header cap; `obfs-tls` <= 16,384 B record split + ordered flush) | `ObfsFraming_neg_http_cap.cfg` (`fail:HttpHeaderCap` — HTTP header cap disabled); `ObfsFraming_neg_tls_oversize.cfg` (`fail:TlsRecordCap` — TLS record splitting disabled) |
+| `ListenerPlan.tla` | `easytier-core/src/listener/plan.rs:44-86,154-297,359-375`, `mod.rs:131-167,250-280` | `ListenerPlan_pass.cfg` (IPv4/IPv6 shadow deduplication + explicit `must_succeed` preservation + saturating exponential retry backoff with reset on `Ok(())`) | `ListenerPlan_neg_dup_shadow.cfg` (`fail:NoDuplicateListeners` — shadow dedup disabled); `ListenerPlan_neg_no_backoff.cfg` (`fail:BackoffBounded` — backoff cap disabled) |
 
 ## Maintenance Rules
 
 1. **Pin source ranges:** Every `.tla` header records the pinned commit hash and exact `file:line` ranges. When those Rust ranges change, re-verify the model and update the pin.
-2. **No vacuous invariants:** Never add an invariant that is trivially implied by an action guard. Every new property must have a negative-control `.cfg` that violates it under TLC.
+2. **No vacuous invariants:** Never add an invariant that is trivially implied by an action guard. Every new property must have a negative-control `.cfg` whose `run_tlc.sh` entry asserts `fail:<ExactInvariantName>`.
 3. **Public repository hygiene:** Never include private IPs, credentials, hostnames, or real domains in specs, configs, or logs.
