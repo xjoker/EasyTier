@@ -3,6 +3,7 @@
 use std::{
     collections::HashMap,
     net::Ipv4Addr,
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -27,6 +28,7 @@ impl IpDecisionEntry {
 
 pub struct IpDecisionCache {
     entries: RwLock<HashMap<Ipv4Addr, IpDecisionEntry>>,
+    generation: AtomicU64,
     max_entries: usize,
     route_grace: Duration,
     flow_idle_timeout: Duration,
@@ -42,10 +44,15 @@ impl IpDecisionCache {
     pub fn new(max_entries: usize, route_grace: Duration, flow_idle_timeout: Duration) -> Self {
         Self {
             entries: RwLock::new(HashMap::new()),
+            generation: AtomicU64::new(1),
             max_entries: max_entries.max(64),
             route_grace,
             flow_idle_timeout,
         }
+    }
+
+    pub fn current_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 
     pub fn len(&self) -> usize {
@@ -65,6 +72,19 @@ impl IpDecisionCache {
         count
     }
 
+    /// Atomically increment the monotonic reload generation and clear all cached IP decisions
+    /// under the write lock so any in-flight DNS response captured under an earlier generation
+    /// is rejected when it attempts to insert.
+    ///
+    /// Returns `(new_generation, cleared_entries)`.
+    pub fn advance_generation_and_clear(&self) -> (u64, usize) {
+        let mut map = self.entries.write();
+        let next_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let count = map.len();
+        map.clear();
+        (next_gen, count)
+    }
+
     /// Record a DNS-derived policy decision for `ip`.
     ///
     /// Enforces priority ordering: `REJECT > dedicated exit group > default > DIRECT`.
@@ -79,6 +99,38 @@ impl IpDecisionCache {
         now: Instant,
     ) -> bool {
         let mut map = self.entries.write();
+        self.record_locked(&mut map, ip, target, domain, ttl, now)
+    }
+
+    /// Record a DNS-derived policy decision for `ip` ONLY if `current_generation() == expected_generation`.
+    ///
+    /// If a hot reload has advanced the cache generation since the DNS query began, the stale
+    /// decision is silently dropped and `false` is returned so it can never override reloaded rules.
+    pub fn record_if_generation(
+        &self,
+        ip: Ipv4Addr,
+        target: PolicyTarget,
+        domain: Option<&str>,
+        ttl: Duration,
+        now: Instant,
+        expected_generation: u64,
+    ) -> bool {
+        let mut map = self.entries.write();
+        if self.generation.load(Ordering::Acquire) != expected_generation {
+            return false;
+        }
+        self.record_locked(&mut map, ip, target, domain, ttl, now)
+    }
+
+    fn record_locked(
+        &self,
+        map: &mut HashMap<Ipv4Addr, IpDecisionEntry>,
+        ip: Ipv4Addr,
+        target: PolicyTarget,
+        domain: Option<&str>,
+        ttl: Duration,
+        now: Instant,
+    ) -> bool {
         let dns_expire_at = now + ttl.max(Duration::from_secs(30));
 
         if let Some(existing) = map.get_mut(&ip)

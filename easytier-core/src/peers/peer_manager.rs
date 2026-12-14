@@ -3010,7 +3010,6 @@ impl PeerOutboundPacketRouter {
         candidates
             .iter()
             .find(|c| !c.unusable)
-            .or_else(|| candidates.first())
             .map(|c| c.peer_id)
     }
 

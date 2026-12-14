@@ -14,6 +14,7 @@ use std::{
 };
 
 use anyhow::{Context as _, anyhow};
+use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use hickory_proto::{
     op::{Message, MessageType, ResponseCode},
@@ -22,6 +23,7 @@ use hickory_proto::{
 };
 
 use super::{
+    CatProxySnapshot,
     decision::IpDecisionCache,
     rules::{DnsEvalOutcome, PolicyTarget, RuleEngineHandle, normalize_domain},
 };
@@ -46,6 +48,7 @@ pub type ProxyIpHook = Arc<dyn Fn(Ipv4Addr) + Send + Sync>;
 
 #[derive(Clone)]
 pub struct SplitDnsHandler {
+    snapshot: Option<Arc<ArcSwap<CatProxySnapshot>>>,
     rules: RuleEngineHandle,
     cache: Arc<IpDecisionCache>,
     domestic: Vec<SocketAddr>,
@@ -64,6 +67,7 @@ impl SplitDnsHandler {
         on_proxy_ip: Option<ProxyIpHook>,
     ) -> Self {
         Self {
+            snapshot: None,
             rules,
             cache,
             domestic,
@@ -71,6 +75,11 @@ impl SplitDnsHandler {
             upstream,
             on_proxy_ip,
         }
+    }
+
+    pub fn with_snapshot(mut self, snapshot: Arc<ArcSwap<CatProxySnapshot>>) -> Self {
+        self.snapshot = Some(snapshot);
+        self
     }
 
     /// Process a single raw DNS wire query and return the raw DNS wire response.
@@ -83,11 +92,38 @@ impl SplitDnsHandler {
         let qname = normalize_domain(&query.name().to_utf8());
         let qtype = query.query_type();
 
-        let engine = self.rules.load();
+        let (engine, captured_generation, domestic, overseas) =
+            if let Some(snapshot_handle) = &self.snapshot {
+                let snap = snapshot_handle.load();
+                (
+                    snap.compiled.clone(),
+                    snap.generation,
+                    snap.config.dns.domestic.clone(),
+                    snap.config.dns.overseas.clone(),
+                )
+            } else {
+                let generation = self.cache.current_generation();
+                let engine = Arc::clone(&self.rules.load());
+                (
+                    engine,
+                    generation,
+                    self.domestic.clone(),
+                    self.overseas.clone(),
+                )
+            };
         match engine.eval_domain(&qname) {
             DnsEvalOutcome::Matched(matched) => {
-                self.finish_for_target(&req, &qname, qtype, query_wire, &matched.target)
-                    .await
+                self.finish_for_target(
+                    &req,
+                    &qname,
+                    qtype,
+                    query_wire,
+                    &matched.target,
+                    captured_generation,
+                    &domestic,
+                    &overseas,
+                )
+                .await
             }
             DnsEvalOutcome::NeedIpResolve {
                 resume_from,
@@ -95,7 +131,7 @@ impl SplitDnsHandler {
                 ..
             } => {
                 let dom_resp = self
-                    .exchange_any(&self.domestic, query_wire)
+                    .exchange_any(&domestic, query_wire)
                     .await
                     .context("domestic pre-resolve DNS query failed")?;
                 let ips = extract_all_ips(&dom_resp);
@@ -109,18 +145,28 @@ impl SplitDnsHandler {
                     PolicyTarget::Reject => build_empty_response(&req, ResponseCode::NXDomain),
                     PolicyTarget::ExitGroup(_) => {
                         // Discard domestic pre-resolve result to prevent DNS pollution!
-                        self.finish_for_target(&req, &qname, qtype, query_wire, &final_target)
-                            .await
+                        self.finish_for_target(
+                            &req,
+                            &qname,
+                            qtype,
+                            query_wire,
+                            &final_target,
+                            captured_generation,
+                            &domestic,
+                            &overseas,
+                        )
+                        .await
                     }
                 }
             }
             DnsEvalOutcome::NoMatch { .. } => self
-                .exchange_any(&self.domestic, query_wire)
+                .exchange_any(&domestic, query_wire)
                 .await
                 .context("domestic fallback DNS query failed"),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn finish_for_target(
         &self,
         req: &Message,
@@ -128,11 +174,14 @@ impl SplitDnsHandler {
         qtype: RecordType,
         query_wire: &[u8],
         target: &PolicyTarget,
+        captured_generation: u64,
+        domestic: &[SocketAddr],
+        overseas: &[SocketAddr],
     ) -> anyhow::Result<Vec<u8>> {
         match target {
             PolicyTarget::Reject => build_empty_response(req, ResponseCode::NXDomain),
             PolicyTarget::Direct => self
-                .exchange_any(&self.domestic, query_wire)
+                .exchange_any(domestic, query_wire)
                 .await
                 .context("domestic DNS query failed"),
             PolicyTarget::ExitGroup(_) => {
@@ -141,11 +190,12 @@ impl SplitDnsHandler {
                 }
 
                 let resp_wire = self
-                    .exchange_any(&self.overseas, query_wire)
+                    .exchange_any(overseas, query_wire)
                     .await
                     .context("overseas DNS query failed")?;
 
-                // Write IP decisions & install routes BEFORE returning DNS reply to client.
+                // Write IP decisions & install routes BEFORE returning DNS reply to client,
+                // dropping stale pre-reload responses whose generation no longer matches.
                 let now = Instant::now();
                 for (ip, ttl_secs) in extract_ipv4_answers(&resp_wire) {
                     if !is_proxyable_ipv4(ip) {
@@ -157,9 +207,14 @@ impl SplitDnsHandler {
                         continue;
                     }
                     let ttl = Duration::from_secs(u64::from(ttl_secs));
-                    let updated = self
-                        .cache
-                        .record(ip, target.clone(), Some(qname), ttl, now);
+                    let updated = self.cache.record_if_generation(
+                        ip,
+                        target.clone(),
+                        Some(qname),
+                        ttl,
+                        now,
+                        captured_generation,
+                    );
                     if updated && let Some(hook) = &self.on_proxy_ip {
                         hook(ip);
                     }

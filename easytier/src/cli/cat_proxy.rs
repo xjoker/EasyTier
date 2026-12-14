@@ -109,6 +109,7 @@ impl CatProxyCommand {
 #[cfg(unix)]
 fn send_sighup_reload(pid: Option<u32>) -> anyhow::Result<()> {
     let pids = match pid {
+        Some(0) => return Err(anyhow!("--pid must be a positive process ID (>= 1)")),
         Some(p) => vec![p],
         None => {
             let output = std::process::Command::new("pgrep")
@@ -128,6 +129,7 @@ fn send_sighup_reload(pid: Option<u32>) -> anyhow::Result<()> {
             let parsed: Vec<u32> = stdout
                 .lines()
                 .filter_map(|line| line.trim().parse::<u32>().ok())
+                .filter(|&p| p > 0)
                 .collect();
             if parsed.is_empty() {
                 return Err(anyhow!(
@@ -156,8 +158,31 @@ fn send_sighup_reload(pid: Option<u32>) -> anyhow::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn send_sighup_reload(_pid: Option<u32>) -> anyhow::Result<()> {
+fn send_sighup_reload(pid: Option<u32>) -> anyhow::Result<()> {
+    if pid == Some(0) {
+        return Err(anyhow!("--pid must be a positive process ID (>= 1)"));
+    }
     Err(anyhow!(
         "SIGHUP hot reload is only supported on Unix systems"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reload_rejects_pid_zero() {
+        let err = CatProxyCommand::Reload {
+            config: None,
+            pid: Some(0),
+        }
+        .run()
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("--pid must be a positive process ID (>= 1)"),
+            "unexpected error: {err}"
+        );
+    }
 }

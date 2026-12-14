@@ -403,7 +403,15 @@ fn parse_exits_map(
         let mut nodes = Vec::new();
         let mut fail_action = FailAction::Reject;
         let mut mode = ExitSelectionMode::Auto;
+        let mut seen_fields = HashSet::new();
         for (fk, fv) in fields {
+            if !seen_fields.insert(fk.text.as_str()) {
+                return Err(YamlError::new(
+                    file,
+                    fk.line,
+                    format!("duplicate key `{}` in exit group `{name}`", fk.text),
+                ));
+            }
             match fk.text.as_str() {
                 "nodes" => {
                     nodes = parse_ipv4_list(file, fv)?;

@@ -34,7 +34,7 @@ rust_i18n::i18n!("locales", fallback = "en");
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::process::ExitCode {
     #[cfg(unix)]
-    spawn_cat_proxy_sighup_handler();
+    easytier_core::cat_proxy::set_sighup_installer(spawn_cat_proxy_sighup_handler);
 
     core::main().await
 }
@@ -45,7 +45,20 @@ fn spawn_cat_proxy_sighup_handler() {
         Ok(mut sighup) => {
             tokio::spawn(async move {
                 while sighup.recv().await.is_some() {
-                    let results = easytier_core::cat_proxy::reload_all_active();
+                    let results = match tokio::task::spawn_blocking(
+                        easytier_core::cat_proxy::reload_all_active,
+                    )
+                    .await
+                    {
+                        Ok(results) => results,
+                        Err(err) => {
+                            tracing::error!(
+                                error = %err,
+                                "cat_proxy hot reload blocking task failed (SIGHUP)"
+                            );
+                            continue;
+                        }
+                    };
                     if results.is_empty() {
                         tracing::info!(
                             "SIGHUP received, but no active cat_proxy runtime is registered"

@@ -913,7 +913,7 @@ fn priority_exit_selection_strict_ordered_failover() {
         Some(20)
     );
 
-    // 3. All online nodes degraded (unusable) -> falls back to first online node in `nodes:` order.
+    // 3. All online nodes degraded (unusable) -> None (allowing `fail-action: default | reject` to trigger).
     let all_degraded = vec![
         ExitCandidate {
             peer_id: 10,
@@ -930,7 +930,7 @@ fn priority_exit_selection_strict_ordered_failover() {
     ];
     assert_eq!(
         PeerOutboundPacketRouter::select_priority_exit_peer(&all_degraded),
-        Some(10)
+        None
     );
 
     // 4. All nodes offline -> None (allowing `fail-action: default | reject` to trigger).
@@ -1088,4 +1088,344 @@ rules:
     assert_eq!(rt.default_exit_nodes(), vec![Ipv4Addr::new(10, 144, 0, 11)]);
 
     unregister_active_runtime(&rt);
+}
+
+#[test]
+fn exit_group_duplicate_mode_key_is_rejected() {
+    let yaml = r#"
+enabled: true
+exits:
+  ai:
+    mode: auto
+    mode: priority
+    nodes:
+      - 10.144.0.20
+"#;
+    let err = CatProxyConfig::parse_str("dup_mode.yaml", Path::new("."), yaml).unwrap_err();
+    assert!(
+        err.to_string().contains("duplicate key `mode`"),
+        "expected duplicate mode error, got: {err}"
+    );
+}
+
+#[test]
+fn stale_generation_insert_cannot_override_reloaded_reject_rule() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("config.yaml");
+
+    let yaml_v1 = r#"
+enabled: true
+exits:
+  ai:
+    mode: auto
+    nodes:
+      - 10.144.0.20
+rules:
+  - DOMAIN-SUFFIX,service.example.com,ai
+  - IP-CIDR,203.0.113.0/24,ai,no-resolve
+  - MATCH,DIRECT
+"#;
+    std::fs::write(&cfg_path, yaml_v1).unwrap();
+
+    let cfg = CatProxyConfig::load_from_file(&cfg_path).unwrap();
+    let rt = CatProxyRuntime::from_config(cfg).unwrap();
+
+    // Capture generation 1 (ai) before reload.
+    let gen1 = rt.snapshot().generation;
+    assert_eq!(gen1, 1);
+    assert_eq!(rt.cache().current_generation(), 1);
+
+    // Reload to v2 where 203.0.113.0/24 is REJECT, advancing generation to 2.
+    let yaml_v2 = r#"
+enabled: true
+exits:
+  ai:
+    mode: auto
+    nodes:
+      - 10.144.0.20
+rules:
+  - DOMAIN-SUFFIX,service.example.com,REJECT
+  - IP-CIDR,203.0.113.0/24,REJECT,no-resolve
+  - MATCH,DIRECT
+"#;
+    std::fs::write(&cfg_path, yaml_v2).unwrap();
+    rt.reload_from_file().unwrap();
+
+    assert_eq!(rt.snapshot().generation, 2);
+    assert_eq!(rt.cache().current_generation(), 2);
+
+    // Attempt stale insert captured under generation 1 (`ai`) -> MUST be silently dropped.
+    let target_ip = Ipv4Addr::new(203, 0, 113, 55);
+    let inserted = rt.cache().record_if_generation(
+        target_ip,
+        PolicyTarget::ExitGroup("ai".to_owned()),
+        Some("service.example.com"),
+        Duration::from_secs(300),
+        Instant::now(),
+        gen1,
+    );
+    assert!(!inserted, "stale generation 1 insert must be dropped");
+    assert!(rt.cache().is_empty());
+
+    // resolve_ipv4 MUST still return Reject from reloaded v2 rules.
+    assert_eq!(rt.resolve_ipv4(target_ip), CatProxyIpv4Action::Reject);
+}
+
+#[tokio::test]
+async fn inflight_dns_response_from_old_generation_does_not_override_reloaded_reject() {
+    struct GatedDnsUpstream {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        reply_ip: Ipv4Addr,
+    }
+
+    #[async_trait]
+    impl DnsUpstream for GatedDnsUpstream {
+        async fn exchange(
+            &self,
+            _server: SocketAddr,
+            query_wire: &[u8],
+        ) -> anyhow::Result<Vec<u8>> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(build_dns_response(
+                query_wire,
+                vec![(
+                    "service.example.com".to_owned(),
+                    RecordType::A,
+                    RData::A(hickory_proto::rr::rdata::A(self.reply_ip)),
+                    120,
+                )],
+            ))
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("config.yaml");
+
+    let yaml_v1 = r#"
+enabled: true
+exits:
+  ai:
+    mode: auto
+    nodes:
+      - 10.144.0.20
+dns:
+  domestic:
+    - 127.0.0.1:5301
+  overseas:
+    - 127.0.0.1:5302
+rules:
+  - DOMAIN-SUFFIX,service.example.com,ai
+  - IP-CIDR,203.0.113.0/24,ai,no-resolve
+  - MATCH,DIRECT
+"#;
+    std::fs::write(&cfg_path, yaml_v1).unwrap();
+
+    let cfg = CatProxyConfig::load_from_file(&cfg_path).unwrap();
+    let rt = Arc::new(CatProxyRuntime::from_config(cfg).unwrap());
+    let target_ip = Ipv4Addr::new(203, 0, 113, 55);
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let upstream = Arc::new(GatedDnsUpstream {
+        entered: entered.clone(),
+        release: release.clone(),
+        reply_ip: target_ip,
+    });
+    let hook_ips = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let hook_ips_clone = hook_ips.clone();
+
+    let handler = SplitDnsHandler::new(
+        rt.rules().clone(),
+        rt.cache().clone(),
+        rt.snapshot().config.dns.domestic.clone(),
+        rt.snapshot().config.dns.overseas.clone(),
+        upstream,
+        Some(Arc::new(move |ip| hook_ips_clone.lock().push(ip))),
+    )
+    .with_snapshot(rt.snapshot_handle());
+
+    // Start DNS query under generation 1 (`ai`); it pauses inside upstream DNS.
+    let handler_clone = handler.clone();
+    let query_task = tokio::spawn(async move {
+        handler_clone
+            .handle_query_wire(&build_dns_query("service.example.com", RecordType::A))
+            .await
+    });
+
+    entered.notified().await;
+
+    // While query is in-flight, hot-reload to v2 where the rule is REJECT (generation 2).
+    let yaml_v2 = r#"
+enabled: true
+exits:
+  ai:
+    mode: auto
+    nodes:
+      - 10.144.0.20
+dns:
+  domestic:
+    - 127.0.0.1:5301
+  overseas:
+    - 127.0.0.1:5302
+rules:
+  - DOMAIN-SUFFIX,service.example.com,REJECT
+  - IP-CIDR,203.0.113.0/24,REJECT,no-resolve
+  - MATCH,DIRECT
+"#;
+    std::fs::write(&cfg_path, yaml_v2).unwrap();
+    rt.reload_from_file().unwrap();
+    assert_eq!(rt.snapshot().generation, 2);
+
+    // Release stale upstream DNS response from generation 1.
+    release.notify_one();
+    query_task.await.unwrap().unwrap();
+
+    // Stale pre-reload decision must NOT enter cache or invoke route hook; resolve_ipv4 stays Reject.
+    assert!(rt.cache().is_empty());
+    assert!(hook_ips.lock().is_empty());
+    assert_eq!(rt.resolve_ipv4(target_ip), CatProxyIpv4Action::Reject);
+}
+
+#[tokio::test]
+async fn hot_reload_updates_dns_upstreams_and_reports_restart_required_fields() {
+    struct RecordingUpstream {
+        seen_servers: Arc<parking_lot::Mutex<Vec<SocketAddr>>>,
+    }
+
+    #[async_trait]
+    impl DnsUpstream for RecordingUpstream {
+        async fn exchange(
+            &self,
+            server: SocketAddr,
+            query_wire: &[u8],
+        ) -> anyhow::Result<Vec<u8>> {
+            self.seen_servers.lock().push(server);
+            Ok(build_dns_response(
+                query_wire,
+                vec![(
+                    "service.example.com".to_owned(),
+                    RecordType::A,
+                    RData::A(hickory_proto::rr::rdata::A(Ipv4Addr::new(203, 0, 113, 88))),
+                    60,
+                )],
+            ))
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("config.yaml");
+
+    let yaml_v1 = r#"
+enabled: true
+apply-routes: false
+route-mode: auto
+exits:
+  ai:
+    mode: auto
+    nodes:
+      - 10.144.0.20
+dns:
+  listen:
+    - 127.0.0.1:5353
+  domestic:
+    - 127.0.0.1:5301
+  overseas:
+    - 127.0.0.1:5302
+rules:
+  - DOMAIN-SUFFIX,service.example.com,ai
+  - MATCH,DIRECT
+"#;
+    std::fs::write(&cfg_path, yaml_v1).unwrap();
+
+    let rt = Arc::new(CatProxyRuntime::from_config(CatProxyConfig::load_from_file(&cfg_path).unwrap()).unwrap());
+    let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let handler = SplitDnsHandler::new(
+        rt.rules().clone(),
+        rt.cache().clone(),
+        rt.snapshot().config.dns.domestic.clone(),
+        rt.snapshot().config.dns.overseas.clone(),
+        Arc::new(RecordingUpstream {
+            seen_servers: seen.clone(),
+        }),
+        None,
+    )
+    .with_snapshot(rt.snapshot_handle());
+
+    // Query under v1 -> uses 127.0.0.1:5302.
+    handler
+        .handle_query_wire(&build_dns_query("service.example.com", RecordType::A))
+        .await
+        .unwrap();
+    assert_eq!(
+        *seen.lock(),
+        vec!["127.0.0.1:5302".parse::<SocketAddr>().unwrap()]
+    );
+
+    // Reload v2 changing only hot-reloadable dns.overseas -> no restart-required fields,
+    // and next DNS query immediately uses 127.0.0.1:5309!
+    let yaml_v2 = r#"
+enabled: true
+apply-routes: false
+route-mode: auto
+exits:
+  ai:
+    mode: auto
+    nodes:
+      - 10.144.0.20
+dns:
+  listen:
+    - 127.0.0.1:5353
+  domestic:
+    - 127.0.0.1:5301
+  overseas:
+    - 127.0.0.1:5309
+rules:
+  - DOMAIN-SUFFIX,service.example.com,ai
+  - MATCH,DIRECT
+"#;
+    std::fs::write(&cfg_path, yaml_v2).unwrap();
+    let summary_v2 = rt.reload_from_file().unwrap();
+    assert!(summary_v2.restart_required_fields.is_empty());
+
+    handler
+        .handle_query_wire(&build_dns_query("service.example.com", RecordType::A))
+        .await
+        .unwrap();
+    assert_eq!(
+        *seen.lock(),
+        vec![
+            "127.0.0.1:5302".parse::<SocketAddr>().unwrap(),
+            "127.0.0.1:5309".parse::<SocketAddr>().unwrap(),
+        ]
+    );
+
+    // Reload v3 changing restart-only fields -> explicitly reported in ReloadSummary.
+    let yaml_v3 = r#"
+enabled: false
+apply-routes: true
+route-mode: dynamic_32
+exits:
+  ai:
+    mode: auto
+    nodes:
+      - 10.144.0.20
+dns:
+  listen:
+    - 127.0.0.1:5354
+  domestic:
+    - 127.0.0.1:5301
+  overseas:
+    - 127.0.0.1:5309
+rules:
+  - DOMAIN-SUFFIX,service.example.com,ai
+  - MATCH,DIRECT
+"#;
+    std::fs::write(&cfg_path, yaml_v3).unwrap();
+    let summary_v3 = rt.reload_from_file().unwrap();
+    assert_eq!(
+        summary_v3.restart_required_fields,
+        vec!["enabled", "apply-routes", "route-mode", "dns.listen"]
+    );
 }

@@ -39,12 +39,14 @@ pub enum CatProxyIpv4Action {
     },
 }
 
-/// Atomically swappable snapshot containing both `CatProxyConfig` and its `CompiledRuleEngine`
-/// so config and rules are always swapped together in a single lock-free operation.
+/// Atomically swappable snapshot containing `CatProxyConfig`, its `CompiledRuleEngine`,
+/// and the monotonic reload `generation` so config, rules, and generation are always swapped
+/// together in a single lock-free operation.
 #[derive(Debug, Clone)]
 pub struct CatProxySnapshot {
     pub config: CatProxyConfig,
     pub compiled: Arc<CompiledRuleEngine>,
+    pub generation: u64,
 }
 
 /// Summary returned by [`CatProxyRuntime::reload_from_file`] on a successful hot reload.
@@ -54,17 +56,42 @@ pub struct ReloadSummary {
     pub rule_count: usize,
     pub exit_group_count: usize,
     pub cleared_cache_entries: usize,
+    pub restart_required_fields: Vec<&'static str>,
 }
 
 static ACTIVE_RUNTIMES: LazyLock<parking_lot::Mutex<Vec<Weak<CatProxyRuntime>>>> =
     LazyLock::new(|| parking_lot::Mutex::new(Vec::new()));
 
+static SIGHUP_INSTALLER: LazyLock<parking_lot::Mutex<Option<fn()>>> =
+    LazyLock::new(|| parking_lot::Mutex::new(None));
+
+/// Register a one-shot Unix SIGHUP installer callback invoked lazily when the first active
+/// `CatProxyRuntime` is registered, so processes without `cat_proxy` enabled keep default
+/// `SIGHUP` termination behavior.
+pub fn set_sighup_installer(installer: fn()) {
+    let has_active = {
+        let mut list = ACTIVE_RUNTIMES.lock();
+        list.retain(|w| w.strong_count() > 0);
+        !list.is_empty()
+    };
+    if has_active {
+        installer();
+    } else {
+        *SIGHUP_INSTALLER.lock() = Some(installer);
+    }
+}
+
 /// Register a live `CatProxyRuntime` so process-wide reload triggers (e.g. Unix `SIGHUP`)
 /// can hot-reload it without restarting the process or dropping tunnels.
 pub fn register_active_runtime(runtime: &Arc<CatProxyRuntime>) {
-    let mut list = ACTIVE_RUNTIMES.lock();
-    list.retain(|w| w.strong_count() > 0 && !std::ptr::eq(w.as_ptr(), Arc::as_ptr(runtime)));
-    list.push(Arc::downgrade(runtime));
+    {
+        let mut list = ACTIVE_RUNTIMES.lock();
+        list.retain(|w| w.strong_count() > 0 && !std::ptr::eq(w.as_ptr(), Arc::as_ptr(runtime)));
+        list.push(Arc::downgrade(runtime));
+    }
+    if let Some(installer) = SIGHUP_INSTALLER.lock().take() {
+        installer();
+    }
 }
 
 /// Unregister a `CatProxyRuntime` from the process-wide reload registry.
@@ -102,26 +129,52 @@ pub fn reload_all_active() -> Vec<(String, Result<ReloadSummary, YamlError>)> {
 
 /// Active `cat_proxy` runtime attached to `PeerManagerCore` / `PeerOutboundPacketRouter`.
 pub struct CatProxyRuntime {
-    snapshot: ArcSwap<CatProxySnapshot>,
+    snapshot: Arc<ArcSwap<CatProxySnapshot>>,
     rules: RuleEngineHandle,
     cache: Arc<IpDecisionCache>,
+    reload_lock: parking_lot::Mutex<()>,
+    startup_enabled: bool,
+    startup_apply_routes: bool,
+    startup_route_mode: config::RouteMode,
+    startup_dns_listen: Vec<SocketAddr>,
 }
 
 impl CatProxyRuntime {
     pub fn from_config(config: CatProxyConfig) -> Result<Self, YamlError> {
         let compiled = Arc::new(CompiledRuleEngine::compile(&config)?);
         let rules = RuleEngineHandle::from_arc(compiled.clone());
-        let snapshot = ArcSwap::from_pointee(CatProxySnapshot { config, compiled });
+        let cache = Arc::new(IpDecisionCache::default());
+        let generation = cache.current_generation();
+        let startup_enabled = config.enabled;
+        let startup_apply_routes = config.apply_routes;
+        let startup_route_mode = config.route_mode;
+        let startup_dns_listen = config.dns.listen.clone();
+        let snapshot = Arc::new(ArcSwap::from_pointee(CatProxySnapshot {
+            config,
+            compiled,
+            generation,
+        }));
         Ok(Self {
             snapshot,
             rules,
-            cache: Arc::new(IpDecisionCache::default()),
+            cache,
+            reload_lock: parking_lot::Mutex::new(()),
+            startup_enabled,
+            startup_apply_routes,
+            startup_route_mode,
+            startup_dns_listen,
         })
     }
 
-    /// Lock-free load of the current atomic `(CatProxyConfig, CompiledRuleEngine)` snapshot.
+    /// Lock-free load of the current atomic `(CatProxyConfig, CompiledRuleEngine, generation)` snapshot.
     pub fn snapshot(&self) -> arc_swap::Guard<Arc<CatProxySnapshot>> {
         self.snapshot.load()
+    }
+
+    /// Shared handle to the atomic snapshot swapper (used by `SplitDnsHandler` to capture
+    /// `(rules, generation)` atomically before querying upstream DNS).
+    pub fn snapshot_handle(&self) -> Arc<ArcSwap<CatProxySnapshot>> {
+        self.snapshot.clone()
     }
 
     pub fn config(&self) -> CatProxyConfig {
@@ -145,6 +198,7 @@ impl CatProxyRuntime {
     ///
     /// On any parse or compile error, returns `Err` and leaves the live snapshot and cache untouched.
     pub fn reload_from_file(&self) -> Result<ReloadSummary, YamlError> {
+        let _reload_guard = self.reload_lock.lock();
         let source_file = self.snapshot.load().config.source_file.clone();
         if source_file.is_empty() {
             return Err(YamlError::new(
@@ -159,20 +213,42 @@ impl CatProxyRuntime {
         let rule_count = next_compiled.rules().len();
         let exit_group_count = next_config.exits.len();
 
+        let mut restart_required_fields = Vec::new();
+        if next_config.enabled != self.startup_enabled {
+            restart_required_fields.push("enabled");
+        }
+        if next_config.apply_routes != self.startup_apply_routes {
+            restart_required_fields.push("apply-routes");
+        }
+        if next_config.route_mode != self.startup_route_mode {
+            restart_required_fields.push("route-mode");
+        }
+        if next_config.dns.listen != self.startup_dns_listen {
+            restart_required_fields.push("dns.listen");
+        }
+        if !restart_required_fields.is_empty() {
+            tracing::warn!(
+                source_file = %source_file,
+                fields = ?restart_required_fields,
+                "cat_proxy hot reload applied rules/exits/dns upstreams, but changes to these fields require a process restart to take effect"
+            );
+        }
+
+        let (next_generation, cleared_cache_entries) = self.cache.advance_generation_and_clear();
         let next_snapshot = Arc::new(CatProxySnapshot {
             config: next_config,
             compiled: next_compiled.clone(),
+            generation: next_generation,
         });
         self.snapshot.store(next_snapshot);
         self.rules.swap_arc(next_compiled);
-
-        let cleared_cache_entries = self.cache.clear();
 
         Ok(ReloadSummary {
             source_file,
             rule_count,
             exit_group_count,
             cleared_cache_entries,
+            restart_required_fields,
         })
     }
 
@@ -533,7 +609,8 @@ mod service_impl {
                 cfg.dns.overseas.clone(),
                 self.upstream.clone(),
                 on_proxy_ip,
-            );
+            )
+            .with_snapshot(self.runtime.snapshot_handle());
             *self.dns_handler.lock() = Some(handler.clone());
 
             if !cfg.dns.listen.is_empty() {
