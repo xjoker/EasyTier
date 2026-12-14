@@ -39,6 +39,7 @@ use crate::tunnel::TransportSample;
 
 /// Combined per-connection or per-link quality + FSM + cost record.
 const UDP_QOS_COOLDOWN_LADDER_SECS: [u64; 4] = [120, 300, 900, 1800];
+const UDP_QOS_PERSIST_TTL_SECS: u64 = 86_400;
 const UDP_QOS_CLEAR_CLEAN_LOAD_SAMPLES: u32 = 3;
 const UDP_QOS_LOSS_THRESHOLD: f64 = 0.20;
 const UDP_QOS_SEVERE_SINGLE_LOSS: f64 = 0.50;
@@ -48,6 +49,46 @@ struct LinkUdpQosCooldown {
     until: Instant,
     strikes: u32,
     remote_ip: Option<std::net::IpAddr>,
+    /// True once cooldown has latched: idle Pongs never clear probation; only
+    /// verified clean high-rate delivery (>= 8 Mbps, < 1% loss) or a remote IP
+    /// change restores normal UDP priority over healthy TCP.
+    probation: bool,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct PersistedCooldownEntry {
+    src: PeerId,
+    dst: PeerId,
+    remote_ip: Option<std::net::IpAddr>,
+    strikes: u32,
+    expires_unix_secs: u64,
+}
+
+fn udp_qos_state_path() -> Option<std::path::PathBuf> {
+    if let Ok(p) = std::env::var("ET_UDP_QOS_STATE_FILE") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return Some(std::path::PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(dir) = std::env::var("ET_STATE_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return Some(std::path::PathBuf::from(trimmed).join("udp_qos_cooldowns.json"));
+        }
+    }
+    let var_lib = std::path::Path::new("/var/lib/easytier");
+    if var_lib.is_dir() {
+        return Some(var_lib.join("udp_qos_cooldowns.json"));
+    }
+    None
+}
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn udp_qos_cooldown_duration(strikes: u32) -> Duration {
@@ -66,6 +107,7 @@ struct TrackedPath {
     outbound_data_rate: Option<(Instant, f64)>,
     remote_ip: Option<std::net::IpAddr>,
     udp_qos_cooldown_until: Option<Instant>,
+    udp_qos_probation: bool,
     udp_qos_strikes: u32,
     udp_qos_clean_load_samples: u32,
     udp_qos_loss_streak: u32,
@@ -83,6 +125,7 @@ impl TrackedPath {
             outbound_data_rate: None,
             remote_ip: None,
             udp_qos_cooldown_until: None,
+            udp_qos_probation: false,
             udp_qos_strikes: 0,
             udp_qos_clean_load_samples: 0,
             udp_qos_loss_streak: 0,
@@ -90,14 +133,18 @@ impl TrackedPath {
     }
 
     fn inherit_link_cooldown(&mut self, now: Instant, cd: LinkUdpQosCooldown) {
-        if self.transport != TransportKind::Udp || now >= cd.until {
+        if self.transport != TransportKind::Udp {
             return;
         }
-        if self
-            .udp_qos_cooldown_until
-            .is_none_or(|cur| cd.until > cur)
+        if now < cd.until
+            && self
+                .udp_qos_cooldown_until
+                .is_none_or(|cur| cd.until > cur)
         {
             self.udp_qos_cooldown_until = Some(cd.until);
+        }
+        if cd.probation || now < cd.until {
+            self.udp_qos_probation = true;
         }
         self.udp_qos_strikes = self.udp_qos_strikes.max(cd.strikes);
         self.udp_qos_clean_load_samples = 0;
@@ -105,6 +152,7 @@ impl TrackedPath {
 
     fn clear_udp_qos_cooldown(&mut self) {
         self.udp_qos_cooldown_until = None;
+        self.udp_qos_probation = false;
         self.udp_qos_strikes = 0;
         self.udp_qos_clean_load_samples = 0;
         self.udp_qos_loss_streak = 0;
@@ -113,7 +161,8 @@ impl TrackedPath {
 
     fn udp_qos_cooldown_active(&self, now: Instant) -> bool {
         self.transport == TransportKind::Udp
-            && self.udp_qos_cooldown_until.is_some_and(|until| now < until)
+            && (self.udp_qos_probation
+                || self.udp_qos_cooldown_until.is_some_and(|until| now < until))
     }
 
     /// Updates sticky UDP QoS cooldown state. Idle keepalive Pongs never clear an
@@ -160,6 +209,7 @@ impl TrackedPath {
             }
             let dur = udp_qos_cooldown_duration(self.udp_qos_strikes);
             self.udp_qos_cooldown_until = Some(now + dur);
+            self.udp_qos_probation = true;
             self.udp_qos_clean_load_samples = 0;
             return;
         }
@@ -171,10 +221,7 @@ impl TrackedPath {
         if clean_high_load {
             self.udp_qos_clean_load_samples = self.udp_qos_clean_load_samples.saturating_add(1);
             if self.udp_qos_clean_load_samples >= UDP_QOS_CLEAR_CLEAN_LOAD_SAMPLES {
-                self.udp_qos_cooldown_until = None;
-                self.udp_qos_strikes = 0;
-                self.udp_qos_clean_load_samples = 0;
-                self.tracker.clear_qos_throttled();
+                self.clear_udp_qos_cooldown();
             }
         } else if raw.fast_5s.delivered_goodput_bps >= ACTIVE_LOAD_GOODPUT_THRESHOLD_BPS {
             self.udp_qos_clean_load_samples = 0;
@@ -318,13 +365,87 @@ pub struct PathQualityRegistry {
     dampers: DashMap<(PeerId, PeerId), AdvertDamper>,
     /// Link-level sticky UDP QoS cooldown shared across reconnected/re-punched UDP PeerConnIds.
     udp_qos_cooldowns: DashMap<(PeerId, PeerId), LinkUdpQosCooldown>,
+    /// Optional persistence file (only enabled on `global()` or explicit `load_cooldowns_from`).
+    persist_path: Option<std::path::PathBuf>,
     version: AtomicU64,
 }
 
 impl PathQualityRegistry {
     pub fn global() -> &'static Self {
         static INSTANCE: OnceLock<PathQualityRegistry> = OnceLock::new();
-        INSTANCE.get_or_init(PathQualityRegistry::default)
+        INSTANCE.get_or_init(|| {
+            let mut reg = PathQualityRegistry::default();
+            if let Some(path) = udp_qos_state_path() {
+                reg.load_cooldowns_from(&path, Instant::now());
+                reg.persist_path = Some(path);
+            }
+            reg
+        })
+    }
+
+    fn load_cooldowns_from(&self, path: &std::path::Path, now: Instant) {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let Ok(entries) = serde_json::from_str::<Vec<PersistedCooldownEntry>>(&raw) else {
+            return;
+        };
+        let now_unix = unix_now_secs();
+        for e in entries {
+            if e.expires_unix_secs <= now_unix {
+                continue;
+            }
+            let remaining = (e.expires_unix_secs - now_unix).min(UDP_QOS_PERSIST_TTL_SECS);
+            self.udp_qos_cooldowns.insert(
+                (e.src, e.dst),
+                LinkUdpQosCooldown {
+                    until: now + Duration::from_secs(remaining),
+                    strikes: e.strikes.clamp(1, 4),
+                    remote_ip: e.remote_ip,
+                    probation: true,
+                },
+            );
+        }
+    }
+
+    fn save_cooldowns_if_configured(&self, now: Instant) {
+        let Some(path) = self.persist_path.as_ref() else {
+            return;
+        };
+        let now_unix = unix_now_secs();
+        let entries: Vec<PersistedCooldownEntry> = self
+            .udp_qos_cooldowns
+            .iter()
+            .filter_map(|item| {
+                let ((src, dst), cd) = (*item.key(), *item.value());
+                let rem = if now < cd.until {
+                    cd.until.saturating_duration_since(now).as_secs()
+                } else if cd.probation {
+                    UDP_QOS_PERSIST_TTL_SECS
+                } else {
+                    return None;
+                };
+                Some(PersistedCooldownEntry {
+                    src,
+                    dst,
+                    remote_ip: cd.remote_ip,
+                    strikes: cd.strikes,
+                    expires_unix_secs: now_unix.saturating_add(rem.max(UDP_QOS_PERSIST_TTL_SECS)),
+                })
+            })
+            .collect();
+        let Ok(json) = serde_json::to_string(&entries) else {
+            return;
+        };
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
+            let _ = std::fs::rename(&tmp, path);
+        }
     }
 
     /// Monotonically increasing version counter bumped whenever a link's damped
@@ -515,19 +636,24 @@ impl PathQualityRegistry {
         );
         entry.update_udp_qos_cooldown(now, None);
         if entry.transport == TransportKind::Udp {
-            if let Some(until) = entry.udp_qos_cooldown_until {
-                if now < until {
-                    self.udp_qos_cooldowns.insert(
-                        link,
-                        LinkUdpQosCooldown {
-                            until,
-                            strikes: entry.udp_qos_strikes,
-                            remote_ip: entry.remote_ip,
-                        },
-                    );
-                }
+            let mut changed = false;
+            if entry.udp_qos_probation || entry.udp_qos_cooldown_until.is_some_and(|u| now < u) {
+                let until = entry.udp_qos_cooldown_until.unwrap_or(now);
+                let prev = self.udp_qos_cooldowns.insert(
+                    link,
+                    LinkUdpQosCooldown {
+                        until,
+                        strikes: entry.udp_qos_strikes.max(1),
+                        remote_ip: entry.remote_ip,
+                        probation: true,
+                    },
+                );
+                changed = prev.is_none_or(|p| p.strikes != entry.udp_qos_strikes || p.remote_ip != entry.remote_ip);
             } else if entry.udp_qos_strikes == 0 {
-                self.udp_qos_cooldowns.remove(&link);
+                changed = self.udp_qos_cooldowns.remove(&link).is_some();
+            }
+            if changed {
+                self.save_cooldowns_if_configured(now);
             }
         }
         let snap = entry.quality_snapshot(now);

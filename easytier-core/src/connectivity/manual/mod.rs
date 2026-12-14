@@ -740,10 +740,20 @@ fn take_dead_connectors_for_reconnect(
 }
 
 fn client_url_is_alive(peer_manager: &PeerManagerCore, url: &Url) -> bool {
-    peer_manager.get_peer_map().is_client_url_alive(url)
+    let alive = peer_manager.get_peer_map().is_client_url_alive(url)
         || peer_manager
             .get_foreign_network_client()
-            .is_client_url_alive(url)
+            .is_client_url_alive(url);
+    if !alive {
+        return false;
+    }
+    let tcp_target = super::direct::configured_tcp_conns();
+    if tcp_target > 1 && url.scheme() == "tcp" {
+        if let Some(peer_id) = peer_manager.get_peer_map().peer_id_for_client_url(url) {
+            return peer_manager.direct_tcp_conn_count(peer_id) >= tcp_target;
+        }
+    }
+    true
 }
 
 async fn resolve_manual_endpoint(

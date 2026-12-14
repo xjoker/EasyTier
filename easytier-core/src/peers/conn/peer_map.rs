@@ -139,6 +139,18 @@ impl PeerMap {
         self.alive_client_urls.lock().contains_key(url)
     }
 
+    pub fn peer_id_for_client_url(&self, url: &url::Url) -> Option<PeerId> {
+        let conn_id = self
+            .alive_client_urls
+            .lock()
+            .get(url)
+            .and_then(|ids| ids.iter().next().copied())?;
+        self.peer_map
+            .iter()
+            .find(|entry| entry.value().get_directly_connections().contains(&conn_id))
+            .map(|entry| *entry.key())
+    }
+
     pub fn get_peer_by_id(&self, peer_id: PeerId) -> Option<Arc<Peer>> {
         self.peer_map.get(&peer_id).map(|v| v.clone())
     }
