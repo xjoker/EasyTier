@@ -484,6 +484,8 @@ pub struct PeerConn {
 
     peer_session_store: Arc<PeerSessionStore>,
     my_encrypt_algo: String,
+    require_pqc_over_proxy: bool,
+    require_encryption_over_proxy: bool,
 }
 
 impl Debug for PeerConn {
@@ -562,6 +564,9 @@ impl PeerConn {
 
         let conn_id = PeerConnId::new_v4();
         let my_encrypt_algo = flags.encryption_algorithm;
+        let security_defaults = crate::config::security::SecurityConfig::default();
+        let require_pqc_over_proxy = security_defaults.effective_require_pqc_over_proxy();
+        let require_encryption_over_proxy = security_defaults.require_encryption_over_proxy;
 
         PeerConn {
             conn_id,
@@ -602,17 +607,80 @@ impl PeerConn {
 
             peer_session_store,
             my_encrypt_algo,
+            require_pqc_over_proxy,
+            require_encryption_over_proxy,
         }
     }
 
+    pub fn is_untrusted_proxy_link(&self) -> bool {
+        self.tunnel_info.as_ref().is_some_and(|info| {
+            crate::config::security::is_untrusted_proxy_tunnel(
+                &info.tunnel_type,
+                info.remote_addr.as_ref().map(|u| u.url.as_str()),
+            ) || info.resolved_remote_addr.as_ref().is_some_and(|u| {
+                crate::config::security::is_untrusted_proxy_tunnel(
+                    &info.tunnel_type,
+                    Some(u.url.as_str()),
+                )
+            })
+        })
+    }
+
+    fn tunnel_type_label(&self) -> &str {
+        self.tunnel_info
+            .as_ref()
+            .map(|info| info.tunnel_type.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown")
+    }
+
     fn pqc_policy(&self) -> PqcPolicy {
-        PqcPolicy::effective(&self.context.flags().pqc_policy)
+        PqcPolicy::effective_for_link(
+            &self.context.flags().pqc_policy,
+            self.is_untrusted_proxy_link(),
+            self.require_pqc_over_proxy,
+        )
+    }
+
+    /// Refuses plaintext data-plane handshakes over untrusted proxy links when
+    /// `require_encryption_over_proxy` is enabled.
+    ///
+    /// When `[secure_mode]` is active, `PeerSessionTunnelFilter` encrypts the
+    /// entire data plane with per-session AEAD keys even if global
+    /// `enable_encryption` is `false`.
+    fn enforce_proxy_encryption_policy(&self) -> Result<(), Error> {
+        if !self.is_untrusted_proxy_link() || !self.require_encryption_over_proxy {
+            return Ok(());
+        }
+        if !self.is_secure_mode_enabled() && !self.context.flags().enable_encryption {
+            tracing::warn!(
+                tunnel_type = self.tunnel_type_label(),
+                my_peer_id = self.my_peer_id,
+                "refusing unencrypted handshake over untrusted proxy link; inner encryption or [secure_mode] is required"
+            );
+            return Err(Error::WaitRespError(
+                "refusing unencrypted handshake over untrusted proxy link; inner encryption or [secure_mode] is required"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     /// The legacy `HandShake` exchange negotiates no session keys at all, so a
     /// strict policy has to refuse it rather than only police the Noise path.
     fn reject_legacy_handshake_if_strict(&self) -> Result<(), Error> {
         if self.pqc_policy().is_strict() {
+            if self.is_untrusted_proxy_link() && self.require_pqc_over_proxy {
+                tracing::warn!(
+                    tunnel_type = self.tunnel_type_label(),
+                    my_peer_id = self.my_peer_id,
+                    "refusing classical-only handshake over untrusted proxy link; remote peer must support ML-KEM-768 PQC"
+                );
+                return Err(Error::WaitRespError(
+                    "refusing classical-only handshake over untrusted proxy link; remote peer must support ML-KEM-768 PQC"
+                        .to_owned(),
+                ));
+            }
             return Err(Error::WaitRespError(
                 "pqc_policy=strict rejected legacy handshake (requires [secure_mode] on both ends)"
                     .to_owned(),
@@ -1314,6 +1382,17 @@ impl PeerConn {
             }
             (_, None) => {
                 if pqc_policy.is_strict() {
+                    if self.is_untrusted_proxy_link() && self.require_pqc_over_proxy {
+                        tracing::warn!(
+                            tunnel_type = self.tunnel_type_label(),
+                            peer_id = remote_peer_id,
+                            "refusing classical-only handshake over untrusted proxy link; remote peer must support ML-KEM-768 PQC"
+                        );
+                        return Err(Error::WaitRespError(
+                            "refusing classical-only handshake over untrusted proxy link; remote peer must support ML-KEM-768 PQC"
+                                .to_owned(),
+                        ));
+                    }
                     return Err(Error::WaitRespError(
                         "pqc_policy=strict rejected classical responder".to_owned(),
                     ));
@@ -1355,6 +1434,16 @@ impl PeerConn {
             Ok(())
         })?;
         self.record_control_tx(&network.network_name, msg3_len);
+
+        if handshake_is_pqc && self.is_untrusted_proxy_link() {
+            tracing::info!(
+                pqc = "ML-KEM-768+X25519",
+                tunnel_type = self.tunnel_type_label(),
+                peer_id = remote_peer_id,
+                role = "client",
+                "completed hybrid PQC handshake over untrusted proxy link"
+            );
+        }
 
         Ok(NoiseHandshakeResult {
             peer_id: remote_peer_id,
@@ -1513,6 +1602,17 @@ impl PeerConn {
             }
             _ => {
                 if pqc_policy.is_strict() {
+                    if self.is_untrusted_proxy_link() && self.require_pqc_over_proxy {
+                        tracing::warn!(
+                            tunnel_type = self.tunnel_type_label(),
+                            peer_id = remote_peer_id,
+                            "refusing classical-only handshake over untrusted proxy link; remote peer must support ML-KEM-768 PQC"
+                        );
+                        return Err(Error::WaitRespError(
+                            "refusing classical-only handshake over untrusted proxy link; remote peer must support ML-KEM-768 PQC"
+                                .to_owned(),
+                        ));
+                    }
                     return Err(Error::WaitRespError(
                         "pqc_policy=strict rejected classical initiator".to_owned(),
                     ));
@@ -1726,6 +1826,16 @@ impl PeerConn {
             false,
         );
 
+        if handshake_is_pqc && self.is_untrusted_proxy_link() {
+            tracing::info!(
+                pqc = "ML-KEM-768+X25519",
+                tunnel_type = self.tunnel_type_label(),
+                peer_id = remote_peer_id,
+                role = "server",
+                "completed hybrid PQC handshake over untrusted proxy link"
+            );
+        }
+
         Ok(NoiseHandshakeResult {
             peer_id: remote_peer_id,
             pending: Some(pending),
@@ -1930,6 +2040,7 @@ impl PeerConn {
     where
         Fn: FnMut(&mut PeerConn, &str) -> Result<(), Error> + Send,
     {
+        self.enforce_proxy_encryption_policy()?;
         let first_pkt = timeout(
             Duration::from_secs(5),
             self.recv_next_peer_manager_packet(None),
@@ -2003,6 +2114,7 @@ impl PeerConn {
 
     #[tracing::instrument]
     pub async fn do_handshake_as_client(&mut self) -> Result<(), Error> {
+        self.enforce_proxy_encryption_policy()?;
         if self.is_secure_mode_enabled() {
             let noise = self.do_noise_handshake_as_client().await?;
 
@@ -3118,5 +3230,160 @@ mod tests {
         assert_eq!(direct_out.payload(), b"direct-secret");
         assert!(!direct_out.peer_manager_header().unwrap().is_encrypted());
         assert!(direct_out.peer_session.is_none());
+    }
+
+    async fn run_tunnel_info_handshake(
+        client_ctx: ArcPeerContext,
+        server_ctx: ArcPeerContext,
+        client_info: Option<TunnelInfo>,
+        server_info: Option<TunnelInfo>,
+        client_require_pqc_over_proxy: bool,
+        client_require_encryption_over_proxy: bool,
+    ) -> Result<(PeerConn, PeerConn), Error> {
+        use crate::tunnel::ring::{RingTunnel, create_ring_socket_pair};
+
+        let (local, remote) = create_ring_socket_pair(16);
+        let mut client = PeerConn::new_with_peer_id_hint_and_origin(
+            10,
+            client_ctx.clone(),
+            Box::new(RingTunnel::new(local, client_info)),
+            None,
+            Arc::new(PeerSessionStore::new()),
+            PeerConnectionOrigin::Manual,
+        );
+        client.require_pqc_over_proxy = client_require_pqc_over_proxy;
+        client.require_encryption_over_proxy = client_require_encryption_over_proxy;
+
+        let mut server = PeerConn::new_with_peer_id_hint_and_origin(
+            20,
+            server_ctx.clone(),
+            Box::new(RingTunnel::new(remote, server_info)),
+            None,
+            Arc::new(PeerSessionStore::new()),
+            PeerConnectionOrigin::Listener,
+        );
+
+        let (c_res, s_res) = tokio::join!(
+            client.do_handshake_as_client(),
+            server.do_handshake_as_server_ext(|_, _| Ok(())),
+        );
+        c_res?;
+        s_res?;
+        client.commit_session(&client_ctx)?;
+        server.commit_session(&server_ctx)?;
+        Ok((client, server))
+    }
+
+    #[tokio::test]
+    async fn untrusted_proxy_link_enforces_mlkem768_pqc_and_rejects_classical_downgrade() {
+        let proxy_info = Some(TunnelInfo {
+            tunnel_type: "tcp+proxy".to_owned(),
+            remote_addr: Some(crate::proto::common::Url {
+                url: "tcp://203.0.113.10:11010?proxy=zone:hk".to_owned(),
+            }),
+            ..Default::default()
+        });
+        let direct_info = Some(TunnelInfo {
+            tunnel_type: "tcp".to_owned(),
+            remote_addr: Some(crate::proto::common::Url {
+                url: "tcp://203.0.113.10:11010".to_owned(),
+            }),
+            ..Default::default()
+        });
+
+        // 1. Proxied link with require_pqc_over_proxy=true succeeds when remote supports ML-KEM-768,
+        //    even if global enable_encryption is false (secure_mode PeerSessionTunnelFilter encrypts data).
+        let (c_pqc, s_pqc) = run_tunnel_info_handshake(
+            pqc_test_context(11, "hybrid_prefer"),
+            pqc_test_context(22, "hybrid_prefer"),
+            proxy_info.clone(),
+            direct_info.clone(),
+            true,
+            true,
+        )
+        .await
+        .expect("proxied link against PQC responder must succeed with ML-KEM-768");
+        assert!(c_pqc.is_untrusted_proxy_link());
+        assert!(c_pqc.is_pqc_session());
+        assert!(s_pqc.is_pqc_session());
+
+        // 2. Proxied link with require_pqc_over_proxy=true rejects classical-only responder
+        //    even when local pqc_policy is "hybrid_prefer" (default) or "off".
+        for local_policy in ["hybrid_prefer", "off"] {
+            let err = run_tunnel_info_handshake(
+                pqc_test_context(11, local_policy),
+                pqc_test_context(22, "off"),
+                proxy_info.clone(),
+                direct_info.clone(),
+                true,
+                true,
+            )
+            .await
+            .expect_err("proxied link must reject classical-only responder");
+            let msg = format!("{err:?}");
+            assert!(
+                msg.contains("refusing classical-only handshake over untrusted proxy link; remote peer must support ML-KEM-768 PQC"),
+                "unexpected error for local_policy={local_policy}: {msg}"
+            );
+        }
+
+        // 3. Direct non-proxied link still allows classical fallback when global ET_REQUIRE_PQC is false.
+        let (c_direct, s_direct) = run_tunnel_info_handshake(
+            pqc_test_context(11, "hybrid_prefer"),
+            pqc_test_context(22, "off"),
+            direct_info.clone(),
+            direct_info.clone(),
+            true,
+            true,
+        )
+        .await
+        .expect("direct link must keep classical fallback for legacy peers");
+        assert!(!c_direct.is_untrusted_proxy_link());
+        assert!(!c_direct.is_pqc_session());
+        assert!(!s_direct.is_pqc_session());
+    }
+
+    #[tokio::test]
+    async fn untrusted_proxy_link_rejects_unencrypted_handshake_when_encryption_disabled() {
+        let proxy_info = Some(TunnelInfo {
+            tunnel_type: "tcp+proxy".to_owned(),
+            remote_addr: Some(crate::proto::common::Url {
+                url: "tcp://203.0.113.10:11010?proxy=zone:hk".to_owned(),
+            }),
+            ..Default::default()
+        });
+
+        let plaintext_ctx = || -> ArcPeerContext {
+            let inner = NoopPeerContext::new(NetworkIdentity {
+                network_name: "plain-net".to_owned(),
+                network_secret: Some("plain-secret".to_owned()),
+                network_secret_digest: None,
+            });
+            Arc::new(PqcTestPeerContext {
+                inner,
+                flags: crate::proto::common::Flags {
+                    enable_encryption: false,
+                    ..Default::default()
+                },
+            })
+        };
+
+        // Even if PQC over proxy is explicitly opted out, plaintext data plane is still refused
+        // when require_encryption_over_proxy is true.
+        let err = run_tunnel_info_handshake(
+            plaintext_ctx(),
+            plaintext_ctx(),
+            proxy_info,
+            None,
+            false,
+            true,
+        )
+        .await
+        .expect_err("proxied link must refuse unencrypted handshake when enable_encryption=false");
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("refusing unencrypted handshake over untrusted proxy link"),
+            "unexpected error: {msg}"
+        );
     }
 }

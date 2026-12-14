@@ -97,6 +97,36 @@ impl PqcPolicy {
         Self::parse_with_require(raw, Self::require_pqc_from_env())
     }
 
+    /// Resolves the effective PQC policy for a specific link without reading env vars.
+    ///
+    /// Untrusted/proxied links escalate to [`Self::Strict`] whenever
+    /// `require_pqc_over_proxy` is true, while direct non-proxied links preserve
+    /// the global policy (`raw` + `global_require_pqc`).
+    pub fn resolve_for_link(
+        raw: &str,
+        global_require_pqc: bool,
+        is_untrusted_proxy: bool,
+        require_pqc_over_proxy: bool,
+    ) -> Self {
+        let force_strict = global_require_pqc || (is_untrusted_proxy && require_pqc_over_proxy);
+        Self::parse_with_require(raw, force_strict)
+    }
+
+    /// Resolves the effective PQC policy for a specific link using `ET_REQUIRE_PQC`
+    /// plus per-link untrusted proxy enforcement.
+    pub fn effective_for_link(
+        raw: &str,
+        is_untrusted_proxy: bool,
+        require_pqc_over_proxy: bool,
+    ) -> Self {
+        Self::resolve_for_link(
+            raw,
+            Self::require_pqc_from_env(),
+            is_untrusted_proxy,
+            require_pqc_over_proxy,
+        )
+    }
+
     /// Reads `ET_REQUIRE_PQC` (default `false`).
     pub fn require_pqc_from_env() -> bool {
         std::env::var(ENV_REQUIRE_PQC).is_ok_and(|v| {
@@ -660,5 +690,43 @@ mod tests {
             assert!(PqcPolicy::require_pqc_from_env());
             std::env::remove_var(ENV_REQUIRE_PQC);
         }
+    }
+
+    #[test]
+    fn untrusted_proxy_link_forces_strict_pqc_while_direct_keeps_fallback() {
+        // Untrusted proxy link with require_pqc_over_proxy=true escalates every policy to Strict.
+        for raw in ["off", "hybrid_prefer", "", "strict"] {
+            assert_eq!(
+                PqcPolicy::resolve_for_link(raw, false, true, true),
+                PqcPolicy::Strict,
+                "proxied link with raw={raw} must enforce Strict PQC"
+            );
+        }
+
+        // Direct non-proxied link keeps existing mixed-mesh fallback when global ET_REQUIRE_PQC is false.
+        assert_eq!(
+            PqcPolicy::resolve_for_link("hybrid_prefer", false, false, true),
+            PqcPolicy::HybridPrefer
+        );
+        assert_eq!(
+            PqcPolicy::resolve_for_link("off", false, false, true),
+            PqcPolicy::Off
+        );
+
+        // Explicit opt-out (require_pqc_over_proxy=false) allows legacy fallback over proxy.
+        assert_eq!(
+            PqcPolicy::resolve_for_link("hybrid_prefer", false, true, false),
+            PqcPolicy::HybridPrefer
+        );
+
+        // Global ET_REQUIRE_PQC=true still forces Strict on both direct and proxied links.
+        assert_eq!(
+            PqcPolicy::resolve_for_link("hybrid_prefer", true, false, false),
+            PqcPolicy::Strict
+        );
+        assert_eq!(
+            PqcPolicy::resolve_for_link("off", true, true, false),
+            PqcPolicy::Strict
+        );
     }
 }
