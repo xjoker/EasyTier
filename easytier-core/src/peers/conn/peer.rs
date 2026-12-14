@@ -51,6 +51,45 @@ type ConnMap = Arc<DashMap<PeerConnId, ArcPeerConn>>;
 /// when `pqc-multipath-seq-v1` is not negotiated on the session.
 const SAFE_WECMP_RTT_DELTA_US: u64 = 15_000;
 
+/// Aggregate node-wide interactive UDP fast-path budget (256 Kbps, 16 KiB burst).
+/// Keeps interactive traffic (ICMP/DNS/short flows) safely below 1 Mbps ISP UDP CAR buckets.
+const INTERACTIVE_UDP_BUDGET_BYTES_PER_SEC: u64 = 32_000;
+const INTERACTIVE_UDP_BUDGET_BURST_BYTES: u64 = 16 * 1024;
+const INTERACTIVE_UDP_MAX_PROBE_LOSS: f64 = 0.02;
+
+fn interactive_udp_budget() -> &'static crate::foundation::token_bucket::TokenBucket {
+    static BUCKET: std::sync::OnceLock<Arc<crate::foundation::token_bucket::TokenBucket>> =
+        std::sync::OnceLock::new();
+    BUCKET.get_or_init(|| {
+        crate::foundation::token_bucket::TokenBucket::new(
+            INTERACTIVE_UDP_BUDGET_BURST_BYTES,
+            INTERACTIVE_UDP_BUDGET_BYTES_PER_SEC,
+        )
+    })
+}
+
+fn is_always_interactive_flow(key: FlowKey) -> bool {
+    // ICMP (1), ICMPv6 (58), or DNS over UDP (port 53).
+    key.protocol == 1
+        || key.protocol == 58
+        || (key.protocol == 17 && (key.dst.port() == 53 || key.src.port() == 53))
+}
+
+fn udp_conn_is_interactive_eligible(conn: &PeerConn) -> bool {
+    if conn.is_closed() || !conn.is_multipath_seq_session() {
+        return false;
+    }
+    let Some(eval) = PathQualityRegistry::global().evaluate_conn(conn.get_conn_id()) else {
+        return false;
+    };
+    eval.transport == TransportKind::Udp
+        && eval.snapshot.qos_throttled
+        && !eval.state.is_unusable()
+        && !eval.snapshot.mtu_blackhole
+        && eval.snapshot.consecutive_probe_losses == 0
+        && eval.snapshot.fast_5s.loss_rate < INTERACTIVE_UDP_MAX_PROBE_LOSS
+}
+
 fn conn_effective_state_and_cost_us(conn: &PeerConn) -> (PathState, u64) {
     if let Some(eval) = PathQualityRegistry::global().evaluate_conn(conn.get_conn_id()) {
         let has_signal = eval.snapshot.effective_rtt_p50_ms() > 0.0
@@ -483,8 +522,21 @@ impl Peer {
             .map(|entry| entry.value().clone())
     }
 
-    fn select_flow_conn(&self, key: FlowKey) -> Option<ArcPeerConn> {
+    fn select_interactive_udp_conn(&self) -> Option<ArcPeerConn> {
+        // Only split interactive flows onto QoS-cooled UDP when a healthy non-UDP
+        // alternative exists for bulk traffic.
+        self.select_best_healthy_conn()?;
+        self.conns
+            .iter()
+            .filter(|entry| udp_conn_is_interactive_eligible(entry.value()))
+            .min_by_key(|entry| entry.value().get_stats().latency_us)
+            .map(|entry| entry.value().clone())
+    }
+
+    fn select_flow_conn(&self, key: FlowKey, pkt_len: usize) -> Option<ArcPeerConn> {
         let now = Instant::now();
+        let pkt_bytes = (pkt_len.max(64)) as u64;
+        let always_interactive = is_always_interactive_flow(key);
         let mut flows = self.flow_bindings.lock();
         let bucket = flows.bucket(key);
         if let Some(binding) = flows.buckets.get_mut(&bucket) {
@@ -495,6 +547,29 @@ impl Peer {
                     .get(&binding.conn_id)
                     .map(|conn| conn.value().clone());
                 if let Some(conn) = bound.filter(|conn| !conn.is_closed()) {
+                    binding.bytes = binding.bytes.saturating_add(pkt_bytes);
+                    if binding.interactive_udp {
+                        let within_cap = always_interactive
+                            || binding.bytes <= FlowBindings::INTERACTIVE_FLOW_MAX_BYTES;
+                        if within_cap
+                            && udp_conn_is_interactive_eligible(&conn)
+                            && interactive_udp_budget().try_consume(pkt_bytes)
+                        {
+                            binding.last_active = now;
+                            return Some(conn);
+                        }
+                        // One-way promotion UDP -> healthy TCP (reorder-safe, never reverts mid-flow).
+                        if let Some(best) = self.select_best_healthy_conn() {
+                            binding.conn_id = best.get_conn_id();
+                            binding.interactive_udp = false;
+                            binding.promoted = true;
+                            binding.last_active = now;
+                            return Some(best);
+                        }
+                        binding.last_active = now;
+                        return Some(conn);
+                    }
+
                     // Flowlet switching: after an inter-packet gap >= 60ms, if the bound
                     // connection is degraded or unusable, rebind to the highest-weight healthy conn.
                     if elapsed >= FlowBindings::FLOWLET_GAP
@@ -519,10 +594,17 @@ impl Peer {
                 }
             }
         }
+        if (always_interactive || pkt_bytes <= FlowBindings::INTERACTIVE_FLOW_MAX_BYTES)
+            && let Some(udp_conn) = self.select_interactive_udp_conn()
+            && interactive_udp_budget().try_consume(pkt_bytes)
+        {
+            flows.bind(bucket, udp_conn.get_conn_id(), now, pkt_bytes, true);
+            return Some(udp_conn);
+        }
         let conn = self.select_wecmp_conn(key)?;
         // A collision joins the bucket's active binding rather than evicting an
         // existing flow. This bounds memory without migrating flows under load.
-        flows.bind(bucket, conn.get_conn_id(), now);
+        flows.bind(bucket, conn.get_conn_id(), now, pkt_bytes, false);
         Some(conn)
     }
 
@@ -539,7 +621,8 @@ impl Peer {
             self.data_active.store(true, Ordering::Relaxed);
         }
         if let Some(key) = msg.flow_key {
-            let Some(conn) = self.select_flow_conn(key) else {
+            let pkt_len = msg.buf_len();
+            let Some(conn) = self.select_flow_conn(key, pkt_len) else {
                 return Ok(Some(msg));
             };
             conn.send_msg(msg).await?;
@@ -780,7 +863,7 @@ mod tests {
         let old_conn = peer.conns.get(&old).unwrap().value().clone();
         peer.default_conn.store(Some(old_conn.clone()));
         if let Some(key) = flow_key {
-            assert_eq!(peer.select_flow_conn(key).unwrap().get_conn_id(), old);
+            assert_eq!(peer.select_flow_conn(key, 1200).unwrap().get_conn_id(), old);
         }
         // Keep the stale cache entry so the result cannot depend on task ordering.
         peer.close_event_listener.abort();
@@ -872,7 +955,7 @@ mod tests {
         let (sender, mut receiver) = create_packet_recv_chan();
         let (old, old_server) = add_connection(&peer, sender.clone(), Some(20_000)).await;
         let key = flow(1234);
-        assert_eq!(peer.select_flow_conn(key).unwrap().get_conn_id(), old);
+        assert_eq!(peer.select_flow_conn(key, 1200).unwrap().get_conn_id(), old);
         let (new, new_server) = add_connection(&peer, sender, Some(1_000)).await;
         // A slow but open connection must keep its existing flow.
         for _ in 0..15 {
@@ -882,9 +965,9 @@ mod tests {
                 .record_latency_for_test(500_000);
         }
         peer.default_conn.store(None);
-        assert_eq!(peer.select_flow_conn(key).unwrap().get_conn_id(), old);
+        assert_eq!(peer.select_flow_conn(key, 1200).unwrap().get_conn_id(), old);
         let new_key = distinct_flow(&peer, key);
-        assert_eq!(peer.select_flow_conn(new_key).unwrap().get_conn_id(), new);
+        assert_eq!(peer.select_flow_conn(new_key, 1200).unwrap().get_conn_id(), new);
 
         for (key, expected) in [
             (key, old_server.get_conn_id()),
@@ -913,7 +996,7 @@ mod tests {
         let (sender, _receiver) = create_packet_recv_chan();
         let (old, _old_server) = add_connection(&peer, sender.clone(), Some(20_000)).await;
         let key = flow(1234);
-        assert_eq!(peer.select_flow_conn(key).unwrap().get_conn_id(), old);
+        assert_eq!(peer.select_flow_conn(key, 1200).unwrap().get_conn_id(), old);
         let (new, _new_server) = add_connection(&peer, sender, Some(1_000)).await;
         peer.default_conn.store(None);
         // Activity renews the idle timeout even across repeated intervals.
@@ -924,14 +1007,14 @@ mod tests {
                 flows.buckets.get_mut(&bucket).unwrap().last_active -=
                     FlowBindings::IDLE_TIMEOUT - Duration::from_secs(1);
             }
-            assert_eq!(peer.select_flow_conn(key).unwrap().get_conn_id(), old);
+            assert_eq!(peer.select_flow_conn(key, 1200).unwrap().get_conn_id(), old);
         }
         {
             let mut flows = peer.flow_bindings.lock();
             let bucket = flows.bucket(key);
             flows.buckets.get_mut(&bucket).unwrap().last_active -= FlowBindings::IDLE_TIMEOUT;
         }
-        assert_eq!(peer.select_flow_conn(key).unwrap().get_conn_id(), new);
+        assert_eq!(peer.select_flow_conn(key, 1200).unwrap().get_conn_id(), new);
         peer.close_peer_conn(&new).await.unwrap();
         crate::foundation::time::timeout(Duration::from_secs(1), async {
             while peer.conns.contains_key(&new) {
@@ -940,7 +1023,7 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(peer.select_flow_conn(key).unwrap().get_conn_id(), old);
+        assert_eq!(peer.select_flow_conn(key, 1200).unwrap().get_conn_id(), old);
     }
 
     #[tokio::test]
@@ -950,7 +1033,7 @@ mod tests {
         let (old, _old_server) = add_connection(&peer, sender.clone(), Some(20_000)).await;
         for port in 1..=u16::MAX {
             assert_eq!(
-                peer.select_flow_conn(flow(port)).unwrap().get_conn_id(),
+                peer.select_flow_conn(flow(port), 1200).unwrap().get_conn_id(),
                 old
             );
         }
@@ -959,7 +1042,7 @@ mod tests {
         peer.default_conn.store(None);
         for port in 1..=u16::MAX {
             assert_eq!(
-                peer.select_flow_conn(flow(port)).unwrap().get_conn_id(),
+                peer.select_flow_conn(flow(port), 1200).unwrap().get_conn_id(),
                 old
             );
         }
@@ -1041,7 +1124,7 @@ mod tests {
             if !seen_buckets.insert(b) {
                 continue;
             }
-            let chosen = peer.select_flow_conn(k).unwrap().get_conn_id();
+            let chosen = peer.select_flow_conn(k, 1200).unwrap().get_conn_id();
             if chosen == fast_id {
                 fast_count += 1;
             } else if chosen == slow_id {
@@ -1071,7 +1154,7 @@ mod tests {
         let (sender, _receiver) = create_packet_recv_chan();
         let (orig_id, _orig_server) = add_connection(&peer, sender.clone(), Some(10_000)).await;
         let key = flow(2222);
-        assert_eq!(peer.select_flow_conn(key).unwrap().get_conn_id(), orig_id);
+        assert_eq!(peer.select_flow_conn(key, 1200).unwrap().get_conn_id(), orig_id);
 
         let (healthy_id, _healthy_server) = add_connection(&peer, sender, Some(10_000)).await;
 
@@ -1086,7 +1169,7 @@ mod tests {
 
         // During an active burst (< 60ms inter-packet gap), flow stays sticky on orig_id.
         assert_eq!(
-            peer.select_flow_conn(key).unwrap().get_conn_id(),
+            peer.select_flow_conn(key, 1200).unwrap().get_conn_id(),
             orig_id,
             "flow must stay sticky during <60ms burst to avoid mid-window TCP reordering"
         );
@@ -1099,7 +1182,7 @@ mod tests {
                 FlowBindings::FLOWLET_GAP + Duration::from_millis(5);
         }
         assert_eq!(
-            peer.select_flow_conn(key).unwrap().get_conn_id(),
+            peer.select_flow_conn(key, 1200).unwrap().get_conn_id(),
             healthy_id,
             "flowlet must switch cleanly to healthy conn after >=60ms idle gap when bound conn is degraded"
         );

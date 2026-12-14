@@ -5,7 +5,7 @@
 #[cfg(target_os = "linux")]
 const HIGH_BDP_BUF_SIZE: nix::libc::c_int = 8 * 1024 * 1024;
 #[cfg(target_os = "linux")]
-const TCP_NOTSENT_LOWAT_BYTES: nix::libc::c_int = 128 * 1024;
+const TCP_NOTSENT_LOWAT_BYTES: nix::libc::c_int = 32 * 1024;
 
 #[cfg(target_os = "linux")]
 pub(crate) fn apply_high_bdp_tcp_opts<S: std::os::fd::AsRawFd>(socket: &S) {

@@ -20,6 +20,13 @@ pub(crate) fn parse_flow_key(packet: &ZCPacket) -> Option<FlowKey> {
     if parsed.is_fragment || !parsed.has_valid_length {
         return None;
     }
+    if parsed.protocol == 1 || parsed.protocol == 58 {
+        return Some(FlowKey {
+            src: SocketAddr::new(parsed.src_ip, 0),
+            dst: SocketAddr::new(parsed.dst_ip, 0),
+            protocol: parsed.protocol,
+        });
+    }
     let (src_port, dst_port) = parse_transport_ports(parsed.protocol, parsed.transport_payload)?;
     Some(FlowKey {
         src: SocketAddr::new(parsed.src_ip, src_port?),
