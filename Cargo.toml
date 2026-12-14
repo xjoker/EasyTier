@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "easytier-ca",
     "easytier-core",
     "easytier-proxy",
     "easytier-proto",

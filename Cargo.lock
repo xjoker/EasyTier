@@ -2661,6 +2661,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "easytier-ca"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "clap",
+ "ed25519-dalek",
+ "hex",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "easytier-core"
 version = "2.7.1"
 dependencies = [
