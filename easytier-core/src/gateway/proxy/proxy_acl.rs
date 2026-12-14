@@ -125,9 +125,8 @@ mod tests {
                 dst_port: Some(80),
                 protocol: Protocol::Tcp,
                 packet_size: 0,
-                src_groups: vec![],
-                dst_groups: vec![],
-                tcp_flags: None,
+                src_groups: Arc::new(vec![]),
+                dst_groups: Arc::new(vec![]),
             },
             chain_type: ChainType::Outbound,
         };
@@ -162,9 +161,8 @@ mod tests {
                 dst_port: Some(80),
                 protocol: Protocol::Tcp,
                 packet_size: 0,
-                src_groups: Vec::new(),
-                dst_groups: Vec::new(),
-                tcp_flags: None,
+                src_groups: Arc::new(Vec::new()),
+                dst_groups: Arc::new(Vec::new()),
             },
             chain_type: ChainType::Forward,
         }
