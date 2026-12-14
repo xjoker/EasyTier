@@ -1,12 +1,16 @@
 use std::{
     collections::{BTreeSet, HashMap},
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, bail};
 use async_trait::async_trait;
+use futures::stream::{FuturesUnordered, StreamExt as _};
 use easytier_core::{
     config::toml::{
         ConfigLoader as _, ProxyHopConfig as CoreProxyHopConfig,
@@ -43,8 +47,14 @@ use crate::{
 };
 
 const PROXY_STREAM_MAX_PACKET_SIZE: usize = 4096;
+/// 32 KiB read buffer for high-BDP cross-border proxy streams, amortizing AEAD
+/// decryption and syscall overhead across multiple MTU-sized EasyTier packets.
+const PROXY_STREAM_READ_BUF_SIZE: usize = 32 * 1024;
 const DEFAULT_PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const ZONE_PROXY_PER_PROFILE_TIMEOUT: Duration = Duration::from_secs(2);
+const ZONE_PROXY_PER_PROFILE_TIMEOUT: Duration = Duration::from_secs(4);
+const ZONE_PROXY_POOL_TIMEOUT: Duration = Duration::from_secs(10);
+const ZONE_PROXY_STAGGER_DELAY: Duration = Duration::from_millis(350);
+const ZONE_PROXY_MAX_CONCURRENT_RACERS: usize = 3;
 const DEFAULT_ZONE_PROXY_PROFILE_COOLDOWN: Duration = Duration::from_secs(30);
 const ZONE_PROXY_RTT_EWMA_ALPHA: f64 = 0.3;
 /// Consecutive failed probe rounds double the delay at most this many times (8x).
@@ -138,7 +148,8 @@ pub(crate) fn wrap_box_stream_as_tunnel(
         resolved_remote_addr: Some(sanitized_remote.into()),
     };
     let (read_half, write_half) = tokio::io::split(stream);
-    let reader = FramedReader::new(read_half, PROXY_STREAM_MAX_PACKET_SIZE);
+    let buffered_reader = tokio::io::BufReader::with_capacity(PROXY_STREAM_READ_BUF_SIZE, read_half);
+    let reader = FramedReader::new(buffered_reader, PROXY_STREAM_MAX_PACKET_SIZE);
     let writer = FramedWriter::new(write_half);
     Box::new(TunnelWrapper::new(reader, writer, Some(info)))
 }
@@ -450,18 +461,27 @@ struct ZoneProxyPoolState {
     failed_at: HashMap<String, Instant>,
     cursors: HashMap<String, usize>,
     probes: HashMap<String, HashMap<String, ProbeHealth>>,
+    connect_rtts: HashMap<String, Duration>,
 }
 
 impl ZoneProxyPoolState {
     fn probe_health(&self, entries: &[&CoreZoneProxyConfig], profile: &str) -> ProbeHealth {
-        entries
+        let active_probe = entries
             .iter()
             .filter(|entry| {
                 entry.probe_interval_secs > 0 && entry.profiles.iter().any(|p| p.trim() == profile)
             })
             .filter_map(|entry| self.probes.get(&entry.probe_url)?.get(profile).copied())
-            .min()
-            .unwrap_or(ProbeHealth::Unknown)
+            .min();
+        match active_probe {
+            Some(health) => health,
+            None => self
+                .connect_rtts
+                .get(profile)
+                .copied()
+                .map(ProbeHealth::Healthy)
+                .unwrap_or(ProbeHealth::Unknown),
+        }
     }
 }
 
@@ -573,6 +593,18 @@ impl ZoneProxyPool {
             .remove(profile_name);
     }
 
+    pub(crate) fn record_connect_rtt(&self, profile_name: &str, rtt: Duration) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .connect_rtts
+            .entry(profile_name.to_owned())
+            .and_modify(|prev| {
+                *prev = rtt.mul_f64(ZONE_PROXY_RTT_EWMA_ALPHA)
+                    + prev.mul_f64(1.0 - ZONE_PROXY_RTT_EWMA_ALPHA);
+            })
+            .or_insert(rtt);
+    }
+
     #[cfg(test)]
     pub(crate) fn is_cooling_down(&self, profile_name: &str) -> bool {
         let now = Instant::now();
@@ -588,17 +620,22 @@ impl ZoneProxyPool {
 /// RAII guard that places a zone-proxy profile into cooldown if the dial future
 /// is dropped/cancelled (e.g., by an outer `ManualConnector` timeout on a
 /// SYN-dropping blackhole) or fails before [`Self::defuse`] is called.
+///
+/// When `won` is set to `true` by a winning Happy Eyeballs racer, dropping
+/// still-pending slower racers does NOT mark them unhealthy.
 struct AttemptCooldownGuard<'a> {
     pool: &'a ZoneProxyPool,
     profile_name: String,
+    won: &'a AtomicBool,
     armed: bool,
 }
 
 impl<'a> AttemptCooldownGuard<'a> {
-    fn new(pool: &'a ZoneProxyPool, profile_name: impl Into<String>) -> Self {
+    fn new(pool: &'a ZoneProxyPool, profile_name: impl Into<String>, won: &'a AtomicBool) -> Self {
         Self {
             pool,
             profile_name: profile_name.into(),
+            won,
             armed: true,
         }
     }
@@ -610,7 +647,7 @@ impl<'a> AttemptCooldownGuard<'a> {
 
 impl Drop for AttemptCooldownGuard<'_> {
     fn drop(&mut self) {
-        if self.armed {
+        if self.armed && !self.won.load(Ordering::Acquire) {
             self.pool.mark_failed(&self.profile_name);
         }
     }
@@ -912,40 +949,32 @@ impl ProxyTunnelConnector {
             bail!("no [[zone_proxy]] configured for target zone '{target_zone}'");
         }
 
-        let multi_profile = candidates.len() > 1;
-        let deadline = Instant::now() + DEFAULT_PROXY_CONNECT_TIMEOUT;
-        let mut errors = Vec::with_capacity(candidates.len());
+        let won = AtomicBool::new(false);
 
-        for profile_name in &candidates {
-            let attempt_budget = if multi_profile {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    errors.push(format!(
-                        "{profile_name}: zone proxy pool connect budget exhausted"
-                    ));
-                    break;
-                }
-                remaining.min(ZONE_PROXY_PER_PROFILE_TIMEOUT)
-            } else {
-                DEFAULT_PROXY_CONNECT_TIMEOUT
-            };
+        if candidates.len() == 1 {
+            let profile_name = &candidates[0];
+            let guard = AttemptCooldownGuard::new(&self.zone_pool, profile_name, &won);
+            let started = Instant::now();
+            let attempt = tokio::time::timeout(
+                DEFAULT_PROXY_CONNECT_TIMEOUT,
+                self.connect_via_profile(url, profile_name),
+            )
+            .await;
 
-            let guard = AttemptCooldownGuard::new(&self.zone_pool, profile_name);
-            let attempt =
-                tokio::time::timeout(attempt_budget, self.connect_via_profile(url, profile_name))
-                    .await;
-
-            match attempt {
+            return match attempt {
                 Ok(Ok(tunnel)) => {
+                    won.store(true, Ordering::Release);
                     guard.defuse();
                     self.zone_pool.mark_healthy(profile_name);
+                    self.zone_pool
+                        .record_connect_rtt(profile_name, started.elapsed());
                     tracing::info!(
                         %target_zone,
                         %profile_name,
                         url = %sanitize_url_for_info(url),
                         "connected outbound tunnel via zone proxy pool"
                     );
-                    return Ok(tunnel);
+                    Ok(tunnel)
                 }
                 Ok(Err(err)) => {
                     drop(guard);
@@ -954,23 +983,152 @@ impl ProxyTunnelConnector {
                         %profile_name,
                         url = %sanitize_url_for_info(url),
                         ?err,
-                        "zone proxy profile failed; failing over to next profile"
+                        "zone proxy profile failed"
                     );
-                    errors.push(format!("{profile_name}: {err}"));
+                    bail!("all zone proxy profiles failed for zone '{target_zone}': {profile_name}: {err}")
                 }
                 Err(_) => {
                     drop(guard);
                     tracing::warn!(
                         %target_zone,
                         %profile_name,
-                        timeout_ms = attempt_budget.as_millis() as u64,
+                        timeout_ms = DEFAULT_PROXY_CONNECT_TIMEOUT.as_millis() as u64,
                         url = %sanitize_url_for_info(url),
-                        "zone proxy profile timed out; failing over to next profile"
+                        "zone proxy profile timed out"
                     );
-                    errors.push(format!(
-                        "{profile_name}: connect timed out after {}ms",
-                        attempt_budget.as_millis()
-                    ));
+                    bail!(
+                        "all zone proxy profiles failed for zone '{target_zone}': {profile_name}: connect timed out after {}ms",
+                        DEFAULT_PROXY_CONNECT_TIMEOUT.as_millis()
+                    )
+                }
+            };
+        }
+
+        // Staggered parallel racing (Happy Eyeballs) for multi-profile pools:
+        // launch candidates[0] immediately; if it hasn't won within 350ms (or fails
+        // immediately), launch the next candidate concurrently, up to 3 in flight.
+        let pool_deadline = tokio::time::Instant::now() + ZONE_PROXY_POOL_TIMEOUT;
+        let mut errors = Vec::with_capacity(candidates.len());
+        let mut in_flight = FuturesUnordered::new();
+        let mut next_idx = 0usize;
+
+        let make_racer = |profile_name: String, attempt_budget: Duration| {
+            let won_ref = &won;
+            async move {
+                let guard = AttemptCooldownGuard::new(&self.zone_pool, &profile_name, won_ref);
+                let started = Instant::now();
+                let attempt = tokio::time::timeout(
+                    attempt_budget,
+                    self.connect_via_profile(url, &profile_name),
+                )
+                .await;
+                match attempt {
+                    Ok(Ok(tunnel)) => {
+                        won_ref.store(true, Ordering::Release);
+                        guard.defuse();
+                        (profile_name, Ok((tunnel, started.elapsed())))
+                    }
+                    Ok(Err(err)) => {
+                        drop(guard);
+                        tracing::warn!(
+                            %target_zone,
+                            %profile_name,
+                            url = %sanitize_url_for_info(url),
+                            ?err,
+                            "zone proxy profile failed; failing over to next profile"
+                        );
+                        let msg = format!("{profile_name}: {err}");
+                        (profile_name, Err(msg))
+                    }
+                    Err(_) => {
+                        drop(guard);
+                        tracing::warn!(
+                            %target_zone,
+                            %profile_name,
+                            timeout_ms = attempt_budget.as_millis() as u64,
+                            url = %sanitize_url_for_info(url),
+                            "zone proxy profile timed out; failing over to next profile"
+                        );
+                        let msg = format!(
+                            "{profile_name}: connect timed out after {}ms",
+                            attempt_budget.as_millis()
+                        );
+                        (profile_name, Err(msg))
+                    }
+                }
+            }
+        };
+
+        // Launch primary candidate immediately.
+        let initial_budget = pool_deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(ZONE_PROXY_PER_PROFILE_TIMEOUT);
+        in_flight.push(make_racer(candidates[next_idx].clone(), initial_budget));
+        next_idx += 1;
+        let mut stagger_at = tokio::time::Instant::now() + ZONE_PROXY_STAGGER_DELAY;
+
+        loop {
+            if in_flight.is_empty() && next_idx >= candidates.len() {
+                break;
+            }
+            let can_stagger_launch =
+                next_idx < candidates.len() && in_flight.len() < ZONE_PROXY_MAX_CONCURRENT_RACERS;
+
+            tokio::select! {
+                Some((profile_name, outcome)) = in_flight.next() => {
+                    match outcome {
+                        Ok((tunnel, elapsed)) => {
+                            won.store(true, Ordering::Release);
+                            drop(in_flight);
+                            self.zone_pool.mark_healthy(&profile_name);
+                            self.zone_pool.record_connect_rtt(&profile_name, elapsed);
+                            tracing::info!(
+                                %target_zone,
+                                %profile_name,
+                                elapsed_ms = elapsed.as_millis() as u64,
+                                url = %sanitize_url_for_info(url),
+                                "connected outbound tunnel via zone proxy pool"
+                            );
+                            return Ok(tunnel);
+                        }
+                        Err(err_msg) => {
+                            errors.push(err_msg);
+                            if next_idx < candidates.len()
+                                && in_flight.len() < ZONE_PROXY_MAX_CONCURRENT_RACERS
+                            {
+                                let remaining = pool_deadline
+                                    .saturating_duration_since(tokio::time::Instant::now());
+                                if !remaining.is_zero() {
+                                    let budget = remaining.min(ZONE_PROXY_PER_PROFILE_TIMEOUT);
+                                    in_flight.push(make_racer(
+                                        candidates[next_idx].clone(),
+                                        budget,
+                                    ));
+                                    next_idx += 1;
+                                    stagger_at =
+                                        tokio::time::Instant::now() + ZONE_PROXY_STAGGER_DELAY;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ = tokio::time::sleep_until(stagger_at), if can_stagger_launch => {
+                    let remaining = pool_deadline
+                        .saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        drop(in_flight);
+                        errors.push("zone proxy pool connect budget exhausted".to_owned());
+                        break;
+                    }
+                    let budget = remaining.min(ZONE_PROXY_PER_PROFILE_TIMEOUT);
+                    in_flight.push(make_racer(candidates[next_idx].clone(), budget));
+                    next_idx += 1;
+                    stagger_at = tokio::time::Instant::now() + ZONE_PROXY_STAGGER_DELAY;
+                }
+                _ = tokio::time::sleep_until(pool_deadline) => {
+                    drop(in_flight);
+                    errors.push("zone proxy pool connect budget exhausted".to_owned());
+                    break;
                 }
             }
         }
@@ -2109,5 +2267,109 @@ profiles = ["dead_blackhole_ss2022", "live_vless"]
         blackhole_task.abort();
         peer_task.await.unwrap();
         vless_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn e2e_zone_proxy_blackhole_failover_staggered_happy_eyeballs() {
+        use easytier_proxy::protocol::ss2022::Ss2022Server;
+
+        // 1. Remote EasyTier framed TCP echo server.
+        let peer_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let peer_addr = peer_listener.local_addr().unwrap();
+        let peer_task = tokio::spawn(async move {
+            let (sock, _) = peer_listener.accept().await.unwrap();
+            let tunnel = wrap_box_stream_as_tunnel(
+                Box::new(sock),
+                "tcp".to_owned(),
+                None,
+                format!("tcp://{peer_addr}").parse().unwrap(),
+            );
+            crate::tunnel::common::tests::_tunnel_echo_server(tunnel, true).await;
+        });
+
+        // 2. Blackholed proxy: accepts TCP and never responds to WS upgrade,
+        //    simulating a GFW-dropped/blackholed endpoint that hangs indefinitely.
+        let blackhole_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let blackhole_addr = blackhole_listener.local_addr().unwrap();
+        let blackhole_task = tokio::spawn(async move {
+            let (_sock, _) = blackhole_listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+
+        // 3. Live SS-2022 backup proxy.
+        let key = [0x33u8; 32];
+        let psk = BASE64_STANDARD.encode(key);
+        let ss_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let ss_addr = ss_listener.local_addr().unwrap();
+        let ss_server = Ss2022Server::new(Ss2022Cipher::Aes256Gcm, key);
+        let ss_task = tokio::spawn(async move {
+            let (sock, _) = ss_listener.accept().await.unwrap();
+            let (target, mut stream) = ss_server.accept(Box::new(sock)).await.unwrap();
+            assert_eq!(target, ProxyTarget::SocketAddr(peer_addr));
+            let mut upstream = tokio::net::TcpStream::connect(peer_addr).await.unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+        });
+
+        // 4. Configure profiles = ["blackhole_ss", "live_ss"].
+        let toml_str = format!(
+            r#"
+[[proxy_profile]]
+name = "blackhole_ss"
+[[proxy_profile.hops]]
+server = "{blackhole_addr}"
+protocol = "ss2022"
+cipher = "2022-blake3-aes-256-gcm"
+psk = "{psk}"
+[proxy_profile.hops.transport]
+ws = true
+
+[[proxy_profile]]
+name = "live_ss"
+[[proxy_profile.hops]]
+server = "{ss_addr}"
+protocol = "ss2022"
+cipher = "2022-blake3-aes-256-gcm"
+psk = "{psk}"
+
+[[zone_proxy]]
+target_zone = "jp"
+profiles = ["blackhole_ss", "live_ss"]
+"#
+        );
+        let cfg = TomlConfig::new_from_str(&toml_str).unwrap();
+        let global_ctx = Arc::new(GlobalCtx::new(cfg));
+        let host = native_instance_host(global_ctx);
+
+        // 5. connect_external_tunnel must stagger to live_ss at ~350ms and succeed well under 1.2s.
+        let url: Url = format!("tcp://{peer_addr}?proxy=zone:jp").parse().unwrap();
+        let started = Instant::now();
+        let tunnel = host
+            .connect_external_tunnel(&url)
+            .await
+            .unwrap()
+            .expect("host must handle ?proxy=zone:jp via connect_external_tunnel");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(1200),
+            "staggered Happy Eyeballs failover took {elapsed:?}, expected < 1.2s"
+        );
+
+        let (mut recv, mut send) = tunnel.split();
+        send.send(ZCPacket::new_with_payload(b"hello over happy eyeballs"))
+            .await
+            .unwrap();
+        let reply = recv.next().await.unwrap().unwrap();
+        assert_eq!(reply.payload(), b"hello over happy eyeballs".as_slice());
+
+        send.close().await.unwrap();
+        blackhole_task.abort();
+        peer_task.await.unwrap();
+        ss_task.await.unwrap();
     }
 }

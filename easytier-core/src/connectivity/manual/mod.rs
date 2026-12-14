@@ -40,6 +40,18 @@ use crate::{
 const MANUAL_PREFLIGHT_DEFAULT_PORT: u16 = 1000;
 const MAX_MANUAL_ENDPOINT_HOPS: usize = 16;
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(60);
+const DEFAULT_PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn parse_proxy_connect_timeout_secs(raw: Option<&str>) -> Duration {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_PROXY_CONNECT_TIMEOUT)
+}
+
+fn configured_proxy_connect_timeout() -> Duration {
+    parse_proxy_connect_timeout_secs(std::env::var("ET_PROXY_CONNECT_TIMEOUT_SECS").ok().as_deref())
+}
 
 fn manual_default_port(url: &Url) -> u16 {
     crate::connectivity::protocol::protocol_default_port(url.scheme()).unwrap_or(11010)
@@ -342,6 +354,8 @@ impl ManualConnectorOptions {
     ) -> Duration {
         if is_manual_endpoint_scheme(url.scheme()) {
             self.endpoint_discovery_timeout
+        } else if is_external_proxy_url(url) {
+            configured_proxy_connect_timeout().max(self.connect_timeout)
         } else {
             protocol
                 .connect_timeout(url.scheme())
@@ -1589,6 +1603,76 @@ mod tests {
         assert_eq!(
             options.connect_timeout(&"tcp://127.0.0.1".parse().unwrap(), &Protocol),
             Duration::from_secs(2)
+        );
+    }
+
+    #[test]
+    fn proxy_urls_use_extended_connect_timeout_while_direct_urls_keep_default() {
+        struct NoopProtocol;
+
+        #[async_trait]
+        impl ClientProtocolUpgrader<()> for NoopProtocol {
+            fn supports_scheme(&self, _scheme: &str) -> bool {
+                false
+            }
+
+            async fn upgrade_client(
+                &self,
+                _connected: ConnectedTransport<()>,
+                _requested_url: Url,
+            ) -> anyhow::Result<Box<dyn Tunnel>> {
+                unreachable!()
+            }
+        }
+
+        let options = ManualConnectorOptions::default();
+        assert_eq!(
+            options.connect_timeout(&"tcp://198.51.100.1:11010".parse().unwrap(), &NoopProtocol),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            options.connect_timeout(&"udp://198.51.100.1:11010".parse().unwrap(), &NoopProtocol),
+            Duration::from_secs(2)
+        );
+
+        let expected_proxy_timeout = configured_proxy_connect_timeout();
+        assert!(
+            expected_proxy_timeout >= Duration::from_secs(10),
+            "default proxy connect timeout must allow cross-border handshake and failover"
+        );
+        for proxy_url in [
+            "tcp://198.51.100.1:11010?proxy=zone:hk",
+            "tcp://198.51.100.1:11010?proxy=my_ss",
+            "ss2022://2022-blake3-aes-256-gcm:key@198.51.100.1:8388",
+            "vless://550e8400-e29b-41d4-a716-446655440000@198.51.100.1:443",
+        ] {
+            let parsed: Url = proxy_url.parse().unwrap();
+            assert_eq!(
+                options.connect_timeout(&parsed, &NoopProtocol),
+                expected_proxy_timeout,
+                "proxy URL {proxy_url} must use extended proxy connect timeout"
+            );
+        }
+
+        assert_eq!(
+            parse_proxy_connect_timeout_secs(None),
+            DEFAULT_PROXY_CONNECT_TIMEOUT
+        );
+        assert_eq!(
+            parse_proxy_connect_timeout_secs(Some("15")),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            parse_proxy_connect_timeout_secs(Some(" 25 ")),
+            Duration::from_secs(25)
+        );
+        assert_eq!(
+            parse_proxy_connect_timeout_secs(Some("0")),
+            DEFAULT_PROXY_CONNECT_TIMEOUT
+        );
+        assert_eq!(
+            parse_proxy_connect_timeout_secs(Some("invalid")),
+            DEFAULT_PROXY_CONNECT_TIMEOUT
         );
     }
 
