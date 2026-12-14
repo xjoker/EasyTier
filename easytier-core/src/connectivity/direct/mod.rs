@@ -108,7 +108,7 @@ struct SlotReservationGuard {
 
 impl SlotReservationGuard {
     fn try_claim(remaining: Arc<AtomicUsize>) -> Option<Self> {
-        try_claim_slot(&remaining).then_some(Self {
+        try_claim_slot(&remaining).then(|| Self {
             remaining,
             committed: false,
         })

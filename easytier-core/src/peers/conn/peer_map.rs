@@ -114,11 +114,11 @@ impl PeerMap {
         self.register_conn_abort_handle(peer_id, &peer_conn);
         if let Err(err) = peer.add_peer_conn(peer_conn).await {
             drop(admission_guard);
-            if !peer.has_live_conns() && peer.pending_admissions() == 0 {
+            if peer.pending_admissions() == 0 && !peer.has_live_conns() {
                 self.peer_map.remove_if(&peer_id, |_, existing| {
                     Arc::ptr_eq(existing, &peer)
-                        && !existing.has_live_conns()
                         && existing.pending_admissions() == 0
+                        && !existing.has_live_conns()
                 });
             }
             return Err(err);
@@ -509,13 +509,14 @@ impl PeerMap {
             .collect();
 
         for peer_id in candidates {
-            let removed = self
-                .peer_map
-                .remove_if(&peer_id, |_, p| !p.has_live_conns() && p.pending_admissions() == 0);
+            let removed = self.peer_map.remove_if(&peer_id, |_, p| {
+                p.pending_admissions() == 0 && !p.has_live_conns()
+            });
             if let Some((_, removed_peer)) = removed {
                 shrink_dashmap(&self.peer_map, None);
-                let aborted_conns = if !self.peer_map.contains_key(&peer_id)
-                    && let Some((_, handles)) = self.active_conn_handles.remove(&peer_id)
+                let aborted_conns = if let Some((_, handles)) = self
+                    .active_conn_handles
+                    .remove_if(&peer_id, |_, _| !self.peer_map.contains_key(&peer_id))
                 {
                     let count = handles.len();
                     for (_, handle) in handles {
