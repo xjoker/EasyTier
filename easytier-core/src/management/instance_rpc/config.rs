@@ -28,7 +28,15 @@ fn redact_url_password(raw: &str) -> String {
     let Ok(mut url) = url::Url::parse(raw) else {
         return raw.to_owned();
     };
-    if url.password().is_some() {
+    if matches!(
+        url.scheme(),
+        "ss" | "ss2022" | "vless" | "socks5" | "socks5h"
+    ) {
+        if !url.username().is_empty() || url.password().is_some() {
+            let _ = url.set_username(REDACTED_SECRET_PLACEHOLDER);
+            let _ = url.set_password(None);
+        }
+    } else if url.password().is_some() {
         let _ = url.set_password(Some(REDACTED_SECRET_PLACEHOLDER));
     }
     url.to_string()
@@ -289,5 +297,67 @@ uris = [
         let unredacted = build_get_config_response(&toml_cfg, false);
         assert!(unredacted.toml_config.contains("synthetic-plain-secret"));
         assert!(unredacted.toml_config.contains(sip002_b64));
+    }
+
+    #[test]
+    fn get_config_redacts_sip002_peer_uri_in_toml_and_protobuf_peers() {
+        let sip002_b64 = "YWVzLTI1Ni1nY206dGVzdC1wYXNz";
+        let ss2022_psk = "c3VwZXItc2VjcmV0LTMyLWJ5dGUtcHNrLWtleS0xMjM0";
+        let vless_uuid = "550e8400-e29b-41d4-a716-446655440000";
+        let raw = format!(
+            r#"
+[[peer]]
+uri = "ss://{sip002_b64}@example.com:8388"
+
+[[peer]]
+uri = "ss2022://{ss2022_psk}@example.com:8389"
+
+[[peer]]
+uri = "vless://{vless_uuid}@example.com:443"
+"#
+        );
+        let toml_cfg = TomlConfig::new_from_str(&raw).unwrap();
+        let redacted = build_get_config_response(&toml_cfg, true);
+
+        assert!(!redacted.toml_config.contains(sip002_b64));
+        assert!(!redacted.toml_config.contains(ss2022_psk));
+        assert!(!redacted.toml_config.contains(vless_uuid));
+        assert!(
+            redacted
+                .toml_config
+                .contains(&format!("ss://{REDACTED_SECRET_PLACEHOLDER}@example.com:8388"))
+        );
+
+        let api_cfg = redacted.config.as_ref().unwrap();
+        assert_eq!(api_cfg.peers.len(), 3);
+        assert_eq!(
+            api_cfg.peers[0].uri,
+            format!("ss://{REDACTED_SECRET_PLACEHOLDER}@example.com:8388")
+        );
+        assert_eq!(
+            api_cfg.peers[1].uri,
+            format!("ss2022://{REDACTED_SECRET_PLACEHOLDER}@example.com:8389")
+        );
+        assert_eq!(
+            api_cfg.peers[2].uri,
+            format!("vless://{REDACTED_SECRET_PLACEHOLDER}@example.com:443")
+        );
+        for peer_url in &api_cfg.peer_urls {
+            assert!(!peer_url.contains(sip002_b64));
+            assert!(!peer_url.contains(ss2022_psk));
+            assert!(!peer_url.contains(vless_uuid));
+        }
+
+        let unredacted = build_get_config_response(&toml_cfg, false);
+        assert!(unredacted.toml_config.contains(sip002_b64));
+        assert!(
+            unredacted
+                .config
+                .as_ref()
+                .unwrap()
+                .peers
+                .iter()
+                .any(|p| p.uri.contains(sip002_b64))
+        );
     }
 }

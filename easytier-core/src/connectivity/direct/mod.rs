@@ -101,6 +101,32 @@ fn try_claim_slot(remaining_slots: &AtomicUsize) -> bool {
         .is_ok()
 }
 
+struct SlotReservationGuard {
+    remaining: Arc<AtomicUsize>,
+    committed: bool,
+}
+
+impl SlotReservationGuard {
+    fn try_claim(remaining: Arc<AtomicUsize>) -> Option<Self> {
+        try_claim_slot(&remaining).then_some(Self {
+            remaining,
+            committed: false,
+        })
+    }
+
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for SlotReservationGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.remaining.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
 const DIRECT_CONNECTOR_BLACKLIST_TIMEOUT: Duration = Duration::from_secs(300);
 const INVALID_SERVICE_BLACKLIST_TIMEOUT: Duration = Duration::from_secs(3600);
 const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -930,7 +956,7 @@ where
         &self,
         dst_peer_id: PeerId,
         raw_url: &str,
-        remaining_slots: &AtomicUsize,
+        remaining_slots: &Arc<AtomicUsize>,
     ) -> anyhow::Result<()> {
         let url = Url::parse(raw_url)?;
         let has_proxy_param = url
@@ -983,7 +1009,7 @@ where
         &self,
         dst_peer_id: PeerId,
         url: Url,
-        remaining_slots: &AtomicUsize,
+        remaining_slots: &Arc<AtomicUsize>,
     ) -> anyhow::Result<Option<(PeerId, PeerConnId)>> {
         let tunnel = crate::foundation::time::timeout(
             ZONE_PROXY_CONNECT_TIMEOUT,
@@ -1003,7 +1029,7 @@ where
         &self,
         dst_peer_id: PeerId,
         url: Url,
-        remaining_slots: &AtomicUsize,
+        remaining_slots: &Arc<AtomicUsize>,
     ) -> anyhow::Result<Option<(PeerId, PeerConnId)>> {
         let transport = DirectTransport::from_url(&url)?;
         let normalized = convert_idn_to_ascii(url.clone())?;
@@ -1065,7 +1091,7 @@ where
         &self,
         dst_peer_id: PeerId,
         url: &Url,
-        remaining_slots: &AtomicUsize,
+        remaining_slots: &Arc<AtomicUsize>,
     ) -> anyhow::Result<Option<(PeerId, PeerConnId)>> {
         let socket = self
             .host
@@ -1101,7 +1127,7 @@ where
         &self,
         dst_peer_id: PeerId,
         url: &Url,
-        remaining_slots: &AtomicUsize,
+        remaining_slots: &Arc<AtomicUsize>,
     ) -> anyhow::Result<Option<(PeerId, PeerConnId)>> {
         let default_port = mapped_listener_port(url)
             .ok_or_else(|| anyhow::anyhow!("listener has no port: {url}"))?;
@@ -1238,27 +1264,23 @@ where
         &self,
         tunnel: Box<dyn Tunnel>,
         dst_peer_id: PeerId,
-        remaining_slots: &AtomicUsize,
+        remaining_slots: &Arc<AtomicUsize>,
     ) -> anyhow::Result<Option<(PeerId, PeerConnId)>> {
-        if !try_claim_slot(remaining_slots) {
+        let Some(mut slot_guard) = SlotReservationGuard::try_claim(Arc::clone(remaining_slots))
+        else {
             drop(tunnel);
             return Ok(None);
-        }
-        match self
+        };
+        let res = self
             .peer_manager
             .add_client_tunnel_with_peer_id_hint(
                 tunnel,
                 PeerConnectionOrigin::Direct,
                 Some(dst_peer_id),
             )
-            .await
-        {
-            Ok(res) => Ok(Some(res)),
-            Err(err) => {
-                remaining_slots.fetch_add(1, Ordering::Release);
-                Err(err.into())
-            }
-        }
+            .await?;
+        slot_guard.commit();
+        Ok(Some(res))
     }
 }
 
@@ -1779,7 +1801,7 @@ mod tests {
             peer_blacklist: ExpiringSet::default(),
         };
 
-        let remaining_slots = AtomicUsize::new(1);
+        let remaining_slots = Arc::new(AtomicUsize::new(1));
         let error = data
             .connect_public_ipv6(
                 2,
@@ -1921,5 +1943,63 @@ mod tests {
         let claimed = (0..8).filter(|_| try_claim_slot(&slots)).count();
         assert_eq!(claimed, 2);
         assert_eq!(slots.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn timed_out_admit_refunds_slot_and_keeps_reached_target_false() {
+        use crate::tunnel::ring::create_ring_tunnel_pair;
+
+        let runtime = PeerRuntimeSnapshot::default().runtime;
+        let (packet_tx, _packet_rx) = host_packet_channel();
+        let peer_manager = Arc::new(
+            PeerManagerCore::new_portable_for_test(
+                PortablePeerManagerConfig::new(runtime),
+                packet_tx,
+            )
+            .unwrap(),
+        );
+        let host = Arc::new(TestHost::default());
+        let unused = Arc::new(UnusedStunAndProtocol);
+        let data = DirectConnectorData {
+            peer_manager: peer_manager.clone(),
+            host,
+            protected_tcp_ports: Arc::default(),
+            stun: unused.clone(),
+            running_listeners: Arc::new(NoLocalListeners),
+            dns: Arc::new(TestDns),
+            protocol: unused,
+            options: DirectConnectorOptions::default(),
+            listener_blacklist: ExpiringSet::default(),
+            peer_blacklist: ExpiringSet::default(),
+        };
+
+        let dst_peer_id = 42;
+        let target_conns = 1;
+        let remaining_slots = Arc::new(AtomicUsize::new(target_conns));
+        let reached_target = || {
+            remaining_slots.load(Ordering::Acquire) == 0
+                || peer_manager.direct_conn_count(dst_peer_id) >= target_conns
+        };
+
+        // Keep the server half alive without answering handshake so `admit` blocks in-flight.
+        let (client_tunnel, _stalled_server_tunnel) = create_ring_tunnel_pair();
+        let timeout_res = tokio::time::timeout(
+            Duration::from_millis(50),
+            data.admit(client_tunnel, dst_peer_id, &remaining_slots),
+        )
+        .await;
+        assert!(
+            timeout_res.is_err(),
+            "in-flight admission against unresponsive peer should time out"
+        );
+        assert_eq!(
+            remaining_slots.load(Ordering::Acquire),
+            target_conns,
+            "dropping timed-out admission future must refund remaining_slots via RAII guard"
+        );
+        assert!(
+            !reached_target(),
+            "reached_target must remain false after timed-out admission"
+        );
     }
 }

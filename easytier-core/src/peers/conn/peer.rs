@@ -3,7 +3,7 @@ use std::{
     hash::{Hash as _, Hasher as _},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -183,6 +183,8 @@ pub struct Peer {
     data_active: Arc<AtomicBool>,
     peer_identity_type: Arc<AtomicCell<Option<PeerIdentityType>>>,
     connection_binding: Arc<RwLock<Option<ConnectionBinding>>>,
+    pending_admissions: AtomicUsize,
+    announced: AtomicBool,
     #[allow(dead_code)]
     default_conn_update_task: AbortOnDropHandle<()>,
 }
@@ -357,6 +359,8 @@ impl Peer {
             data_active,
             peer_identity_type,
             connection_binding,
+            pending_admissions: AtomicUsize::new(0),
+            announced: AtomicBool::new(false),
             default_conn_update_task,
         }
     }
@@ -697,6 +701,22 @@ impl Peer {
             return true;
         }
         self.conns.iter().any(|entry| !entry.value().is_closed())
+    }
+
+    pub(crate) fn begin_admission(&self) {
+        self.pending_admissions.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn end_admission(&self) {
+        self.pending_admissions.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn pending_admissions(&self) -> usize {
+        self.pending_admissions.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_announced_once(&self) -> bool {
+        !self.announced.swap(true, Ordering::AcqRel)
     }
 
     pub fn has_directly_connected_conn(&self) -> bool {

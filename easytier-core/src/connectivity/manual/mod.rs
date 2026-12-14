@@ -99,11 +99,81 @@ fn desired_conns_for_url<H: ManualConnectorHost + ?Sized>(host: &H, url: &Url) -
     desired_conns_for_url_with_tcp_target(host, url, super::direct::configured_tcp_conns())
 }
 
+fn strip_vless_reality_params(url: &mut Url) {
+    if url.scheme() != "vless" {
+        return;
+    }
+    let is_reality_param = |key: &str| {
+        matches!(
+            key,
+            "pbk" | "sid" | "reality_public_key" | "reality_short_id"
+        )
+    };
+    if url.query_pairs().any(|(key, _)| is_reality_param(&key)) {
+        let public_pairs: Vec<(String, String)> = url
+            .query_pairs()
+            .filter(|(key, _)| !is_reality_param(key))
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        url.set_query(None);
+        if !public_pairs.is_empty() {
+            url.query_pairs_mut().extend_pairs(public_pairs);
+        }
+    }
+}
+
+/// Returns candidate lookup URLs for matching a configured manual connector URL
+/// against live tunnel `remote_addr` entries, including credential-sanitized
+/// forms stored by proxy connectors (`ProxyConnector::sanitize_url_for_info`).
+fn client_url_lookup_candidates(url: &Url) -> Vec<Url> {
+    let mut candidates = vec![url.clone()];
+    let mut push_unique = |candidate: Url| {
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    };
+
+    if !url.username().is_empty() || url.password().is_some() || url.scheme() == "vless" {
+        let mut sanitized = url.clone();
+        if !sanitized.username().is_empty() {
+            let _ = sanitized.set_username("redacted");
+        }
+        if sanitized.password().is_some() {
+            let _ = sanitized.set_password(None);
+        }
+        strip_vless_reality_params(&mut sanitized);
+        push_unique(sanitized);
+
+        let mut redacted_userinfo = crate::config::redact_url_userinfo(url);
+        strip_vless_reality_params(&mut redacted_userinfo);
+        push_unique(redacted_userinfo);
+
+        let mut stripped = url.clone();
+        let _ = stripped.set_username("");
+        let _ = stripped.set_password(None);
+        strip_vless_reality_params(&mut stripped);
+        push_unique(stripped);
+
+        let mut angle_redacted = url.clone();
+        if !angle_redacted.username().is_empty() || angle_redacted.password().is_some() {
+            let _ = angle_redacted.set_username("<redacted>");
+            let _ = angle_redacted.set_password(None);
+        }
+        strip_vless_reality_params(&mut angle_redacted);
+        push_unique(angle_redacted);
+    }
+
+    candidates
+}
+
 fn live_conn_count_in_peer_map(
     peer_map: &crate::peers::conn::peer_map::PeerMap,
     url: &Url,
+    candidates: &[Url],
 ) -> Option<usize> {
-    let peer_id = peer_map.peer_id_for_client_url(url)?;
+    let peer_id = candidates
+        .iter()
+        .find_map(|candidate| peer_map.peer_id_for_client_url(candidate))?;
     let peer = peer_map.get_peer_by_id(peer_id)?;
     let count = if zone_proxy_target_zone(url).is_some() {
         peer.direct_conn_count()
@@ -116,17 +186,24 @@ fn live_conn_count_in_peer_map(
 }
 
 fn live_conn_count_for_url(peer_manager: &PeerManagerCore, url: &Url) -> usize {
+    let candidates = client_url_lookup_candidates(url);
     let local_map = peer_manager.get_peer_map();
-    if let Some(count) = live_conn_count_in_peer_map(&local_map, url) {
+    if let Some(count) = live_conn_count_in_peer_map(&local_map, url, &candidates) {
         return count;
     }
     let foreign_map = peer_manager.get_foreign_network_client().get_peer_map();
-    if let Some(count) = live_conn_count_in_peer_map(&foreign_map, url) {
+    if let Some(count) = live_conn_count_in_peer_map(&foreign_map, url, &candidates) {
         return count;
     }
-    local_map
-        .client_url_conn_count(url)
-        .max(foreign_map.client_url_conn_count(url))
+    candidates
+        .iter()
+        .map(|candidate| {
+            local_map
+                .client_url_conn_count(candidate)
+                .max(foreign_map.client_url_conn_count(candidate))
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 fn missing_conns_for_url<H: ManualConnectorHost + ?Sized>(
@@ -846,10 +923,12 @@ fn client_url_is_alive<H: ManualConnectorHost + ?Sized>(
     host: &H,
     url: &Url,
 ) -> bool {
-    let alive = peer_manager.get_peer_map().is_client_url_alive(url)
-        || peer_manager
-            .get_foreign_network_client()
-            .is_client_url_alive(url);
+    let candidates = client_url_lookup_candidates(url);
+    let local_map = peer_manager.get_peer_map();
+    let foreign_client = peer_manager.get_foreign_network_client();
+    let alive = candidates.iter().any(|candidate| {
+        local_map.is_client_url_alive(candidate) || foreign_client.is_client_url_alive(candidate)
+    });
     if !alive {
         return false;
     }
@@ -2257,5 +2336,100 @@ mod tests {
             ManualTransport::Tcp(TcpSocketPurpose::ManualConnect)
         );
         assert_eq!(DEFAULT_PROXY_CONNECT_TIMEOUT, Duration::from_secs(15));
+    }
+
+    #[tokio::test]
+    async fn live_conn_count_and_liveness_match_sanitized_ss_tunnel_url() {
+        use crate::config::peers::PeerRuntimeSnapshot;
+        use crate::host::packet::host_packet_channel;
+        use crate::peers::peer_manager::PortablePeerManagerConfig;
+        use crate::tunnel::ring::create_ring_tunnel_pair;
+
+        struct NoopManualHost;
+
+        #[async_trait]
+        impl VirtualTcpSocketFactory for NoopManualHost {
+            type Socket = crate::host::testkit::TestTcpSocket;
+
+            async fn connect_tcp(
+                &self,
+                _options: crate::socket::tcp::TcpConnectOptions,
+            ) -> anyhow::Result<Self::Socket> {
+                unreachable!()
+            }
+        }
+
+        #[async_trait]
+        impl VirtualUdpSocketFactory for NoopManualHost {
+            type Socket = crate::host::testkit::TestUdpSocket;
+
+            async fn bind_udp(&self, _options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
+                unreachable!()
+            }
+        }
+
+        #[async_trait]
+        impl ManualConnectorHost for NoopManualHost {
+            async fn local_addr_for_remote(
+                &self,
+                _remote_addr: SocketAddr,
+                _context: SocketContext,
+            ) -> anyhow::Result<SocketAddr> {
+                unreachable!()
+            }
+
+            async fn interface_addrs(&self) -> anyhow::Result<ManualInterfaceAddrs> {
+                unreachable!()
+            }
+        }
+
+        let (client_tx, _client_rx) = host_packet_channel();
+        let (server_tx, _server_rx) = host_packet_channel();
+        let mut client_cfg = PortablePeerManagerConfig::new(PeerRuntimeSnapshot::default().runtime);
+        client_cfg.snapshot.security.require_pqc_over_proxy = false;
+        let mut server_cfg = PortablePeerManagerConfig::new(PeerRuntimeSnapshot::default().runtime);
+        server_cfg.snapshot.security.require_pqc_over_proxy = false;
+        let client_pm =
+            Arc::new(PeerManagerCore::new_portable_for_test(client_cfg, client_tx).unwrap());
+        let server_pm =
+            Arc::new(PeerManagerCore::new_portable_for_test(server_cfg, server_tx).unwrap());
+
+        let sanitized_remote: Url = "ss://redacted@198.51.100.20:8388".parse().unwrap();
+        let (client_ring, server_ring) = create_ring_tunnel_pair();
+        let client_tunnel: Box<dyn Tunnel> = Box::new(ResolvedManualTunnel {
+            inner: client_ring,
+            info: TunnelInfo {
+                tunnel_type: "ss".to_owned(),
+                local_addr: None,
+                remote_addr: Some(sanitized_remote.into()),
+                resolved_remote_addr: None,
+            },
+        });
+
+        let (client_res, server_res) = tokio::join!(
+            client_pm.add_client_tunnel(client_tunnel),
+            server_pm.add_tunnel_as_server(server_ring),
+        );
+        client_res.unwrap();
+        server_res.unwrap();
+
+        let original_plain_ss: Url = "ss://aes-256-gcm:test-pass@198.51.100.20:8388"
+            .parse()
+            .unwrap();
+        let original_sip002_ss: Url =
+            "ss://YWVzLTI1Ni1nY206dGVzdC1wYXNz@198.51.100.20:8388"
+                .parse()
+                .unwrap();
+        let unrelated_ss: Url = "ss://aes-256-gcm:test-pass@198.51.100.99:8388"
+            .parse()
+            .unwrap();
+
+        let host = NoopManualHost;
+        assert_eq!(live_conn_count_for_url(&client_pm, &original_plain_ss), 1);
+        assert_eq!(live_conn_count_for_url(&client_pm, &original_sip002_ss), 1);
+        assert!(client_url_is_alive(&client_pm, &host, &original_plain_ss));
+        assert!(client_url_is_alive(&client_pm, &host, &original_sip002_ss));
+        assert_eq!(live_conn_count_for_url(&client_pm, &unrelated_ss), 0);
+        assert!(!client_url_is_alive(&client_pm, &host, &unrelated_ss));
     }
 }

@@ -36,6 +36,23 @@ use crate::peers::{
     route::{ArcRoute, NextHopPolicy},
 };
 
+struct PendingAdmissionGuard {
+    peer: Arc<Peer>,
+}
+
+impl PendingAdmissionGuard {
+    fn new(peer: Arc<Peer>) -> Self {
+        peer.begin_admission();
+        Self { peer }
+    }
+}
+
+impl Drop for PendingAdmissionGuard {
+    fn drop(&mut self) {
+        self.peer.end_admission();
+    }
+}
+
 pub struct PeerMap {
     context: ArcPeerContext,
     my_peer_id: PeerId,
@@ -77,28 +94,37 @@ impl PeerMap {
         }
         let _ = self.maintain_alive_client_urls(&peer_conn);
         let peer_id = peer_conn.get_peer_id();
-        self.register_conn_abort_handle(peer_id, &peer_conn);
-        let (peer, is_creator) = match self.peer_map.entry(peer_id) {
-            dashmap::mapref::entry::Entry::Occupied(entry) => (entry.get().clone(), false),
+        let (peer, admission_guard) = match self.peer_map.entry(peer_id) {
+            dashmap::mapref::entry::Entry::Occupied(entry) => {
+                let peer = entry.get().clone();
+                let guard = PendingAdmissionGuard::new(peer.clone());
+                (peer, guard)
+            }
             dashmap::mapref::entry::Entry::Vacant(entry) => {
                 let peer = Arc::new(Peer::new(
                     peer_id,
                     self.packet_send.clone(),
                     self.context.clone(),
                 ));
+                let guard = PendingAdmissionGuard::new(peer.clone());
                 entry.insert(peer.clone());
-                (peer, true)
+                (peer, guard)
             }
         };
+        self.register_conn_abort_handle(peer_id, &peer_conn);
         if let Err(err) = peer.add_peer_conn(peer_conn).await {
-            if !peer.has_live_conns() {
-                self.peer_map.remove_if(&peer_id, |_, current| {
-                    Arc::ptr_eq(current, &peer) && !current.has_live_conns()
+            drop(admission_guard);
+            if !peer.has_live_conns() && peer.pending_admissions() == 0 {
+                self.peer_map.remove_if(&peer_id, |_, existing| {
+                    Arc::ptr_eq(existing, &peer)
+                        && !existing.has_live_conns()
+                        && existing.pending_admissions() == 0
                 });
             }
             return Err(err);
         }
-        if is_creator {
+        drop(admission_guard);
+        if peer.mark_announced_once() {
             self.context.issue_event(PeerEvent::PeerAdded(peer_id));
         }
         Ok(())
@@ -469,17 +495,45 @@ impl PeerMap {
     }
 
     pub async fn clean_peer_without_conn(&self) {
-        let mut to_remove = vec![];
+        let candidates: Vec<PeerId> = self
+            .peer_map
+            .iter()
+            .filter_map(|entry| {
+                let peer = entry.value();
+                if peer.pending_admissions() > 0 || peer.has_live_conns() {
+                    None
+                } else {
+                    Some(*entry.key())
+                }
+            })
+            .collect();
 
-        for peer_id in self.list_peers() {
-            let conns = self.list_peer_conns(peer_id).await;
-            if conns.is_none() || conns.as_ref().unwrap().is_empty() {
-                to_remove.push(peer_id);
+        for peer_id in candidates {
+            let removed = self
+                .peer_map
+                .remove_if(&peer_id, |_, p| !p.has_live_conns() && p.pending_admissions() == 0);
+            if let Some((_, removed_peer)) = removed {
+                shrink_dashmap(&self.peer_map, None);
+                let aborted_conns = if !self.peer_map.contains_key(&peer_id)
+                    && let Some((_, handles)) = self.active_conn_handles.remove(&peer_id)
+                {
+                    let count = handles.len();
+                    for (_, handle) in handles {
+                        handle.force_abort();
+                    }
+                    shrink_dashmap(&self.active_conn_handles, None);
+                    count
+                } else {
+                    0
+                };
+                self.context.issue_event(PeerEvent::PeerRemoved(peer_id));
+                tracing::info!(
+                    ?peer_id,
+                    aborted_conns,
+                    peer_ref_counter = Arc::strong_count(&removed_peer),
+                    "cleaned peer without live connections"
+                );
             }
-        }
-
-        for peer_id in to_remove {
-            self.close_peer(peer_id).await.unwrap();
         }
     }
 
@@ -792,5 +846,196 @@ mod tests {
             "concurrent first admission must preserve both connections"
         );
         drop(servers);
+    }
+
+    struct RecordingPeerContext {
+        inner: NoopPeerContext,
+        added_peers: Arc<Mutex<Vec<PeerId>>>,
+        removed_peers: Arc<Mutex<Vec<PeerId>>>,
+    }
+
+    impl RecordingPeerContext {
+        fn new_secure(seed: u8) -> (Self, Arc<Mutex<Vec<PeerId>>>, Arc<Mutex<Vec<PeerId>>>) {
+            use base64::Engine as _;
+            let private = x25519_dalek::StaticSecret::from([seed; 32]);
+            let public = x25519_dalek::PublicKey::from(&private);
+            let inner = NoopPeerContext::new(NetworkIdentity {
+                network_name: "tlc-race-test".to_owned(),
+                network_secret: Some("tlc-race-secret".to_owned()),
+                network_secret_digest: None,
+            })
+            .with_secure_mode(easytier_proto::common::SecureModeConfig {
+                enabled: true,
+                local_private_key: Some(
+                    base64::engine::general_purpose::STANDARD.encode(private.as_bytes()),
+                ),
+                local_public_key: Some(
+                    base64::engine::general_purpose::STANDARD.encode(public.as_bytes()),
+                ),
+            });
+            let added = Arc::new(Mutex::new(Vec::new()));
+            let removed = Arc::new(Mutex::new(Vec::new()));
+            (
+                Self {
+                    inner,
+                    added_peers: added.clone(),
+                    removed_peers: removed.clone(),
+                },
+                added,
+                removed,
+            )
+        }
+    }
+
+    impl crate::peers::context::PeerContext for RecordingPeerContext {
+        fn network_identity(&self) -> NetworkIdentity {
+            self.inner.network_identity()
+        }
+
+        fn flags(&self) -> crate::proto::common::Flags {
+            self.inner.flags()
+        }
+
+        fn secure_mode(&self) -> Option<easytier_proto::common::SecureModeConfig> {
+            self.inner.secure_mode()
+        }
+
+        fn secret_proof(&self, challenge: &[u8]) -> Option<hmac::Hmac<sha2::Sha256>> {
+            self.inner.secret_proof(challenge)
+        }
+
+        fn issue_event(&self, event: PeerEvent) {
+            match event {
+                PeerEvent::PeerAdded(peer_id) => self.added_peers.lock().push(peer_id),
+                PeerEvent::PeerRemoved(peer_id) => self.removed_peers.lock().push(peer_id),
+                _ => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_sibling_does_not_evict_peer_while_other_admission_pending() {
+        let (client_ctx, added_peers, removed_peers) = RecordingPeerContext::new_secure(11);
+        let client_ctx: ArcPeerContext = Arc::new(client_ctx);
+        let (server_ctx, _, _) = RecordingPeerContext::new_secure(22);
+        let server_ctx: ArcPeerContext = Arc::new(server_ctx);
+        let (sender, _receiver) = create_packet_recv_chan();
+        let peers = Arc::new(PeerMap::new(sender.clone(), client_ctx.clone(), 1));
+        let client_sessions = Arc::new(PeerSessionStore::new());
+        let (remote_sender, _remote_receiver) = create_packet_recv_chan();
+
+        // Prepare two handshaked connections to peer 2.
+        // Handshake and pre-consume rejected_sibling first so its pending Noise
+        // session slot is released before winning_sibling handshakes.
+        let (left_a, right_a) = create_ring_tunnel_pair();
+        let mut rejected_sibling =
+            PeerConn::new(1, client_ctx.clone(), left_a, client_sessions.clone());
+        let mut server_a =
+            PeerConn::new(2, server_ctx.clone(), right_a, Arc::new(PeerSessionStore::new()));
+        let (left_res, right_res) = tokio::join!(
+            rejected_sibling.do_handshake_as_client(),
+            server_a.do_handshake_as_server_ext(|_, _| Ok(())),
+        );
+        right_res.unwrap();
+        left_res.unwrap();
+        server_a.start_recv_loop(remote_sender.clone()).await;
+        // Pre-consume rejected_sibling's Noise session so peer.add_peer_conn rejects it.
+        rejected_sibling.commit_session(&client_ctx).unwrap();
+
+        let (left_b, right_b) = create_ring_tunnel_pair();
+        let mut winning_sibling =
+            PeerConn::new(1, client_ctx.clone(), left_b, client_sessions.clone());
+        let mut server_b =
+            PeerConn::new(2, server_ctx.clone(), right_b, Arc::new(PeerSessionStore::new()));
+        let (left_res, right_res) = tokio::join!(
+            winning_sibling.do_handshake_as_client(),
+            server_b.do_handshake_as_server_ext(|_, _| Ok(())),
+        );
+        right_res.unwrap();
+        left_res.unwrap();
+        server_b.start_recv_loop(remote_sender.clone()).await;
+        let servers = vec![server_a, server_b];
+
+        // TLC schedule (a):
+        // 1. Publish peer into peer_map with an active PendingAdmissionGuard (simulating winning_sibling in flight).
+        let peer = Arc::new(Peer::new(2, sender, client_ctx.clone()));
+        let in_flight_guard = PendingAdmissionGuard::new(peer.clone());
+        peers.peer_map.insert(2, peer.clone());
+        assert_eq!(peer.pending_admissions(), 1);
+
+        // 2. Rejected sibling fails admission; RemoveIf MUST be skipped because pending_admissions > 0.
+        let err = peers.add_new_peer_conn(rejected_sibling).await;
+        assert!(err.is_err(), "pre-consumed session must fail admission");
+        assert!(
+            peers.get_peer_by_id(2).is_some_and(|p| Arc::ptr_eq(&p, &peer)),
+            "rejected sibling must not evict peer while another admission is pending"
+        );
+        assert_eq!(peer.pending_admissions(), 1);
+        assert!(added_peers.lock().is_empty());
+
+        // 3. Winning sibling completes admission and releases its pending guard.
+        peers.add_new_peer_conn(winning_sibling).await.unwrap();
+        drop(in_flight_guard);
+
+        assert!(
+            peers.get_peer_by_id(2).is_some_and(|p| Arc::ptr_eq(&p, &peer)),
+            "peer must stay mapped after winning sibling succeeds"
+        );
+        assert_eq!(peer.pending_admissions(), 0);
+        assert_eq!(peers.list_peer_conns(2).await.unwrap().len(), 1);
+        assert_eq!(*added_peers.lock(), vec![2], "PeerAdded must be emitted exactly once");
+        assert!(removed_peers.lock().is_empty());
+        drop(servers);
+    }
+
+    #[tokio::test]
+    async fn clean_peer_without_conn_skips_peer_with_pending_admission() {
+        let (client_ctx, added_peers, removed_peers) = RecordingPeerContext::new_secure(33);
+        let client_ctx: ArcPeerContext = Arc::new(client_ctx);
+        let (server_ctx, _, _) = RecordingPeerContext::new_secure(44);
+        let server_ctx: ArcPeerContext = Arc::new(server_ctx);
+        let (sender, _receiver) = create_packet_recv_chan();
+        let peers = Arc::new(PeerMap::new(sender.clone(), client_ctx.clone(), 1));
+        let client_sessions = Arc::new(PeerSessionStore::new());
+        let (remote_sender, _remote_receiver) = create_packet_recv_chan();
+
+        let (left, right) = create_ring_tunnel_pair();
+        let mut client = PeerConn::new(1, client_ctx.clone(), left, client_sessions.clone());
+        let mut server = PeerConn::new(2, server_ctx.clone(), right, Arc::new(PeerSessionStore::new()));
+        let (left_res, right_res) = tokio::join!(
+            client.do_handshake_as_client(),
+            server.do_handshake_as_server_ext(|_, _| Ok(())),
+        );
+        left_res.unwrap();
+        right_res.unwrap();
+        server.start_recv_loop(remote_sender).await;
+
+        // TLC schedule (b):
+        // 1. Publish peer into peer_map with pending_admissions > 0 and no live conns yet.
+        let peer = Arc::new(Peer::new(2, sender, client_ctx.clone()));
+        let in_flight_guard = PendingAdmissionGuard::new(peer.clone());
+        peers.peer_map.insert(2, peer.clone());
+
+        // 2. Periodic cleanup runs while admission is in flight; peer MUST NOT be evicted.
+        peers.clean_peer_without_conn().await;
+        assert!(
+            peers.get_peer_by_id(2).is_some_and(|p| Arc::ptr_eq(&p, &peer)),
+            "clean_peer_without_conn must not evict peer while pending_admissions > 0"
+        );
+        assert!(removed_peers.lock().is_empty());
+
+        // 3. Admission succeeds; peer stays mapped and PeerAdded is emitted once.
+        peers.add_new_peer_conn(client).await.unwrap();
+        drop(in_flight_guard);
+
+        assert!(
+            peers.get_peer_by_id(2).is_some_and(|p| Arc::ptr_eq(&p, &peer)),
+            "peer must stay mapped after admission completes"
+        );
+        assert_eq!(peer.pending_admissions(), 0);
+        assert_eq!(peers.list_peer_conns(2).await.unwrap().len(), 1);
+        assert_eq!(*added_peers.lock(), vec![2]);
+        assert!(removed_peers.lock().is_empty());
+        drop(server);
     }
 }
