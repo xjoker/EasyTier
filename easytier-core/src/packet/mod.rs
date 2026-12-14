@@ -114,6 +114,9 @@ pub enum PacketType {
     /// Link monitor capacity probe (`peers::path::link_monitor::probe` wire format).
     /// Stock upstream peers drop it as unhandled and never answer.
     LinkProbe = 23,
+    /// Signed revocation tombstone gossip (`security::revocation_gossip` wire format).
+    /// Must remain strictly `< 64` to stay distinct from UDP FEC frame discriminators.
+    RevocationGossip = 24,
 
     // used internally,
     DataWithKcpSrcModified = 18,

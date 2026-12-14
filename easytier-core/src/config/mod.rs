@@ -16,11 +16,13 @@ mod encryption;
 pub mod gateway;
 pub mod peers;
 pub mod runtime;
+pub mod security;
 pub mod toml;
 
 pub use dhcp::DhcpConfig;
 pub(crate) use dhcp::valid_ipv6_subnet;
 pub use encryption::EncryptionAlgorithm;
+pub use security::{AuthMode, SecurityConfig};
 pub use toml::ZoneProxyConfig;
 
 pub(crate) const DEFAULT_UDP_STUN_SERVERS: &[&str] = &[

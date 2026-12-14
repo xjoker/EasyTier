@@ -16,6 +16,7 @@ pub mod packet;
 pub mod peers;
 pub mod process_runtime;
 pub mod rpc;
+pub mod security;
 pub mod socket;
 pub mod tunnel;
 

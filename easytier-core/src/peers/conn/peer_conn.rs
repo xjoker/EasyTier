@@ -997,6 +997,12 @@ impl PeerConn {
 
         let pqc_policy = self.pqc_policy();
         let mlkem_kp = pqc_policy.is_enabled().then(MlKem768Keypair::generate);
+        let trust_mgr = crate::security::SecurityRegistry::global().get(&network.network_name);
+        let local_cert_json = trust_mgr.as_ref().and_then(|tm| tm.local_cert_json());
+        let local_cert_epoch = trust_mgr
+            .as_ref()
+            .map(|tm| tm.epoch())
+            .filter(|&epoch| epoch > 0);
 
         let a_conn_id = uuid::Uuid::new_v4();
         let msg1_pb = PeerConnNoiseMsg1Pb {
@@ -1009,6 +1015,8 @@ impl PeerConn {
             mlkem768_ek: mlkem_kp
                 .as_ref()
                 .map(|kp| kp.encapsulation_key_bytes().to_vec()),
+            node_cert_json: local_cert_json,
+            cert_epoch: local_cert_epoch,
         };
 
         let mut hs = builder
@@ -1098,6 +1106,40 @@ impl PeerConn {
             None
         };
 
+        if let Some(tm) = &trust_mgr
+            && tm.auth_mode().enforces_ca()
+            && remote_network_name == network.network_name
+        {
+            match msg2_pb.node_cert_json.as_deref() {
+                Some(cert_json) => {
+                    let remote_key = remote_static_key.ok_or_else(|| {
+                        Error::WaitRespError(
+                            "missing remote static public key for CA certificate verification"
+                                .to_owned(),
+                        )
+                    })?;
+                    let verified = tm
+                        .verify_peer_cert(
+                            cert_json,
+                            &network.network_name,
+                            &remote_key,
+                            crate::security::current_unix_secs(),
+                        )
+                        .map_err(|e| {
+                            Error::WaitRespError(format!("peer CA certificate rejected: {e}"))
+                        })?;
+                    tm.register_peer_cert(remote_peer_id, verified.cert);
+                }
+                None => {
+                    if tm.auth_mode().is_ca_strict() {
+                        return Err(Error::WaitRespError(
+                            "peer certificate required in ca-strict mode".to_owned(),
+                        ));
+                    }
+                }
+            }
+        }
+
         // Verify server authentication using unified logic
         let secure_auth_level = if msg2_pb.role_hint != 1 && pinned_remote_pubkey.is_none() {
             SecureAuthLevel::EncryptedUnauthenticated
@@ -1131,6 +1173,16 @@ impl PeerConn {
                 key
             });
 
+        let active_epoch = if let Some(tm) = &trust_mgr {
+            tm.select_handshake_epoch(msg2_pb.cert_epoch).map_err(|e| {
+                Error::WaitRespError(format!("handshake epoch rejected: {e}"))
+            })?
+        } else {
+            0
+        };
+        let epoch_psk_bind_32 =
+            crate::security::TrustManager::derive_epoch_psk(&network.network_name, active_epoch);
+
         let (root_key, handshake_is_pqc) = match (&mlkem_kp, msg2_pb.mlkem768_ct.as_deref()) {
             (Some(kp), Some(ct_bytes)) => {
                 let ss_pq = kp.decapsulate(ct_bytes).map_err(|e| {
@@ -1143,7 +1195,7 @@ impl PeerConn {
                         kp.encapsulation_key_bytes(),
                         ct_bytes,
                         &server_handshake_hash,
-                        &[0u8; 32],
+                        &epoch_psk_bind_32,
                     )
                 });
                 (derived, true)
@@ -1354,6 +1406,21 @@ impl PeerConn {
                 handshake_is_pqc,
             )?;
 
+        let trust_mgr = if name_matches {
+            crate::security::SecurityRegistry::global().get(&server_network_name)
+        } else {
+            None
+        };
+        let active_epoch = if let Some(tm) = &trust_mgr {
+            tm.select_handshake_epoch(msg1_pb.cert_epoch).map_err(|e| {
+                Error::WaitRespError(format!("handshake epoch rejected: {e}"))
+            })?
+        } else {
+            0
+        };
+        let epoch_psk_bind_32 =
+            crate::security::TrustManager::derive_epoch_psk(&server_network_name, active_epoch);
+
         let wire_root_key = pending_session.root_key;
         let mlkem768_ct = if let Some((ek_bytes, ct, ss_pq)) = pqc_encaps {
             if let Some(base_rk) = wire_root_key {
@@ -1363,13 +1430,23 @@ impl PeerConn {
                     ek_bytes,
                     &ct,
                     &handshake_hash_after_msg1,
-                    &[0u8; 32],
+                    &epoch_psk_bind_32,
                 );
                 pending_session.apply_hybrid_root_key(hybrid_rk);
             }
             Some(ct)
         } else {
             None
+        };
+
+        let local_cert_json = trust_mgr.as_ref().and_then(|tm| tm.local_cert_json());
+        let reply_cert_epoch = if active_epoch > 0 {
+            Some(active_epoch)
+        } else {
+            trust_mgr
+                .as_ref()
+                .map(|tm| tm.epoch())
+                .filter(|&epoch| epoch > 0)
         };
 
         let b_conn_id = uuid::Uuid::new_v4();
@@ -1390,6 +1467,8 @@ impl PeerConn {
             server_encryption_algorithm: algo,
             features: self.local_features(),
             mlkem768_ct,
+            node_cert_json: local_cert_json,
+            cert_epoch: reply_cert_epoch,
         };
         self.send_noise_msg(
             msg2_pb,
@@ -1437,8 +1516,42 @@ impl PeerConn {
         } else {
             None
         };
+
         // Verify client authentication using unified logic before publishing the session
         // Note: Server doesn't use pinned_pubkey since it's the responder
+        if let Some(tm) = &trust_mgr
+            && tm.auth_mode().enforces_ca()
+            && role_hint == 1
+        {
+            match msg1_pb.node_cert_json.as_deref() {
+                Some(cert_json) => {
+                    let remote_key = remote_static_key.ok_or_else(|| {
+                        Error::WaitRespError(
+                            "missing remote static public key for CA certificate verification"
+                                .to_owned(),
+                        )
+                    })?;
+                    let verified = tm
+                        .verify_peer_cert(
+                            cert_json,
+                            &server_network_name,
+                            &remote_key,
+                            crate::security::current_unix_secs(),
+                        )
+                        .map_err(|e| {
+                            Error::WaitRespError(format!("peer CA certificate rejected: {e}"))
+                        })?;
+                    tm.register_peer_cert(remote_peer_id, verified.cert);
+                }
+                None => {
+                    if tm.auth_mode().is_ca_strict() {
+                        return Err(Error::WaitRespError(
+                            "peer certificate required in ca-strict mode".to_owned(),
+                        ));
+                    }
+                }
+            }
+        }
         let secure_auth_level = if role_hint == 1 {
             self.verify_remote_auth(
                 msg3_pb.secret_proof_32.as_deref(),

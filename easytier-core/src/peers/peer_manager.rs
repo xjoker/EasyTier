@@ -3319,6 +3319,7 @@ pub(crate) struct PeerPacketRouter {
     traffic_metrics: Arc<TrafficMetricRecorder>,
     stats_mgr: Arc<StatsManager>,
     counters: PeerPacketRouterCounters,
+    revocation_gossip: crate::security::RevocationGossipState,
 }
 
 impl PeerPacketRouter {
@@ -3390,6 +3391,7 @@ impl PeerPacketRouter {
                 compress_rx_bytes_after: stats_mgr
                     .get_counter(MetricName::CompressionBytesRxAfter, label_set),
             },
+            revocation_gossip: crate::security::RevocationGossipState::default(),
         }
     }
 
@@ -3651,6 +3653,12 @@ impl PeerPacketRouter {
             .compress_rx_bytes_after
             .add(ret.buf_len() as u64);
 
+        if packet_type == PacketType::RevocationGossip as u8 {
+            self.handle_revocation_gossip_packet(from_peer_id, ret.payload())
+                .await;
+            return;
+        }
+
         if packet_type == PacketType::Data as u8
             && !self.verify_inbound_src_ip(from_peer_id, &ret).await
         {
@@ -3670,6 +3678,74 @@ impl PeerPacketRouter {
         tracing::trace!(?ret, "try_process_packet_from_peer");
         let pipelines = self.peer_packet_process_pipeline.load_full();
         process_peer_packet(&pipelines, ret).await;
+    }
+
+    async fn handle_revocation_gossip_packet(&self, from_peer_id: PeerId, payload: &[u8]) {
+        let Some(tm) = crate::security::SecurityRegistry::global().get(&self.context.network_name())
+        else {
+            return;
+        };
+
+        match self
+            .revocation_gossip
+            .handle_inbound_gossip(&tm, from_peer_id, payload)
+        {
+            Ok(Some(tombstone)) => {
+                let revoked_serial = tombstone.tombstone.serial;
+                tracing::warn!(
+                    ?from_peer_id,
+                    revoked_serial,
+                    seq = tombstone.tombstone.seq,
+                    "accepted signed revocation tombstone via gossip; evicting and flooding"
+                );
+                let evicted_peers = tm.peers_for_serial(revoked_serial);
+                for revoked_peer_id in &evicted_peers {
+                    if let Err(e) = self.peers.force_evict_peer(*revoked_peer_id).await {
+                        tracing::debug!(
+                            ?revoked_peer_id,
+                            ?e,
+                            "force_evict_peer during revocation gossip"
+                        );
+                    }
+                    self.relay_peer_map.purge_peer(*revoked_peer_id);
+                    tm.unregister_peer(*revoked_peer_id);
+                }
+
+                let connected = self.peers.list_peers_with_conn().await;
+                for dst_peer_id in connected {
+                    if dst_peer_id == from_peer_id
+                        || dst_peer_id == self.my_peer_id
+                        || evicted_peers.contains(&dst_peer_id)
+                    {
+                        continue;
+                    }
+                    if let Ok(gossip_pkt) = crate::security::build_gossip_packet(
+                        self.my_peer_id,
+                        dst_peer_id,
+                        &tombstone,
+                    ) {
+                        let _ = send_msg_internal(
+                            self.peers.as_ref(),
+                            &self.foreign_client,
+                            &self.relay_peer_map,
+                            None,
+                            gossip_pkt,
+                            dst_peer_id,
+                            false,
+                        )
+                        .await;
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(
+                    ?from_peer_id,
+                    error = %e,
+                    "rejected inbound revocation gossip packet"
+                );
+            }
+        }
     }
 }
 

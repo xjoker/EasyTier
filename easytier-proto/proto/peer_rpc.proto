@@ -57,6 +57,9 @@ message RoutePeerInfo {
   // Set by a zoned node with ET_ALLOW_BORDER_P2P=false: border/ix peers in another
   // zone must not auto-dial it.
   bool no_border_p2p = 102;
+  // Signed Ed25519 node certificate JSON and epoch (fields >= 100 for upstream-sync safety).
+  optional bytes node_cert_json = 103;
+  optional uint64 cert_epoch = 104;
 }
 
 message PeerIdVersion {
@@ -364,6 +367,8 @@ message PeerConnNoiseMsg1Pb {
   string client_encryption_algorithm = 5;
   repeated string features = 6;
   optional bytes mlkem768_ek = 100;
+  optional bytes node_cert_json = 101;
+  optional uint64 cert_epoch = 102;
 }
 
 message PeerConnNoiseMsg2Pb {
@@ -379,6 +384,8 @@ message PeerConnNoiseMsg2Pb {
   string server_encryption_algorithm = 10;
   repeated string features = 11;
   optional bytes mlkem768_ct = 100;
+  optional bytes node_cert_json = 101;
+  optional uint64 cert_epoch = 102;
 }
 
 message RelayNoiseMsg1Pb {

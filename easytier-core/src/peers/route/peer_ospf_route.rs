@@ -776,6 +776,115 @@ fn is_foreign_network_info_newer(
     )
 }
 
+/// Maximum number of OSPF peer info entries retained in the route table (H-4 bound).
+pub(crate) const MAX_OSPF_PEER_INFOS: usize = 2048;
+/// Maximum number of connected peer entries accepted per peer (H-4 bound).
+pub(crate) const MAX_OSPF_CONNECTED_PEERS: usize = 2048;
+/// Maximum number of `proxy_cidrs` accepted per peer (H-4 bound).
+pub(crate) const MAX_OSPF_PROXY_CIDRS_PER_PEER: usize = 256;
+
+/// Caps `proxy_cidrs` to [`MAX_OSPF_PROXY_CIDRS_PER_PEER`] and strips any CIDR
+/// that overlaps the local node's virtual IPv4 or IPv6 address.
+pub(crate) fn sanitize_remote_proxy_cidrs(
+    proxy_cidrs: &mut Vec<String>,
+    local_ipv4: Option<Ipv4Addr>,
+    local_ipv6: Option<Ipv6Addr>,
+) {
+    if proxy_cidrs.len() > MAX_OSPF_PROXY_CIDRS_PER_PEER {
+        tracing::warn!(
+            count = proxy_cidrs.len(),
+            max = MAX_OSPF_PROXY_CIDRS_PER_PEER,
+            "truncating excessive OSPF proxy_cidrs"
+        );
+        proxy_cidrs.truncate(MAX_OSPF_PROXY_CIDRS_PER_PEER);
+    }
+
+    if local_ipv4.is_none() && local_ipv6.is_none() {
+        return;
+    }
+
+    proxy_cidrs.retain(|raw| {
+        let base = raw.split("->").next().unwrap_or(raw).trim();
+        if let Ok(v4_cidr) = base.parse::<cidr::Ipv4Cidr>() {
+            if let Some(local_v4) = local_ipv4
+                && v4_cidr.contains(&local_v4)
+            {
+                tracing::warn!(
+                    cidr = %raw,
+                    %local_v4,
+                    "rejecting remote proxy_cidr overlapping local virtual IPv4"
+                );
+                return false;
+            }
+            return true;
+        }
+        if let Ok(v6_cidr) = base.parse::<cidr::Ipv6Cidr>() {
+            if let Some(local_v6) = local_ipv6
+                && v6_cidr.contains(&local_v6)
+            {
+                tracing::warn!(
+                    cidr = %raw,
+                    %local_v6,
+                    "rejecting remote proxy_cidr overlapping local virtual IPv6"
+                );
+                return false;
+            }
+            return true;
+        }
+        true
+    });
+}
+
+fn verify_route_peer_cert(
+    info: &RoutePeerInfo,
+    network_name: &str,
+) -> Option<easytier_ca::SignedNodeCertificate> {
+    let cert_json = info.node_cert_json.as_deref()?;
+    let tm = crate::security::SecurityRegistry::global().get(network_name)?;
+    if info.noise_static_pubkey.len() != 32 {
+        return None;
+    }
+    let mut static_key = [0u8; 32];
+    static_key.copy_from_slice(&info.noise_static_pubkey);
+    tm.verify_peer_cert(
+        cert_json,
+        network_name,
+        &static_key,
+        crate::security::current_unix_secs(),
+    )
+    .ok()
+}
+
+fn cidr_is_covered_by_allowed(cidr_str: &str, allowed_cidrs: &[String]) -> bool {
+    let base = cidr_str.split("->").next().unwrap_or(cidr_str).trim();
+    if let Ok(req_v4) = base.parse::<cidr::Ipv4Cidr>() {
+        return allowed_cidrs.iter().any(|allowed| {
+            allowed.parse::<cidr::Ipv4Cidr>().is_ok_and(|allow_v4| {
+                allow_v4.contains(&req_v4.first_address())
+                    && allow_v4.contains(&req_v4.last_address())
+            })
+        });
+    }
+    if let Ok(req_v6) = base.parse::<cidr::Ipv6Cidr>() {
+        return allowed_cidrs.iter().any(|allowed| {
+            allowed.parse::<cidr::Ipv6Cidr>().is_ok_and(|allow_v6| {
+                allow_v6.contains(&req_v6.first_address())
+                    && allow_v6.contains(&req_v6.last_address())
+            })
+        });
+    }
+    false
+}
+
+fn extract_transport_sender_peer_id(ctrl: &BaseController) -> Option<PeerId> {
+    let tunnel_info = ctrl.get_tunnel_info()?;
+    let remote = tunnel_info.remote_addr.as_ref()?.url.as_str();
+    let stripped = remote
+        .strip_prefix("peer://")
+        .or_else(|| remote.strip_prefix("peer:"))?;
+    stripped.trim().parse::<PeerId>().ok()
+}
+
 #[allow(deprecated)]
 fn new_route_peer_info_with_version(easytier_version: String) -> RoutePeerInfo {
     RoutePeerInfo {
@@ -805,6 +914,8 @@ fn new_route_peer_info_with_version(easytier_version: String) -> RoutePeerInfo {
         ipv6_public_addr_lease: None,
         node_zone: None,
         no_border_p2p: false,
+        node_cert_json: None,
+        cert_epoch: None,
     }
 }
 
@@ -823,6 +934,12 @@ pub fn new_updated_self_route_peer_info(
         .and_then(|cfg| cfg.public_key().ok())
         .map(|pk| pk.as_bytes().to_vec())
         .unwrap_or_default();
+    let trust_mgr = crate::security::SecurityRegistry::global().get(&network_identity.network_name);
+    let node_cert_json = trust_mgr.as_ref().and_then(|tm| tm.local_cert_json());
+    let cert_epoch = trust_mgr
+        .as_ref()
+        .map(|tm| tm.epoch())
+        .filter(|&epoch| epoch > 0);
     RoutePeerInfo {
         peer_id: my_peer_id,
         inst_id: Some(context.instance_id().into()),
@@ -862,6 +979,8 @@ pub fn new_updated_self_route_peer_info(
         noise_static_pubkey,
         node_zone: context.node_zone(),
         no_border_p2p: context.no_border_p2p(),
+        node_cert_json,
+        cert_epoch,
 
         // Only admin nodes (holding network_secret) publish trusted credential pubkeys
         trusted_credential_pubkeys: if let Some(network_secret) =
@@ -1322,24 +1441,36 @@ impl SyncedRouteInfo {
 
     fn fill_empty_peer_info(&self, peer_ids: &BTreeSet<PeerId>) {
         let mut need_inc_version = false;
-        for peer_id in peer_ids {
+        for peer_id in peer_ids.iter().take(MAX_OSPF_PEER_INFOS) {
             let guard = self.peer_infos.upgradable_read();
             if !guard.contains_key(peer_id) {
+                if guard.len() >= MAX_OSPF_PEER_INFOS {
+                    drop(guard);
+                    break;
+                }
                 let mut peer_info =
                     new_route_peer_info_with_version(self.default_easytier_version.clone());
                 let mut guard = RwLockUpgradableReadGuard::upgrade(guard);
-                peer_info.last_update = Some(Timestamp::now());
-                guard.insert(*peer_id, peer_info);
-                need_inc_version = true;
+                if guard.len() < MAX_OSPF_PEER_INFOS {
+                    peer_info.last_update = Some(Timestamp::now());
+                    guard.insert(*peer_id, peer_info);
+                    need_inc_version = true;
+                }
             } else {
                 drop(guard);
             }
 
             let guard = self.conn_map.upgradable_read();
             if !guard.contains_key(peer_id) {
+                if guard.len() >= MAX_OSPF_PEER_INFOS {
+                    drop(guard);
+                    break;
+                }
                 let mut guard = RwLockUpgradableReadGuard::upgrade(guard);
-                guard.insert(*peer_id, RouteConnInfo::default());
-                need_inc_version = true;
+                if guard.len() < MAX_OSPF_PEER_INFOS {
+                    guard.insert(*peer_id, RouteConnInfo::default());
+                    need_inc_version = true;
+                }
             } else {
                 drop(guard);
             }
@@ -1401,6 +1532,7 @@ impl SyncedRouteInfo {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn update_peer_infos(
         &self,
         my_peer_id: PeerId,
@@ -1408,9 +1540,20 @@ impl SyncedRouteInfo {
         dst_peer_id: PeerId,
         peer_infos: &[RoutePeerInfo],
         raw_peer_infos: &[RawRoutePeerInfo],
+        network_name: &str,
+        local_ipv4: Option<Ipv4Addr>,
+        local_ipv6: Option<Ipv6Addr>,
     ) -> Result<(), Error> {
         let mut need_inc_version = false;
-        for (idx, route_info) in peer_infos.iter().enumerate() {
+        if peer_infos.len() > MAX_OSPF_PEER_INFOS {
+            tracing::warn!(
+                count = peer_infos.len(),
+                max = MAX_OSPF_PEER_INFOS,
+                ?dst_peer_id,
+                "truncating excessive OSPF peer_infos batch"
+            );
+        }
+        for (idx, route_info) in peer_infos.iter().take(MAX_OSPF_PEER_INFOS).enumerate() {
             let mut route_info = route_info.clone();
             let raw_route_info = &raw_peer_infos[idx];
             self.check_duplicate_peer_id(
@@ -1428,7 +1571,32 @@ impl SyncedRouteInfo {
                 &route_info,
             )?;
 
+            // Apply cert-authenticated node_zone and allowed_proxy_cidrs when a valid CA cert is present.
+            if let Some(verified) = verify_route_peer_cert(&route_info, network_name) {
+                if !verified.cert.node_zone.is_empty() {
+                    route_info.node_zone = Some(verified.cert.node_zone.clone());
+                }
+                if !verified.cert.allowed_proxy_cidrs.is_empty() {
+                    route_info.proxy_cidrs.retain(|c| {
+                        cidr_is_covered_by_allowed(c, &verified.cert.allowed_proxy_cidrs)
+                    });
+                }
+            }
+
+            // H-4 bounds: cap proxy_cidrs per peer and reject any overlapping local virtual IPs.
+            if route_info.peer_id != my_peer_id {
+                sanitize_remote_proxy_cidrs(&mut route_info.proxy_cidrs, local_ipv4, local_ipv6);
+            }
+
             let mut guard = self.peer_infos.write();
+            if !guard.contains_key(&route_info.peer_id) && guard.len() >= MAX_OSPF_PEER_INFOS {
+                tracing::warn!(
+                    peer_id = route_info.peer_id,
+                    max = MAX_OSPF_PEER_INFOS,
+                    "OSPF peer_infos capacity reached, dropping new peer entry"
+                );
+                continue;
+            }
             // time between peers may not be synchronized, so update last_update to local now.
             // note only last_update with larger version will be updated to local saved peer info.
             route_info.last_update = Some(Timestamp::now());
@@ -1451,9 +1619,29 @@ impl SyncedRouteInfo {
     fn update_conn_info_one_peer(
         &self,
         peer_id_version: &PeerIdVersion,
-        connected_peers: BTreeSet<PeerId>,
+        mut connected_peers: BTreeSet<PeerId>,
     ) -> bool {
+        if connected_peers.len() > MAX_OSPF_CONNECTED_PEERS {
+            tracing::warn!(
+                peer_id = peer_id_version.peer_id,
+                count = connected_peers.len(),
+                max = MAX_OSPF_CONNECTED_PEERS,
+                "truncating excessive OSPF connected_peers"
+            );
+            connected_peers = connected_peers
+                .into_iter()
+                .take(MAX_OSPF_CONNECTED_PEERS)
+                .collect();
+        }
         let mut guard = self.conn_map.write();
+        if !guard.contains_key(&peer_id_version.peer_id) && guard.len() >= MAX_OSPF_PEER_INFOS {
+            tracing::warn!(
+                peer_id = peer_id_version.peer_id,
+                max = MAX_OSPF_PEER_INFOS,
+                "OSPF conn_map capacity reached, dropping new peer entry"
+            );
+            return false;
+        }
         if guard
             .get_mut(&peer_id_version.peer_id)
             .is_none_or(|old| peer_id_version.version > old.version.get())
@@ -1473,12 +1661,28 @@ impl SyncedRouteInfo {
     }
 
     fn update_conn_info_with_bitmap(&self, conn_bitmap: &RouteConnBitmap) {
-        self.fill_empty_peer_info(&conn_bitmap.peer_ids.iter().map(|x| x.peer_id).collect());
+        self.fill_empty_peer_info(
+            &conn_bitmap
+                .peer_ids
+                .iter()
+                .take(MAX_OSPF_PEER_INFOS)
+                .map(|x| x.peer_id)
+                .collect(),
+        );
 
         let mut need_inc_version = false;
 
-        for (peer_idx, peer_id_version) in conn_bitmap.peer_ids.iter().enumerate() {
-            let connceted_peers = conn_bitmap.get_connected_peers(peer_idx);
+        for (peer_idx, peer_id_version) in conn_bitmap
+            .peer_ids
+            .iter()
+            .take(MAX_OSPF_PEER_INFOS)
+            .enumerate()
+        {
+            let connceted_peers: BTreeSet<PeerId> = conn_bitmap
+                .get_connected_peers(peer_idx)
+                .into_iter()
+                .take(MAX_OSPF_CONNECTED_PEERS)
+                .collect();
             self.fill_empty_peer_info(&connceted_peers);
             need_inc_version |= self.update_conn_info_one_peer(peer_id_version, connceted_peers);
         }
@@ -1490,12 +1694,16 @@ impl SyncedRouteInfo {
     fn update_conn_info_with_list(&self, conn_peer_list: &RouteConnPeerList) {
         let mut need_inc_version = false;
 
-        for peer_conn_info in &conn_peer_list.peer_conn_infos {
+        for peer_conn_info in conn_peer_list.peer_conn_infos.iter().take(MAX_OSPF_PEER_INFOS) {
             let Some(peer_id_version) = peer_conn_info.peer_id else {
                 continue;
             };
-            let connected_peers: BTreeSet<PeerId> =
-                peer_conn_info.connected_peer_ids.iter().copied().collect();
+            let connected_peers: BTreeSet<PeerId> = peer_conn_info
+                .connected_peer_ids
+                .iter()
+                .take(MAX_OSPF_CONNECTED_PEERS)
+                .copied()
+                .collect();
 
             self.fill_empty_peer_info(&connected_peers);
             need_inc_version |= self.update_conn_info_one_peer(&peer_id_version, connected_peers);
@@ -1727,6 +1935,24 @@ impl SyncedRouteInfo {
                     trusted_groups_for_peer
                         .entry(group_proof.group_name.clone())
                         .or_default();
+                }
+            }
+
+            // Cert-authenticated groups when a verified CA certificate is attached.
+            if let Some(cert_json) = info.node_cert_json.as_deref()
+                && let Ok(parsed) =
+                    serde_json::from_slice::<easytier_ca::SignedNodeCertificate>(cert_json)
+                && let Some(verified) = verify_route_peer_cert(info, &parsed.cert.network_id)
+            {
+                let proof_marker = verified
+                    .cert
+                    .fingerprint()
+                    .unwrap_or_default()
+                    .into_bytes();
+                for group in verified.cert.groups {
+                    trusted_groups_for_peer
+                        .entry(group)
+                        .or_insert_with(|| proof_marker.clone());
                 }
             }
 
@@ -3747,6 +3973,25 @@ impl OspfRouteRpc for RouteSessionManager {
         request: SyncRouteInfoRequest,
     ) -> Result<SyncRouteInfoResponse, rpc_types::error::Error> {
         let from_peer_id = request.my_peer_id;
+        if let Some(transport_peer_id) = extract_transport_sender_peer_id(&ctrl)
+            && transport_peer_id != from_peer_id
+        {
+            tracing::warn!(
+                claimed = from_peer_id,
+                transport = transport_peer_id,
+                "rejecting sync_route_info with mismatched transport sender"
+            );
+            return Err(rpc_types::error::Error::MalformatRpcPacket(
+                "sync_route_info sender mismatch with transport peer_id".to_owned(),
+            ));
+        }
+        if let Some(service_impl) = self.service_impl.upgrade()
+            && from_peer_id == service_impl.my_peer_id
+        {
+            return Err(rpc_types::error::Error::MalformatRpcPacket(
+                "sync_route_info sender cannot equal local peer_id".to_owned(),
+            ));
+        }
         let from_session_id = request.my_session_id;
         let is_initiator = request.is_initiator;
         let peer_infos = request.peer_infos.map(|x| x.items);
@@ -4199,12 +4444,18 @@ impl RouteSessionManager {
                     .network_identity()
                     .network_secret
                     .is_none();
+                let network_name = service_impl.context.network_name();
+                let local_ipv4 = service_impl.context.ipv4().map(|ip| ip.address());
+                let local_ipv6 = service_impl.context.ipv6().map(|ip| ip.address());
                 service_impl.synced_route_info.update_peer_infos(
                     my_peer_id,
                     service_impl.my_peer_route_id,
                     from_peer_id,
                     pi,
                     rpi,
+                    &network_name,
+                    local_ipv4,
+                    local_ipv6,
                 )?;
                 service_impl
                     .synced_route_info
@@ -6726,5 +6977,127 @@ mod tests {
 
         assert_eq!(*closed.lock().unwrap(), vec![42, 43]);
         assert!(service_impl.pending_untrusted_peers.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn h4_ospf_bounds_and_overlapping_proxy_cidrs_rejected() {
+        // 1. Overlapping local virtual IPv4/IPv6 proxy_cidrs are rejected and capped at 256.
+        let mut cidrs: Vec<String> = (0..300)
+            .map(|i| format!("10.{}.{}.0/24", (i / 256) + 1, i % 256))
+            .collect();
+        cidrs.insert(0, "10.144.0.0/24".to_string()); // overlaps local IPv4 10.144.0.5
+        cidrs.insert(1, "fd00:1234::/64".to_string()); // overlaps local IPv6 fd00:1234::1
+        cidrs.insert(2, "10.200.0.0/24".to_string()); // allowed
+
+        sanitize_remote_proxy_cidrs(
+            &mut cidrs,
+            Some(Ipv4Addr::new(10, 144, 0, 5)),
+            Some("fd00:1234::1".parse::<Ipv6Addr>().unwrap()),
+        );
+        assert!(cidrs.len() <= MAX_OSPF_PROXY_CIDRS_PER_PEER);
+        assert!(!cidrs.iter().any(|c| c == "10.144.0.0/24"));
+        assert!(!cidrs.iter().any(|c| c == "fd00:1234::/64"));
+        assert!(cidrs.iter().any(|c| c == "10.200.0.0/24"));
+
+        // 2. Peer table is strictly bounded at MAX_OSPF_PEER_INFOS (2048).
+        let service_impl = test_service_impl(1);
+        let synced = &service_impl.synced_route_info;
+        let mut batch = Vec::with_capacity(MAX_OSPF_PEER_INFOS + 64);
+        let mut raw_batch = Vec::with_capacity(MAX_OSPF_PEER_INFOS + 64);
+        for i in 10..(10 + MAX_OSPF_PEER_INFOS as u32 + 64) {
+            let mut info = new_route_peer_info_with_version("2.7.1".to_string());
+            info.peer_id = i;
+            info.version = 1;
+            info.peer_route_id = i as u64;
+            raw_batch.push(raw_route_peer_info(&info));
+            batch.push(info);
+        }
+        synced
+            .update_peer_infos(1, 1, 2, &batch, &raw_batch, "test-net", None, None)
+            .unwrap();
+        assert!(synced.peer_infos.read().len() <= MAX_OSPF_PEER_INFOS);
+
+        // 3. connected_peers per peer is bounded at MAX_OSPF_CONNECTED_PEERS (2048).
+        let huge_peers: BTreeSet<PeerId> = (1..(MAX_OSPF_CONNECTED_PEERS as u32 + 100)).collect();
+        synced.update_conn_info_one_peer(
+            &PeerIdVersion {
+                peer_id: 10,
+                version: 1,
+            },
+            huge_peers,
+        );
+        let stored_len = synced
+            .conn_map
+            .read()
+            .get(&10)
+            .unwrap()
+            .connected_peers
+            .len();
+        assert_eq!(stored_len, MAX_OSPF_CONNECTED_PEERS);
+    }
+
+    #[test]
+    fn cert_authenticated_route_peer_info_derives_zone_and_filters_proxy_cidrs() {
+        use easytier_ca::{
+            NodeCertificate, NodeRole, SignedNodeCertificate, TrustStore, generate_keypair,
+        };
+        use crate::config::AuthMode;
+        use crate::security::{SecurityRegistry, TrustManager, current_unix_secs};
+
+        let net_name = "ospf-cert-auth-test-net";
+        let (root_sk, root_pk) = generate_keypair();
+        let tm = Arc::new(
+            TrustManager::new(net_name, AuthMode::CaStrict, TrustStore::new(root_pk), None)
+                .unwrap(),
+        );
+        SecurityRegistry::global().register(tm);
+
+        let now = current_unix_secs();
+        let static_key = [0x33u8; 32];
+        let cert = NodeCertificate {
+            serial: 42,
+            node_id: "edge-42".to_string(),
+            static_pubkey: static_key,
+            network_id: net_name.to_string(),
+            virtual_ips: vec!["10.144.0.42/24".to_string()],
+            groups: vec!["cert-ops".to_string()],
+            allowed_proxy_cidrs: vec!["10.50.0.0/16".to_string()],
+            node_zone: "cn-east".to_string(),
+            role: NodeRole::Client,
+            epoch: 1,
+            not_before: now.saturating_sub(60),
+            not_after: now + 3600,
+        };
+        let signed = SignedNodeCertificate::sign(cert, &root_sk).unwrap();
+        let cert_json = serde_json::to_vec(&signed).unwrap();
+
+        let mut info = new_route_peer_info_with_version("2.7.1".to_string());
+        info.peer_id = 42;
+        info.version = 1;
+        info.peer_route_id = 42;
+        info.noise_static_pubkey = static_key.to_vec();
+        info.node_zone = Some("spoofed-zone".to_string());
+        info.proxy_cidrs = vec![
+            "10.50.1.0/24".to_string(),  // allowed by cert
+            "192.168.1.0/24".to_string(), // disallowed by cert
+        ];
+        info.node_cert_json = Some(cert_json);
+        info.cert_epoch = Some(1);
+
+        let raw = raw_route_peer_info(&info);
+        let service_impl = test_service_impl(1);
+        let synced = &service_impl.synced_route_info;
+        synced
+            .update_peer_infos(1, 1, 42, &[info.clone()], &[raw], net_name, None, None)
+            .unwrap();
+        synced.verify_and_update_current_group_trusts(&[info], &[], false);
+
+        let stored = synced.peer_infos.read().get(&42).cloned().unwrap();
+        assert_eq!(stored.node_zone.as_deref(), Some("cn-east"));
+        assert_eq!(stored.proxy_cidrs, vec!["10.50.1.0/24".to_string()]);
+        let groups = synced.group_trust_map_cache.get(&42).unwrap();
+        assert!(groups.iter().any(|g| g == "cert-ops"));
+
+        SecurityRegistry::global().unregister(net_name);
     }
 }

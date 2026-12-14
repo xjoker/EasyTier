@@ -720,6 +720,8 @@ struct Config {
     source: Option<ConfigSourceConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     discovery: Option<DiscoveryConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    security: Option<super::SecurityConfig>,
 }
 
 #[cfg(feature = "rich-config-errors")]
@@ -775,6 +777,10 @@ impl Default for TomlConfig {
 impl TomlConfig {
     pub fn link_monitor(&self) -> Option<LinkMonitorConfig> {
         self.config.lock().unwrap().link_monitor.clone()
+    }
+
+    pub fn security(&self) -> Option<super::SecurityConfig> {
+        self.config.lock().unwrap().security.clone()
     }
 
     pub fn cat_proxy_config(&self) -> Option<String> {
