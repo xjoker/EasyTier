@@ -702,6 +702,11 @@ impl PathQualityTracker {
         self.qos_throttled = true;
     }
 
+    /// Clears an explicit QoS signal after verified clean active delivery.
+    pub fn clear_qos_throttled(&mut self) {
+        self.qos_throttled = false;
+    }
+
     /// Applies the outcome of a 1,280B UDP QoS micro-train probe.
     pub fn record_qos_train(&mut self, now: Instant, result: UdpQosMicroTrainResult) {
         if result.qos_throttled {

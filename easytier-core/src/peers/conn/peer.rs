@@ -55,9 +55,15 @@ fn conn_effective_state_and_cost_us(conn: &PeerConn) -> (PathState, u64) {
     if let Some(eval) = PathQualityRegistry::global().evaluate_conn(conn.get_conn_id()) {
         let has_signal = eval.snapshot.effective_rtt_p50_ms() > 0.0
             || eval.snapshot.effective_loss_rate() > 0.0
+            || eval.snapshot.qos_throttled
             || eval.state.is_unusable();
         if has_signal {
-            return (eval.state, eval.cost.as_selection_cost_us().max(1_000));
+            let state = if eval.snapshot.qos_throttled && matches!(eval.state, PathState::Healthy) {
+                PathState::Degraded
+            } else {
+                eval.state
+            };
+            return (state, eval.cost.as_selection_cost_us().max(1_000));
         }
     }
     let latency = conn.get_stats().latency_us;
@@ -66,7 +72,7 @@ fn conn_effective_state_and_cost_us(conn: &PeerConn) -> (PathState, u64) {
 
 fn is_conn_degraded_or_unusable(conn: &PeerConn) -> bool {
     if let Some(eval) = PathQualityRegistry::global().evaluate_conn(conn.get_conn_id()) {
-        return !matches!(eval.state, PathState::Healthy);
+        return eval.snapshot.qos_throttled || !matches!(eval.state, PathState::Healthy);
     }
     false
 }
@@ -87,9 +93,11 @@ fn conn_selection_key(conn: &PeerConn) -> (u8, u64) {
     if let Some(eval) = PathQualityRegistry::global().evaluate_conn(conn.get_conn_id()) {
         let has_signal = eval.snapshot.effective_rtt_p50_ms() > 0.0
             || eval.snapshot.effective_loss_rate() > 0.0
+            || eval.snapshot.qos_throttled
             || eval.state.is_unusable();
         if has_signal {
             let tier = match eval.state {
+                PathState::Healthy if eval.snapshot.qos_throttled => 1,
                 PathState::Healthy => 0,
                 PathState::Degraded => 1,
                 PathState::Failed | PathState::Locked { .. } => 4,

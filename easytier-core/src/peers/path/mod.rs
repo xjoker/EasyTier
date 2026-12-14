@@ -38,6 +38,12 @@ use self::{
 use crate::tunnel::TransportSample;
 
 /// Combined per-connection or per-link quality + FSM + cost record.
+const UDP_QOS_COOLDOWN_BASE: Duration = Duration::from_secs(300);
+const UDP_QOS_COOLDOWN_MAX: Duration = Duration::from_secs(1800);
+const UDP_QOS_CLEAR_CLEAN_LOAD_SAMPLES: u32 = 3;
+const UDP_QOS_LOSS_THRESHOLD: f64 = 0.20;
+const UDP_QOS_SEVERE_SINGLE_LOSS: f64 = 0.50;
+
 #[derive(Clone, Debug)]
 struct TrackedPath {
     tracker: PathQualityTracker,
@@ -47,6 +53,10 @@ struct TrackedPath {
     transport_delta: TransportDelta,
     transport_loss: Option<f64>,
     outbound_data_rate: Option<(Instant, f64)>,
+    udp_qos_cooldown_until: Option<Instant>,
+    udp_qos_strikes: u32,
+    udp_qos_clean_load_samples: u32,
+    udp_qos_loss_streak: u32,
 }
 
 impl TrackedPath {
@@ -59,6 +69,83 @@ impl TrackedPath {
             transport_delta: TransportDelta::default(),
             transport_loss: None,
             outbound_data_rate: None,
+            udp_qos_cooldown_until: None,
+            udp_qos_strikes: 0,
+            udp_qos_clean_load_samples: 0,
+            udp_qos_loss_streak: 0,
+        }
+    }
+
+    fn udp_qos_cooldown_active(&self, now: Instant) -> bool {
+        self.transport == TransportKind::Udp
+            && self.udp_qos_cooldown_until.is_some_and(|until| now < until)
+    }
+
+    /// Updates sticky UDP QoS cooldown state. Idle keepalive Pongs never clear an
+    /// active cooldown; only cooldown expiry or sustained clean high-rate delivery
+    /// (>= 8 Mbps, < 1% loss) restores normal UDP selection.
+    fn update_udp_qos_cooldown(&mut self, now: Instant, explicit_qos_train: Option<bool>) {
+        if self.transport != TransportKind::Udp {
+            return;
+        }
+        if self
+            .udp_qos_cooldown_until
+            .is_some_and(|until| now >= until)
+        {
+            self.udp_qos_cooldown_until = None;
+        }
+
+        let raw = self.tracker.snapshot(now);
+        let latest = self.tracker.latest_sample();
+        let is_idle_control = self.outbound_data_rate.is_some_and(|(_, bps)| bps == 0.0);
+        let car_throttled = !is_idle_control
+            && (raw.is_active_car_throttled()
+                || raw.is_goodput_cliff(raw.fast_5s.delivered_goodput_bps));
+        let high_loss_under_load = !is_idle_control
+            && latest.is_some_and(|s| {
+                s.dropped_packets >= 5 && s.loss_rate >= UDP_QOS_LOSS_THRESHOLD
+            });
+        let severe_single_burst = !is_idle_control
+            && latest.is_some_and(|s| {
+                s.dropped_packets >= 10 && s.loss_rate >= UDP_QOS_SEVERE_SINGLE_LOSS
+            });
+        if high_loss_under_load {
+            self.udp_qos_loss_streak = self.udp_qos_loss_streak.saturating_add(1);
+        } else {
+            self.udp_qos_loss_streak = 0;
+        }
+
+        let triggered = car_throttled
+            || severe_single_burst
+            || self.udp_qos_loss_streak >= 2
+            || explicit_qos_train == Some(true);
+        if triggered {
+            if self.udp_qos_cooldown_until.is_none() {
+                self.udp_qos_strikes = self.udp_qos_strikes.saturating_add(1).min(4);
+            }
+            let shift = self.udp_qos_strikes.saturating_sub(1).min(3);
+            let dur = UDP_QOS_COOLDOWN_BASE
+                .saturating_mul(1u32 << shift)
+                .min(UDP_QOS_COOLDOWN_MAX);
+            self.udp_qos_cooldown_until = Some(now + dur);
+            self.udp_qos_clean_load_samples = 0;
+            return;
+        }
+
+        let clean_high_load = raw.fast_5s.delivered_goodput_bps >= CAR_GOODPUT_CEILING_BPS
+            && raw.effective_loss_rate() < 0.01
+            && !raw.mtu_blackhole
+            && raw.consecutive_probe_losses == 0;
+        if clean_high_load {
+            self.udp_qos_clean_load_samples = self.udp_qos_clean_load_samples.saturating_add(1);
+            if self.udp_qos_clean_load_samples >= UDP_QOS_CLEAR_CLEAN_LOAD_SAMPLES {
+                self.udp_qos_cooldown_until = None;
+                self.udp_qos_strikes = 0;
+                self.udp_qos_clean_load_samples = 0;
+                self.tracker.clear_qos_throttled();
+            }
+        } else if raw.fast_5s.delivered_goodput_bps >= ACTIVE_LOAD_GOODPUT_THRESHOLD_BPS {
+            self.udp_qos_clean_load_samples = 0;
         }
     }
 
@@ -67,7 +154,8 @@ impl TrackedPath {
         if let Some(loss) = self.transport_loss {
             snapshot.fast_5s.loss_rate = snapshot.fast_5s.loss_rate.max(loss);
         }
-        if (self.transport == TransportKind::Udp && snapshot.is_active_car_throttled())
+        if self.udp_qos_cooldown_active(now)
+            || (self.transport == TransportKind::Udp && snapshot.is_active_car_throttled())
             || snapshot.is_goodput_cliff(snapshot.fast_5s.delivered_goodput_bps)
         {
             snapshot.qos_throttled = true;
@@ -348,6 +436,7 @@ impl PathQualityRegistry {
             local_rx_bytes,
             remote_tail,
         );
+        entry.update_udp_qos_cooldown(now, None);
         let snap = entry.quality_snapshot(now);
         entry.fsm.observe(now, &snap);
         let eval = entry.summary(now);
@@ -384,7 +473,7 @@ impl PathQualityRegistry {
             .or_insert_with(|| TrackedPath::new(now, TransportKind::Unknown, Some(link)));
         entry.link = Some(link);
         entry.tracker.record_missed_pong(now, received_echo);
-        let snap = entry.tracker.snapshot(now);
+        let snap = entry.quality_snapshot(now);
         entry.fsm.observe(now, &snap);
         let eval = entry.summary(now);
         let link = entry.link;
@@ -410,7 +499,7 @@ impl PathQualityRegistry {
         entry
             .tracker
             .record_synthetic_sample(now, rtt_ms, loss_rate);
-        let snap = entry.tracker.snapshot(now);
+        let snap = entry.quality_snapshot(now);
         entry.fsm.observe(now, &snap);
         let eval = entry.summary(now);
         let link = entry.link;
@@ -431,7 +520,8 @@ impl PathQualityRegistry {
             .entry(conn_id)
             .or_insert_with(|| TrackedPath::new(now, TransportKind::Udp, None));
         entry.tracker.record_qos_train(now, result);
-        let snap = entry.tracker.snapshot(now);
+        entry.update_udp_qos_cooldown(now, Some(result.qos_throttled));
+        let snap = entry.quality_snapshot(now);
         entry.fsm.observe(now, &snap);
         let eval = entry.summary(now);
         let link = entry.link;
@@ -538,6 +628,7 @@ impl PathQualityRegistry {
             local_rx_bytes,
             remote_tail,
         );
+        entry.update_udp_qos_cooldown(now, None);
         let snap = entry.quality_snapshot(now);
         entry.fsm.observe(now, &snap);
         let eval = entry.summary(now);
@@ -585,7 +676,8 @@ impl PathQualityRegistry {
                 TrackedPath::new(now, TransportKind::Udp, Some((my_peer_id, peer_id)))
             });
         entry.tracker.record_qos_train(now, result);
-        let snap = entry.tracker.snapshot(now);
+        entry.update_udp_qos_cooldown(now, Some(result.qos_throttled));
+        let snap = entry.quality_snapshot(now);
         entry.fsm.observe(now, &snap);
         let eval = entry.summary(now);
         let link = entry.link;
@@ -1005,7 +1097,8 @@ mod tests {
         );
         assert_eq!(eval_car_2.state, PathState::Degraded);
 
-        // 5. One clean observation can expire passive QoS, but cannot readvertise recovery.
+        // 5. Idle keepalive Pongs during the 5-minute sticky UDP QoS cooldown must NOT
+        //    clear qos_throttled or readvertise recovery.
         let eval_idle = reg.record_conn_pong(
             conn_udp,
             src,
@@ -1024,8 +1117,143 @@ mod tests {
                 1_866_500,
             )),
         );
-        assert!(!eval_idle.snapshot.qos_throttled);
+        assert!(eval_idle.snapshot.qos_throttled);
         assert_eq!(eval_idle.state, PathState::Degraded);
         assert_eq!(reg.advertised_link_cost(src, dst), Some(impaired_cost));
+    }
+
+    #[test]
+    fn udp_qos_sticky_cooldown_blocks_idle_recovery_and_escalates_backoff() {
+        let reg = PathQualityRegistry::default();
+        let src: PeerId = 5001;
+        let dst: PeerId = 6002;
+        let conn_udp = PeerConnId::new_v4();
+        let t0 = Instant::now();
+
+        // Baseline clean idle pong.
+        reg.record_conn_pong(
+            conn_udp,
+            src,
+            dst,
+            TransportKind::Udp,
+            t0,
+            20_000,
+            10,
+            1_000,
+            500,
+            Some(PingTelemetryTail::new(
+                TELEMETRY_FLAG_REMOTE_COUNTERS,
+                0,
+                0,
+                10,
+                1_000,
+            )),
+        );
+
+        // Severe UDP QoS burst: 100 pkts sent, only 20 received (80% loss, ~1 Mbps).
+        let collapse_1 = reg.record_conn_pong(
+            conn_udp,
+            src,
+            dst,
+            TransportKind::Udp,
+            t0 + Duration::from_secs(1),
+            25_000,
+            110,
+            121_000,
+            500,
+            Some(PingTelemetryTail::new(
+                TELEMETRY_FLAG_REMOTE_COUNTERS,
+                0,
+                0,
+                30,
+                25_000,
+            )),
+        );
+        assert!(collapse_1.snapshot.qos_throttled);
+        assert_eq!(collapse_1.state, PathState::Degraded);
+
+        // Repeated clean idle keepalives at +30s, +120s, +295s must NEVER clear cooldown.
+        let mut tx_pkts = 110u64;
+        let mut rx_pkts = 30u64;
+        let mut bytes = 121_000u64;
+        for secs in [30u64, 120, 295] {
+            tx_pkts += 5;
+            rx_pkts += 5;
+            bytes += 500;
+            let eval = reg.record_conn_pong(
+                conn_udp,
+                src,
+                dst,
+                TransportKind::Udp,
+                t0 + Duration::from_secs(secs),
+                20_000,
+                tx_pkts,
+                bytes,
+                500,
+                Some(PingTelemetryTail::new(
+                    TELEMETRY_FLAG_REMOTE_COUNTERS,
+                    0,
+                    0,
+                    rx_pkts,
+                    bytes,
+                )),
+            );
+            assert!(
+                eval.snapshot.qos_throttled,
+                "idle pong at +{secs}s must not clear 5m UDP QoS cooldown"
+            );
+            assert_eq!(eval.state, PathState::Degraded);
+        }
+
+        // After 5m cooldown expires (+305s), a second collapse escalates cooldown to 10m (600s).
+        tx_pkts += 100;
+        rx_pkts += 20;
+        bytes += 120_000;
+        let collapse_2 = reg.record_conn_pong(
+            conn_udp,
+            src,
+            dst,
+            TransportKind::Udp,
+            t0 + Duration::from_secs(305),
+            25_000,
+            tx_pkts,
+            bytes,
+            500,
+            Some(PingTelemetryTail::new(
+                TELEMETRY_FLAG_REMOTE_COUNTERS,
+                0,
+                0,
+                rx_pkts,
+                bytes - 96_000,
+            )),
+        );
+        assert!(collapse_2.snapshot.qos_throttled);
+
+        // At +305 + 450 = +755s (7.5m after strike 2), still locked inside 10m cooldown!
+        tx_pkts += 5;
+        rx_pkts += 5;
+        bytes += 500;
+        let still_cooled = reg.record_conn_pong(
+            conn_udp,
+            src,
+            dst,
+            TransportKind::Udp,
+            t0 + Duration::from_secs(755),
+            20_000,
+            tx_pkts,
+            bytes,
+            500,
+            Some(PingTelemetryTail::new(
+                TELEMETRY_FLAG_REMOTE_COUNTERS,
+                0,
+                0,
+                rx_pkts,
+                bytes,
+            )),
+        );
+        assert!(
+            still_cooled.snapshot.qos_throttled,
+            "second strike must hold 10m cooldown at +450s"
+        );
     }
 }
