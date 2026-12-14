@@ -3,9 +3,11 @@
 use std::{
     collections::HashMap,
     net::Ipv4Addr,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::Ordering,
     time::{Duration, Instant},
 };
+
+use atomic_shim::AtomicU64;
 
 use parking_lot::RwLock;
 
