@@ -1,10 +1,7 @@
 use std::{
     collections::HashSet,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{
-        Arc, Weak,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Weak},
     time::Duration,
 };
 
@@ -34,8 +31,10 @@ use crate::{
     foundation::task::{PeerTaskLauncher, PeerTaskManager},
     host::dns::DnsResolver,
     peers::{
-        PeerConnectionOrigin, conn::peer_conn::PeerConnId,
-        foreign_network::ForeignNetworkRpcRegistrar, peer_manager::PeerManagerCore,
+        PeerConnectionOrigin,
+        conn::{peer_conn::PeerConnId, peer_map::PeerConnBudget},
+        foreign_network::ForeignNetworkRpcRegistrar,
+        peer_manager::PeerManagerCore,
         peer_rpc::PeerRpcManager,
     },
     process_runtime::ProtectedTcpPortRegistry,
@@ -95,21 +94,63 @@ fn peer_needs_direct_conns(
     }
 }
 
-fn try_claim_slot(remaining_slots: &AtomicUsize) -> bool {
-    remaining_slots
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
-        .is_ok()
+struct SlotBudgetState {
+    remaining: usize,
+    closed: bool,
+}
+
+struct SlotBudget {
+    state: parking_lot::Mutex<SlotBudgetState>,
+}
+
+impl SlotBudget {
+    fn new(initial: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: parking_lot::Mutex::new(SlotBudgetState {
+                remaining: initial,
+                closed: initial == 0,
+            }),
+        })
+    }
+
+    fn remaining(&self) -> usize {
+        let guard = self.state.lock();
+        if guard.closed { 0 } else { guard.remaining }
+    }
+
+    fn is_exhausted(&self) -> bool {
+        self.remaining() == 0
+    }
+
+    fn close(&self) {
+        let mut guard = self.state.lock();
+        guard.closed = true;
+        guard.remaining = 0;
+    }
+
+    fn refund(&self) {
+        let mut guard = self.state.lock();
+        if !guard.closed {
+            guard.remaining = guard.remaining.saturating_add(1);
+        }
+    }
 }
 
 struct SlotReservationGuard {
-    remaining: Arc<AtomicUsize>,
+    budget: Arc<SlotBudget>,
     committed: bool,
 }
 
 impl SlotReservationGuard {
-    fn try_claim(remaining: Arc<AtomicUsize>) -> Option<Self> {
-        try_claim_slot(&remaining).then(|| Self {
-            remaining,
+    fn try_claim(budget: Arc<SlotBudget>) -> Option<Self> {
+        let mut guard = budget.state.lock();
+        if guard.closed || guard.remaining == 0 {
+            return None;
+        }
+        guard.remaining -= 1;
+        drop(guard);
+        Some(Self {
+            budget,
             committed: false,
         })
     }
@@ -122,7 +163,7 @@ impl SlotReservationGuard {
 impl Drop for SlotReservationGuard {
     fn drop(&mut self) {
         if !self.committed {
-            self.remaining.fetch_add(1, Ordering::AcqRel);
+            self.budget.refund();
         }
     }
 }
@@ -648,7 +689,7 @@ where
             if missing_slots == 0 {
                 return Ok(());
             }
-            let remaining_slots = Arc::new(AtomicUsize::new(missing_slots));
+            let remaining_slots = SlotBudget::new(missing_slots);
 
             let mut candidates = Vec::new();
             let mut tasks = JoinSet::new();
@@ -694,7 +735,7 @@ where
             // Domains are fallback candidates because their eventual dial can
             // resolve to a different address than this observation.
             for listener in domain_listeners {
-                if remaining_slots.load(Ordering::Acquire) == 0
+                if remaining_slots.is_exhausted()
                     || !peer_needs_direct_conns(
                         &self.peer_manager,
                         dst_peer_id,
@@ -762,11 +803,11 @@ where
         fallback_at: Option<crate::foundation::time::Instant>,
         target_conns: usize,
         is_zone_proxied: bool,
-        remaining_slots: Arc<AtomicUsize>,
+        remaining_slots: Arc<SlotBudget>,
         tasks: &mut JoinSet<anyhow::Result<()>>,
     ) {
         let tcp_target = configured_tcp_conns();
-        let missing = remaining_slots.load(Ordering::Acquire);
+        let missing = remaining_slots.remaining();
         if missing == 0 {
             return;
         }
@@ -903,7 +944,7 @@ where
         dst_peer_id: PeerId,
         url: String,
         target_conns: usize,
-        remaining_slots: Arc<AtomicUsize>,
+        remaining_slots: Arc<SlotBudget>,
     ) -> anyhow::Result<()> {
         self.listener_blacklist.cleanup();
         let key = ListenerBlacklistKey(dst_peer_id, url.clone());
@@ -917,7 +958,7 @@ where
         let tcp_target = configured_tcp_conns();
         let is_multi_tcp = !has_proxy_param && tcp_target > 1 && url.starts_with("tcp://");
         let reached_target = || {
-            remaining_slots.load(Ordering::Acquire) == 0
+            remaining_slots.is_exhausted()
                 || if is_multi_tcp {
                     self.peer_manager.direct_tcp_conn_count(dst_peer_id) >= tcp_target
                 } else {
@@ -963,7 +1004,7 @@ where
         &self,
         dst_peer_id: PeerId,
         raw_url: &str,
-        remaining_slots: &Arc<AtomicUsize>,
+        remaining_slots: &Arc<SlotBudget>,
         target_conns: usize,
         tcp_target: usize,
         is_multi_tcp: bool,
@@ -1050,7 +1091,7 @@ where
             return Ok(());
         };
         if peer_id != dst_peer_id && !self.options.testing {
-            remaining_slots.fetch_add(1, Ordering::Release);
+            remaining_slots.refund();
             self.peer_manager.close_peer_conn(peer_id, &conn_id).await?;
             anyhow::bail!("direct peer mismatch for {url}: expected {dst_peer_id}, got {peer_id}");
         }
@@ -1061,7 +1102,7 @@ where
         &self,
         dst_peer_id: PeerId,
         url: Url,
-        remaining_slots: &Arc<AtomicUsize>,
+        remaining_slots: &Arc<SlotBudget>,
         target_conns: usize,
         tcp_target: usize,
         is_multi_tcp: bool,
@@ -1092,7 +1133,7 @@ where
         &self,
         dst_peer_id: PeerId,
         url: Url,
-        remaining_slots: &Arc<AtomicUsize>,
+        remaining_slots: &Arc<SlotBudget>,
         target_conns: usize,
         tcp_target: usize,
         is_multi_tcp: bool,
@@ -1165,7 +1206,7 @@ where
         &self,
         dst_peer_id: PeerId,
         url: &Url,
-        remaining_slots: &Arc<AtomicUsize>,
+        remaining_slots: &Arc<SlotBudget>,
         target_conns: usize,
         tcp_target: usize,
         is_multi_tcp: bool,
@@ -1212,7 +1253,7 @@ where
         &self,
         dst_peer_id: PeerId,
         url: &Url,
-        remaining_slots: &Arc<AtomicUsize>,
+        remaining_slots: &Arc<SlotBudget>,
         target_conns: usize,
         tcp_target: usize,
         is_multi_tcp: bool,
@@ -1356,52 +1397,34 @@ where
         Ok(())
     }
 
-    fn peer_reached_target(
-        &self,
-        dst_peer_id: PeerId,
-        target_conns: usize,
-        tcp_target: usize,
-        is_multi_tcp: bool,
-    ) -> bool {
-        if is_multi_tcp {
-            self.peer_manager.direct_tcp_conn_count(dst_peer_id) >= tcp_target
-                && self.peer_manager.direct_conn_count(dst_peer_id) >= target_conns
-        } else {
-            self.peer_manager.direct_conn_count(dst_peer_id) >= target_conns
-        }
-    }
-
-    fn peer_exceeded_target(
-        &self,
-        dst_peer_id: PeerId,
-        target_conns: usize,
-        tcp_target: usize,
-        is_multi_tcp: bool,
-    ) -> bool {
-        if is_multi_tcp {
-            self.peer_manager.direct_tcp_conn_count(dst_peer_id) > tcp_target
-                && self.peer_manager.direct_conn_count(dst_peer_id) > target_conns
-        } else {
-            self.peer_manager.direct_conn_count(dst_peer_id) > target_conns
-        }
-    }
-
     async fn admit(
         &self,
         tunnel: Box<dyn Tunnel>,
         dst_peer_id: PeerId,
-        remaining_slots: &Arc<AtomicUsize>,
+        remaining_slots: &Arc<SlotBudget>,
         target_conns: usize,
         tcp_target: usize,
         is_multi_tcp: bool,
     ) -> anyhow::Result<Option<(PeerId, PeerConnId)>> {
-        if self.peer_reached_target(dst_peer_id, target_conns, tcp_target, is_multi_tcp) {
-            remaining_slots.store(0, Ordering::Release);
+        let budget = if is_multi_tcp {
+            PeerConnBudget::DirectTcp {
+                target: tcp_target,
+                min_total: target_conns,
+            }
+        } else {
+            PeerConnBudget::Direct {
+                target: target_conns,
+            }
+        };
+        let peer_map = self.peer_manager.get_peer_map();
+        let Some(peer_slot_guard) = peer_map.try_reserve_conn_slot(dst_peer_id, &budget) else {
+            remaining_slots.close();
             drop(tunnel);
             return Ok(None);
-        }
+        };
         let Some(mut slot_guard) = SlotReservationGuard::try_claim(Arc::clone(remaining_slots))
         else {
+            drop(peer_slot_guard);
             drop(tunnel);
             return Ok(None);
         };
@@ -1413,12 +1436,12 @@ where
                 Some(dst_peer_id),
             )
             .await?;
+        peer_slot_guard.release();
         if (peer_id == dst_peer_id || self.options.testing)
-            && self.peer_exceeded_target(peer_id, target_conns, tcp_target, is_multi_tcp)
+            && peer_map.try_drop_excess_conn(peer_id, &conn_id, &budget)
         {
-            remaining_slots.store(0, Ordering::Release);
+            remaining_slots.close();
             slot_guard.commit();
-            let _ = self.peer_manager.close_peer_conn(peer_id, &conn_id).await;
             return Ok(None);
         }
         slot_guard.commit();
@@ -1943,7 +1966,7 @@ mod tests {
             peer_blacklist: ExpiringSet::default(),
         };
 
-        let remaining_slots = Arc::new(AtomicUsize::new(1));
+        let remaining_slots = SlotBudget::new(1);
         let error = data
             .connect_public_ipv6(
                 2,
@@ -2083,11 +2106,18 @@ mod tests {
     }
 
     #[test]
-    fn atomic_slot_reservation_never_over_admits() {
-        let slots = AtomicUsize::new(2);
-        let claimed = (0..8).filter(|_| try_claim_slot(&slots)).count();
-        assert_eq!(claimed, 2);
-        assert_eq!(slots.load(Ordering::Acquire), 0);
+    fn atomic_slot_reservation_never_over_admits_or_resurrects_after_close() {
+        let slots = SlotBudget::new(2);
+        let guards: Vec<_> = (0..8)
+            .filter_map(|_| SlotReservationGuard::try_claim(slots.clone()))
+            .collect();
+        assert_eq!(guards.len(), 2);
+        assert_eq!(slots.remaining(), 0);
+        // Closing the budget prevents later RAII drop refunds from resurrecting slots.
+        slots.close();
+        drop(guards);
+        assert_eq!(slots.remaining(), 0);
+        assert!(SlotReservationGuard::try_claim(slots).is_none());
     }
 
     #[tokio::test]
@@ -2120,9 +2150,9 @@ mod tests {
 
         let dst_peer_id = 42;
         let target_conns = 1;
-        let remaining_slots = Arc::new(AtomicUsize::new(target_conns));
+        let remaining_slots = SlotBudget::new(target_conns);
         let reached_target = || {
-            remaining_slots.load(Ordering::Acquire) == 0
+            remaining_slots.is_exhausted()
                 || peer_manager.direct_conn_count(dst_peer_id) >= target_conns
         };
 
@@ -2138,9 +2168,14 @@ mod tests {
             "in-flight admission against unresponsive peer should time out"
         );
         assert_eq!(
-            remaining_slots.load(Ordering::Acquire),
+            remaining_slots.remaining(),
             target_conns,
             "dropping timed-out admission future must refund remaining_slots via RAII guard"
+        );
+        assert_eq!(
+            peer_manager.get_peer_map().inflight_conn_reservations(dst_peer_id),
+            0,
+            "dropping timed-out admission future must release PeerMap inflight reservation"
         );
         assert!(
             !reached_target(),
@@ -2181,7 +2216,7 @@ mod tests {
 
         let target_conns = 2;
         // Direct started dialing with stale remaining_slots = 2 while Manual filled both slots.
-        let remaining_slots = Arc::new(AtomicUsize::new(target_conns));
+        let remaining_slots = SlotBudget::new(target_conns);
         for _ in 0..target_conns {
             let (c, s) = create_ring_tunnel_pair();
             let (res_c, res_s) = tokio::join!(
@@ -2214,7 +2249,153 @@ mod tests {
             admitted.is_none(),
             "direct admit must skip when aggregate direct_conn_count already reached target"
         );
-        assert_eq!(remaining_slots.load(Ordering::Acquire), 0);
+        assert_eq!(remaining_slots.remaining(), 0);
         assert_eq!(peer_manager.direct_conn_count(server_peer_id), target_conns);
+    }
+
+    #[tokio::test]
+    async fn manual_and_direct_concurrent_race_with_target_one_keeps_exactly_one_conn() {
+        use crate::tunnel::ring::create_ring_tunnel_pair;
+
+        let (client_tx, _client_rx) = host_packet_channel();
+        let (server_tx, _server_rx) = host_packet_channel();
+        let mut client_cfg = PortablePeerManagerConfig::new(PeerRuntimeSnapshot::default().runtime);
+        client_cfg.snapshot.security.require_pqc_over_proxy = false;
+        let mut server_cfg = PortablePeerManagerConfig::new(PeerRuntimeSnapshot::default().runtime);
+        server_cfg.snapshot.security.require_pqc_over_proxy = false;
+        let peer_manager =
+            Arc::new(PeerManagerCore::new_portable_for_test(client_cfg, client_tx).unwrap());
+        let server_pm =
+            Arc::new(PeerManagerCore::new_portable_for_test(server_cfg, server_tx).unwrap());
+        let server_peer_id = server_pm.my_peer_id();
+
+        let host = Arc::new(TestHost::default());
+        let unused = Arc::new(UnusedStunAndProtocol);
+        let data = Arc::new(DirectConnectorData {
+            peer_manager: peer_manager.clone(),
+            host,
+            protected_tcp_ports: Arc::default(),
+            stun: unused.clone(),
+            running_listeners: Arc::new(NoLocalListeners),
+            dns: Arc::new(TestDns),
+            protocol: unused,
+            options: DirectConnectorOptions::default(),
+            listener_blacklist: ExpiringSet::default(),
+            peer_blacklist: ExpiringSet::default(),
+        });
+
+        let target_conns = 1;
+        let peer_map = peer_manager.get_peer_map();
+
+        // Part 1: Deterministic simultaneous post-admit race where BOTH Manual and Direct
+        // already inserted connections (live = 2) with target = 1, then concurrently run
+        // atomic excess eviction. Exactly one must be dropped -> final live == 1 (never 2 or 0).
+        let (c_manual, s_manual) = create_ring_tunnel_pair();
+        let (c_direct, s_direct) = create_ring_tunnel_pair();
+        let (res_m_c, res_m_s, res_d_c, res_d_s) = tokio::join!(
+            peer_manager.add_client_tunnel_with_peer_id_hint(
+                c_manual,
+                PeerConnectionOrigin::Manual,
+                None,
+            ),
+            server_pm.add_tunnel_as_server(s_manual),
+            peer_manager.add_client_tunnel_with_peer_id_hint(
+                c_direct,
+                PeerConnectionOrigin::Direct,
+                Some(server_peer_id),
+            ),
+            server_pm.add_tunnel_as_server(s_direct),
+        );
+        let (m_peer_id, m_conn_id) = res_m_c.unwrap();
+        res_m_s.unwrap();
+        let (d_peer_id, d_conn_id) = res_d_c.unwrap();
+        res_d_s.unwrap();
+        assert_eq!(m_peer_id, server_peer_id);
+        assert_eq!(d_peer_id, server_peer_id);
+        assert_eq!(peer_manager.direct_conn_count(server_peer_id), 2);
+
+        let pm_manual = peer_map.clone();
+        let pm_direct = peer_map.clone();
+        let (manual_dropped, direct_dropped) = tokio::join!(
+            tokio::task::spawn_blocking(move || {
+                pm_manual.try_drop_excess_conn(
+                    m_peer_id,
+                    &m_conn_id,
+                    &PeerConnBudget::DirectClientSameProtocol {
+                        target: target_conns,
+                    },
+                )
+            }),
+            tokio::task::spawn_blocking(move || {
+                pm_direct.try_drop_excess_conn(
+                    d_peer_id,
+                    &d_conn_id,
+                    &PeerConnBudget::Direct {
+                        target: target_conns,
+                    },
+                )
+            }),
+        );
+        let manual_dropped = manual_dropped.unwrap();
+        let direct_dropped = direct_dropped.unwrap();
+        assert_ne!(
+            manual_dropped, direct_dropped,
+            "exactly one of Manual or Direct must drop excess conn (no mutual self-kill, no double-keep)"
+        );
+        assert_eq!(
+            peer_manager.direct_conn_count(server_peer_id),
+            1,
+            "final live connections must be exactly 1"
+        );
+
+        // Part 2: Reset peer and run a real concurrent Manual + Direct admission race with target = 1.
+        peer_map.force_evict_peer(server_peer_id).await.unwrap();
+        assert_eq!(peer_manager.direct_conn_count(server_peer_id), 0);
+
+        let (c_manual2, s_manual2) = create_ring_tunnel_pair();
+        let (c_direct2, s_direct2) = create_ring_tunnel_pair();
+        let direct_slots = SlotBudget::new(target_conns);
+        let pm_for_manual = peer_manager.clone();
+        let manual_race = async move {
+            let (peer_id, conn_id) = pm_for_manual
+                .add_client_tunnel_with_peer_id_hint(c_manual2, PeerConnectionOrigin::Manual, None)
+                .await
+                .unwrap();
+            pm_for_manual.get_peer_map().try_drop_excess_conn(
+                peer_id,
+                &conn_id,
+                &PeerConnBudget::DirectClientSameProtocol {
+                    target: target_conns,
+                },
+            );
+        };
+        let direct_race = async {
+            let _ = data
+                .admit(
+                    c_direct2,
+                    server_peer_id,
+                    &direct_slots,
+                    target_conns,
+                    1,
+                    false,
+                )
+                .await
+                .unwrap();
+        };
+        let ((), (), res_s_m2, res_s_d2) = tokio::join!(
+            manual_race,
+            direct_race,
+            server_pm.add_tunnel_as_server(s_manual2),
+            server_pm.add_tunnel_as_server(s_direct2),
+        );
+        res_s_m2.unwrap();
+        res_s_d2.unwrap();
+
+        assert_eq!(
+            peer_manager.direct_conn_count(server_peer_id),
+            1,
+            "concurrent Manual + Direct race with target=1 must settle at exactly 1 live connection"
+        );
+        assert_eq!(peer_map.inflight_conn_reservations(server_peer_id), 0);
     }
 }

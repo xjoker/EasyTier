@@ -18,7 +18,7 @@ use tokio::{select, sync::mpsc};
 use tracing::Instrument;
 
 use super::{
-    peer_conn::{PeerConn, PeerConnId},
+    peer_conn::{PeerConn, PeerConnAbortHandle, PeerConnId},
     peer_flow::FlowBindings,
 };
 use crate::peers::{
@@ -186,6 +186,7 @@ pub struct Peer {
     pending_admissions: AtomicUsize,
     announced: AtomicBool,
     evicted: AtomicBool,
+    active_conn_handles: Arc<Mutex<Vec<(PeerConnId, PeerConnAbortHandle)>>>,
     #[allow(dead_code)]
     default_conn_update_task: AbortOnDropHandle<()>,
 }
@@ -363,6 +364,7 @@ impl Peer {
             pending_admissions: AtomicUsize::new(0),
             announced: AtomicBool::new(false),
             evicted: AtomicBool::new(false),
+            active_conn_handles: Arc::new(Mutex::new(Vec::new())),
             default_conn_update_task,
         }
     }
@@ -762,12 +764,134 @@ impl Peer {
         self.announced.load(Ordering::Acquire)
     }
 
-    pub(crate) fn mark_evicted(&self) {
-        self.evicted.store(true, Ordering::Release);
-    }
-
     pub(crate) fn is_evicted(&self) -> bool {
         self.evicted.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn register_conn_abort_handle(&self, peer_conn: &PeerConn) -> bool {
+        let conn_id = peer_conn.get_conn_id();
+        let handle = peer_conn.abort_handle();
+        let close_notifier = peer_conn.get_close_notifier();
+        {
+            let mut handles = self.active_conn_handles.lock();
+            if self.is_evicted() {
+                return false;
+            }
+            handles.push((conn_id, handle));
+        }
+
+        let active_handles_weak = Arc::downgrade(&self.active_conn_handles);
+        tokio::spawn(async move {
+            if let Some(mut waiter) = close_notifier.get_waiter().await {
+                let _ = waiter.recv().await;
+            }
+            let Some(active_handles) = active_handles_weak.upgrade() else {
+                return;
+            };
+            let mut guard = active_handles.lock();
+            guard.retain(|(id, _)| id != &conn_id);
+        });
+        true
+    }
+
+    pub(crate) fn evict_and_abort_conns(&self) -> usize {
+        let handles = {
+            let mut guard = self.active_conn_handles.lock();
+            self.evicted.store(true, Ordering::Release);
+            std::mem::take(&mut *guard)
+        };
+        let count = handles.len();
+        for (_, handle) in handles {
+            handle.force_abort();
+        }
+        count
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_active_conn_handles(&self) -> bool {
+        !self.active_conn_handles.lock().is_empty()
+    }
+
+    pub(crate) fn remove_conn_immediately(&self, conn_id: &PeerConnId) -> bool {
+        let removed_conn = {
+            let _update_guard = self.default_conn_update_lock.lock();
+            let removed_conn = self.conns.remove(conn_id);
+            if let Some((_, conn)) = removed_conn.as_ref() {
+                let cached_conn = self.default_conn.load();
+                if cached_conn
+                    .as_ref()
+                    .is_some_and(|cached| Arc::ptr_eq(cached, conn))
+                {
+                    self.default_conn.store(None);
+                }
+            }
+            removed_conn
+        };
+
+        if let Some((_, conn)) = removed_conn {
+            PathQualityRegistry::global().remove_conn(conn_id);
+            self.context
+                .issue_event(PeerEvent::PeerConnRemoved(conn.get_conn_info()));
+            shrink_dashmap(&self.conns, Some(4));
+            if self.conns.is_empty() {
+                self.peer_identity_type.store(None);
+                *self.connection_binding.write() = None;
+            }
+            drop(conn);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn direct_client_conn_count_matching_conn(
+        &self,
+        conn_id: &PeerConnId,
+    ) -> Option<usize> {
+        let tunnel_type = {
+            let entry = self.conns.get(conn_id)?;
+            if entry.value().is_closed() {
+                return None;
+            }
+            entry
+                .value()
+                .get_conn_info()
+                .tunnel
+                .as_ref()
+                .map(|t| t.tunnel_type.clone())
+        };
+        let count = self
+            .conns
+            .iter()
+            .filter(|entry| {
+                let conn = entry.value();
+                if conn.is_closed() || conn.is_hole_punched() {
+                    return false;
+                }
+                let info = conn.get_conn_info();
+                info.is_client
+                    && info.tunnel.as_ref().map(|t| t.tunnel_type.as_str()) == tunnel_type.as_deref()
+            })
+            .count();
+        Some(count)
+    }
+
+    pub(crate) fn direct_client_conn_count_for_tunnel_type(&self, tunnel_type: &str) -> usize {
+        self.conns
+            .iter()
+            .filter(|entry| {
+                let conn = entry.value();
+                if conn.is_closed() || conn.is_hole_punched() {
+                    return false;
+                }
+                let info = conn.get_conn_info();
+                info.is_client
+                    && info
+                        .tunnel
+                        .as_ref()
+                        .is_some_and(|t| t.tunnel_type == tunnel_type)
+            })
+            .count()
     }
 
     pub fn has_directly_connected_conn(&self) -> bool {

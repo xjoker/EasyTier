@@ -29,7 +29,7 @@ use crate::{
 
 use super::{
     peer::Peer,
-    peer_conn::{PeerConn, PeerConnAbortHandle, PeerConnId},
+    peer_conn::{PeerConn, PeerConnId},
 };
 use crate::peers::{
     PacketRecvChan,
@@ -53,6 +53,74 @@ impl Drop for PendingAdmissionGuard {
     }
 }
 
+const PEER_LIFECYCLE_LOCK_SHARDS: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeerConnBudget {
+    /// Aggregate direct (non-hole-punched) connection cap for a peer.
+    Direct { target: usize },
+    /// Multi-TCP direct connection cap (checks both direct TCP and aggregate direct counts).
+    DirectTcp { target: usize, min_total: usize },
+    /// Outbound (`is_client`) direct connections matching a specific tunnel protocol/type.
+    /// Used by manual connectors so a single-conn URL (e.g. `tcp://`) is never killed
+    /// because a different protocol URL (e.g. `udp://`) or an incoming server conn exists.
+    DirectClientProtocol { tunnel_type: String, target: usize },
+    /// Outbound (`is_client`) direct connections matching the newly admitted `conn_id`'s
+    /// tunnel protocol/type (resolved from `PeerConn` on post-admit check).
+    DirectClientSameProtocol { target: usize },
+}
+
+struct PeerConnSlotState {
+    locks: [Mutex<()>; PEER_LIFECYCLE_LOCK_SHARDS],
+    inflight: DashMap<PeerId, usize>,
+}
+
+impl PeerConnSlotState {
+    fn new() -> Self {
+        Self {
+            locks: std::array::from_fn(|_| Mutex::new(())),
+            inflight: DashMap::with_shard_amount(small_map_shard_amount()),
+        }
+    }
+
+    fn lock_peer(&self, peer_id: PeerId) -> parking_lot::MutexGuard<'_, ()> {
+        self.locks[(peer_id as usize) % PEER_LIFECYCLE_LOCK_SHARDS].lock()
+    }
+}
+
+pub struct PeerConnSlotGuard {
+    state: Arc<PeerConnSlotState>,
+    peer_id: PeerId,
+    active: bool,
+}
+
+impl PeerConnSlotGuard {
+    pub fn release(mut self) {
+        self.release_inner();
+    }
+
+    fn release_inner(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let _guard = self.state.lock_peer(self.peer_id);
+        if let Some(mut entry) = self.state.inflight.get_mut(&self.peer_id) {
+            *entry = entry.saturating_sub(1);
+            if *entry == 0 {
+                drop(entry);
+                self.state.inflight.remove_if(&self.peer_id, |_, v| *v == 0);
+            }
+        }
+    }
+}
+
+impl Drop for PeerConnSlotGuard {
+    fn drop(&mut self) {
+        self.release_inner();
+    }
+}
+
 pub struct PeerMap {
     context: ArcPeerContext,
     my_peer_id: PeerId,
@@ -60,7 +128,8 @@ pub struct PeerMap {
     packet_send: PacketRecvChan,
     routes: RwLock<Vec<ArcRoute>>,
     alive_client_urls: Arc<Mutex<HashMap<url::Url, HashSet<PeerConnId>>>>,
-    active_conn_handles: Arc<DashMap<PeerId, Vec<(PeerConnId, PeerConnAbortHandle)>>>,
+    peer_lifecycle_locks: [Mutex<()>; PEER_LIFECYCLE_LOCK_SHARDS],
+    conn_slot_state: Arc<PeerConnSlotState>,
 }
 
 impl PeerMap {
@@ -81,8 +150,102 @@ impl PeerMap {
             packet_send,
             routes: RwLock::new(Vec::new()),
             alive_client_urls: Arc::new(Mutex::new(HashMap::new())),
-            active_conn_handles: Arc::new(DashMap::with_shard_amount(small_map_shard_amount())),
+            peer_lifecycle_locks: std::array::from_fn(|_| Mutex::new(())),
+            conn_slot_state: Arc::new(PeerConnSlotState::new()),
         }
+    }
+
+    fn lock_peer_lifecycle(&self, peer_id: PeerId) -> parking_lot::MutexGuard<'_, ()> {
+        self.peer_lifecycle_locks[(peer_id as usize) % PEER_LIFECYCLE_LOCK_SHARDS].lock()
+    }
+
+    /// Reserves an in-flight connection admission slot for `peer_id` if `live + inflight`
+    /// is still below `budget`. Dropping the returned guard releases the in-flight reservation.
+    pub fn try_reserve_conn_slot(
+        &self,
+        peer_id: PeerId,
+        budget: &PeerConnBudget,
+    ) -> Option<PeerConnSlotGuard> {
+        let _guard = self.conn_slot_state.lock_peer(peer_id);
+        let inflight = self
+            .conn_slot_state
+            .inflight
+            .get(&peer_id)
+            .map_or(0, |v| *v);
+        let peer = self.get_peer_by_id(peer_id);
+        let has_room = match budget {
+            PeerConnBudget::Direct { target } => {
+                let live = peer.as_ref().map_or(0, |p| p.direct_conn_count());
+                live.saturating_add(inflight) < *target
+            }
+            PeerConnBudget::DirectTcp { target, min_total } => {
+                let live_tcp = peer.as_ref().map_or(0, |p| p.direct_tcp_conn_count());
+                let live_total = peer.as_ref().map_or(0, |p| p.direct_conn_count());
+                live_tcp.saturating_add(inflight) < *target
+                    || live_total.saturating_add(inflight) < *min_total
+            }
+            PeerConnBudget::DirectClientProtocol {
+                tunnel_type,
+                target,
+            } => {
+                let live = peer
+                    .as_ref()
+                    .map_or(0, |p| p.direct_client_conn_count_for_tunnel_type(tunnel_type));
+                live.saturating_add(inflight) < *target
+            }
+            PeerConnBudget::DirectClientSameProtocol { target } => {
+                let live = peer.as_ref().map_or(0, |p| p.direct_conn_count());
+                live.saturating_add(inflight) < *target
+            }
+        };
+        if !has_room {
+            return None;
+        }
+        *self.conn_slot_state.inflight.entry(peer_id).or_insert(0) += 1;
+        Some(PeerConnSlotGuard {
+            state: self.conn_slot_state.clone(),
+            peer_id,
+            active: true,
+        })
+    }
+
+    /// Atomically checks whether `peer_id` exceeds `budget` and, if so, synchronously
+    /// removes `conn_id` from the peer so concurrent connectors cannot mutually self-kill.
+    /// Returns `true` if `conn_id` was removed as excess.
+    pub fn try_drop_excess_conn(
+        &self,
+        peer_id: PeerId,
+        conn_id: &PeerConnId,
+        budget: &PeerConnBudget,
+    ) -> bool {
+        let _guard = self.conn_slot_state.lock_peer(peer_id);
+        let Some(peer) = self.get_peer_by_id(peer_id) else {
+            return false;
+        };
+        let exceeded = match budget {
+            PeerConnBudget::Direct { target } => peer.direct_conn_count() > *target,
+            PeerConnBudget::DirectTcp { target, min_total } => {
+                peer.direct_tcp_conn_count() > *target && peer.direct_conn_count() > *min_total
+            }
+            PeerConnBudget::DirectClientProtocol {
+                tunnel_type,
+                target,
+            } => peer.direct_client_conn_count_for_tunnel_type(tunnel_type) > *target,
+            PeerConnBudget::DirectClientSameProtocol { target } => peer
+                .direct_client_conn_count_matching_conn(conn_id)
+                .is_some_and(|count| count > *target),
+        };
+        if !exceeded {
+            return false;
+        }
+        peer.remove_conn_immediately(conn_id)
+    }
+
+    pub fn inflight_conn_reservations(&self, peer_id: PeerId) -> usize {
+        self.conn_slot_state
+            .inflight
+            .get(&peer_id)
+            .map_or(0, |v| *v)
     }
 
     pub async fn add_new_peer_conn(&self, mut peer_conn: PeerConn) -> Result<(), Error> {
@@ -94,68 +257,68 @@ impl PeerMap {
         }
         let _ = self.maintain_alive_client_urls(&peer_conn);
         let peer_id = peer_conn.get_peer_id();
-        let (peer, admission_guard) = match self.peer_map.entry(peer_id) {
-            dashmap::mapref::entry::Entry::Occupied(entry) => {
-                let peer = entry.get().clone();
-                let guard = PendingAdmissionGuard::new(peer.clone());
-                (peer, guard)
-            }
-            dashmap::mapref::entry::Entry::Vacant(entry) => {
-                let peer = Arc::new(Peer::new(
-                    peer_id,
-                    self.packet_send.clone(),
-                    self.context.clone(),
-                ));
-                let guard = PendingAdmissionGuard::new(peer.clone());
-                entry.insert(peer.clone());
-                (peer, guard)
+        let (peer, admission_guard) = {
+            let _lifecycle_guard = self.lock_peer_lifecycle(peer_id);
+            match self.peer_map.entry(peer_id) {
+                dashmap::mapref::entry::Entry::Occupied(entry) => {
+                    let peer = entry.get().clone();
+                    let guard = PendingAdmissionGuard::new(peer.clone());
+                    (peer, guard)
+                }
+                dashmap::mapref::entry::Entry::Vacant(entry) => {
+                    let peer = Arc::new(Peer::new(
+                        peer_id,
+                        self.packet_send.clone(),
+                        self.context.clone(),
+                    ));
+                    let guard = PendingAdmissionGuard::new(peer.clone());
+                    entry.insert(peer.clone());
+                    (peer, guard)
+                }
             }
         };
-        if peer.is_evicted() {
+        if !peer.register_conn_abort_handle(&peer_conn) {
             drop(admission_guard);
             return Err(Error::Other(anyhow::anyhow!(
                 "peer {} was evicted before connection registration",
                 peer_id
             )));
         }
-        self.register_conn_abort_handle(peer_id, &peer_conn);
         if let Err(err) = peer.add_peer_conn(peer_conn).await {
-            drop(admission_guard);
-            if peer.pending_admissions() == 0 && !peer.has_live_conns() {
-                let removed = self.peer_map.remove_if(&peer_id, |_, existing| {
-                    Arc::ptr_eq(existing, &peer)
-                        && existing.pending_admissions() == 0
-                        && !existing.has_live_conns()
-                });
-                if let Some((_, removed_peer)) = removed {
-                    shrink_dashmap(&self.peer_map, None);
-                    if let Some((_, handles)) = self
-                        .active_conn_handles
-                        .remove_if(&peer_id, |_, _| !self.peer_map.contains_key(&peer_id))
-                    {
-                        for (_, handle) in handles {
-                            handle.force_abort();
+            {
+                let _lifecycle_guard = self.lock_peer_lifecycle(peer_id);
+                drop(admission_guard);
+                if peer.pending_admissions() == 0 && !peer.has_live_conns() {
+                    let removed = self.peer_map.remove_if(&peer_id, |_, existing| {
+                        Arc::ptr_eq(existing, &peer)
+                            && existing.pending_admissions() == 0
+                            && !existing.has_live_conns()
+                    });
+                    if let Some((_, removed_peer)) = removed {
+                        removed_peer.evict_and_abort_conns();
+                        shrink_dashmap(&self.peer_map, None);
+                        if removed_peer.is_announced() {
+                            self.context.issue_event(PeerEvent::PeerRemoved(peer_id));
                         }
-                        shrink_dashmap(&self.active_conn_handles, None);
-                    }
-                    if removed_peer.is_announced() && !self.peer_map.contains_key(&peer_id) {
-                        self.context.issue_event(PeerEvent::PeerRemoved(peer_id));
                     }
                 }
             }
             return Err(err);
         }
-        if peer.is_evicted() {
+        {
+            let _lifecycle_guard = self.lock_peer_lifecycle(peer_id);
+            if peer.is_evicted() {
+                drop(admission_guard);
+                return Err(Error::Other(anyhow::anyhow!(
+                    "peer {} was evicted during connection admission",
+                    peer_id
+                )));
+            }
+            if peer.mark_announced_once() {
+                self.context.issue_event(PeerEvent::PeerAdded(peer_id));
+            }
             drop(admission_guard);
-            return Err(Error::Other(anyhow::anyhow!(
-                "peer {} was evicted during connection admission",
-                peer_id
-            )));
         }
-        if peer.mark_announced_once() {
-            self.context.issue_event(PeerEvent::PeerAdded(peer_id));
-        }
-        drop(admission_guard);
         Ok(())
     }
 
@@ -443,68 +606,26 @@ impl PeerMap {
         }
     }
 
-    fn register_conn_abort_handle(&self, peer_id: PeerId, peer_conn: &PeerConn) {
-        let conn_id = peer_conn.get_conn_id();
-        let handle = peer_conn.abort_handle();
-        let close_notifier = peer_conn.get_close_notifier();
-        self.active_conn_handles
-            .entry(peer_id)
-            .or_default()
-            .push((conn_id, handle));
-
-        let active_handles_weak = Arc::downgrade(&self.active_conn_handles);
-        tokio::spawn(async move {
-            if let Some(mut waiter) = close_notifier.get_waiter().await {
-                let _ = waiter.recv().await;
-            }
-            let Some(active_handles) = active_handles_weak.upgrade() else {
-                return;
-            };
-            let remove_peer_entry = {
-                if let Some(mut entry) = active_handles.get_mut(&peer_id) {
-                    entry.retain(|(id, _)| id != &conn_id);
-                    entry.is_empty()
-                } else {
-                    false
-                }
-            };
-            if remove_peer_entry {
-                active_handles.remove_if(&peer_id, |_, handles| handles.is_empty());
-            }
-        });
-    }
-
     pub async fn close_peer(&self, peer_id: PeerId) -> Result<(), TunnelError> {
         self.force_evict_peer(peer_id).await
     }
 
     pub async fn force_evict_peer(&self, peer_id: PeerId) -> Result<(), TunnelError> {
-        let remove_ret = self.peer_map.remove(&peer_id);
-        let was_announced = if let Some((_, ref peer)) = remove_ret {
-            peer.mark_evicted();
-            peer.is_announced()
-        } else {
-            false
+        let (remove_ret, aborted_conns) = {
+            let _lifecycle_guard = self.lock_peer_lifecycle(peer_id);
+            let remove_ret = self.peer_map.remove(&peer_id);
+            let aborted_conns = if let Some((_, ref peer)) = remove_ret {
+                let aborted = peer.evict_and_abort_conns();
+                shrink_dashmap(&self.peer_map, None);
+                if peer.is_announced() {
+                    self.context.issue_event(PeerEvent::PeerRemoved(peer_id));
+                }
+                aborted
+            } else {
+                0
+            };
+            (remove_ret, aborted_conns)
         };
-        shrink_dashmap(&self.peer_map, None);
-
-        let aborted_conns = if let Some((_, handles)) = self
-            .active_conn_handles
-            .remove_if(&peer_id, |_, _| !self.peer_map.contains_key(&peer_id))
-        {
-            let count = handles.len();
-            for (_, handle) in handles {
-                handle.force_abort();
-            }
-            shrink_dashmap(&self.active_conn_handles, None);
-            count
-        } else {
-            0
-        };
-
-        if was_announced && !self.peer_map.contains_key(&peer_id) {
-            self.context.issue_event(PeerEvent::PeerRemoved(peer_id));
-        }
         tracing::info!(
             ?peer_id,
             has_old_value = ?remove_ret.is_some(),
@@ -549,27 +670,23 @@ impl PeerMap {
             .collect();
 
         for peer_id in candidates {
-            let removed = self.peer_map.remove_if(&peer_id, |_, p| {
-                p.pending_admissions() == 0 && !p.has_live_conns()
-            });
-            if let Some((_, removed_peer)) = removed {
-                shrink_dashmap(&self.peer_map, None);
-                let aborted_conns = if let Some((_, handles)) = self
-                    .active_conn_handles
-                    .remove_if(&peer_id, |_, _| !self.peer_map.contains_key(&peer_id))
-                {
-                    let count = handles.len();
-                    for (_, handle) in handles {
-                        handle.force_abort();
+            let removed = {
+                let _lifecycle_guard = self.lock_peer_lifecycle(peer_id);
+                let removed = self.peer_map.remove_if(&peer_id, |_, p| {
+                    p.pending_admissions() == 0 && !p.has_live_conns()
+                });
+                if let Some((_, removed_peer)) = removed {
+                    let aborted_conns = removed_peer.evict_and_abort_conns();
+                    shrink_dashmap(&self.peer_map, None);
+                    if removed_peer.is_announced() {
+                        self.context.issue_event(PeerEvent::PeerRemoved(peer_id));
                     }
-                    shrink_dashmap(&self.active_conn_handles, None);
-                    count
+                    Some((removed_peer, aborted_conns))
                 } else {
-                    0
-                };
-                if removed_peer.is_announced() && !self.peer_map.contains_key(&peer_id) {
-                    self.context.issue_event(PeerEvent::PeerRemoved(peer_id));
+                    None
                 }
+            };
+            if let Some((removed_peer, aborted_conns)) = removed {
                 tracing::info!(
                     ?peer_id,
                     aborted_conns,
@@ -1138,10 +1255,11 @@ mod tests {
         rejected_conn.commit_session(&client_ctx).unwrap();
 
         // 4. Failed duplicate admission removes the empty announced peer: must clean handles and emit PeerRemoved.
+        let peer_before_remove = peers.get_peer_by_id(2).unwrap();
         let err = peers.add_new_peer_conn(rejected_conn).await;
         assert!(err.is_err());
         assert!(!peers.has_peer(2));
-        assert!(!peers.active_conn_handles.contains_key(&2));
+        assert!(!peer_before_remove.has_active_conn_handles());
         assert_eq!(
             *removed_peers.lock(),
             vec![2],
@@ -1272,10 +1390,201 @@ mod tests {
         assert_eq!(*added_peers.lock(), vec![2]);
         assert!(peers.has_peer(2));
 
+        let peer_before_evict = peers.get_peer_by_id(2).unwrap();
         peers.force_evict_peer(2).await.unwrap();
         assert!(!peers.has_peer(2));
-        assert!(!peers.active_conn_handles.contains_key(&2));
+        assert!(!peer_before_evict.has_active_conn_handles());
         assert_eq!(*removed_peers.lock(), vec![2]);
         drop((server, server_2));
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum LifecycleEvent {
+        Added(PeerId),
+        Removed(PeerId),
+    }
+
+    struct OrderedEventPeerContext {
+        inner: NoopPeerContext,
+        events: Arc<Mutex<Vec<LifecycleEvent>>>,
+    }
+
+    impl OrderedEventPeerContext {
+        fn new_secure(seed: u8) -> (Self, Arc<Mutex<Vec<LifecycleEvent>>>) {
+            use base64::Engine as _;
+            let private = x25519_dalek::StaticSecret::from([seed; 32]);
+            let public = x25519_dalek::PublicKey::from(&private);
+            let inner = NoopPeerContext::new(NetworkIdentity {
+                network_name: "aba-order-test".to_owned(),
+                network_secret: Some("aba-order-secret".to_owned()),
+                network_secret_digest: None,
+            })
+            .with_secure_mode(easytier_proto::common::SecureModeConfig {
+                enabled: true,
+                local_private_key: Some(
+                    base64::engine::general_purpose::STANDARD.encode(private.as_bytes()),
+                ),
+                local_public_key: Some(
+                    base64::engine::general_purpose::STANDARD.encode(public.as_bytes()),
+                ),
+            });
+            let events = Arc::new(Mutex::new(Vec::new()));
+            (
+                Self {
+                    inner,
+                    events: events.clone(),
+                },
+                events,
+            )
+        }
+    }
+
+    impl crate::peers::context::PeerContext for OrderedEventPeerContext {
+        fn network_identity(&self) -> NetworkIdentity {
+            self.inner.network_identity()
+        }
+
+        fn flags(&self) -> crate::proto::common::Flags {
+            self.inner.flags()
+        }
+
+        fn secure_mode(&self) -> Option<easytier_proto::common::SecureModeConfig> {
+            self.inner.secure_mode()
+        }
+
+        fn secret_proof(&self, challenge: &[u8]) -> Option<hmac::Hmac<sha2::Sha256>> {
+            self.inner.secret_proof(challenge)
+        }
+
+        fn issue_event(&self, event: PeerEvent) {
+            match event {
+                PeerEvent::PeerAdded(peer_id) => {
+                    self.events.lock().push(LifecycleEvent::Added(peer_id));
+                }
+                PeerEvent::PeerRemoved(peer_id) => {
+                    self.events.lock().push(LifecycleEvent::Removed(peer_id));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn aba_eviction_and_cleanup_strictly_serialize_lifecycle_events_and_isolate_handles() {
+        let (client_ctx, events) = OrderedEventPeerContext::new_secure(111);
+        let client_ctx: ArcPeerContext = Arc::new(client_ctx);
+        let (server_ctx, _) = OrderedEventPeerContext::new_secure(112);
+        let server_ctx: ArcPeerContext = Arc::new(server_ctx);
+        let (sender, _receiver) = create_packet_recv_chan();
+        let peers = Arc::new(PeerMap::new(sender.clone(), client_ctx.clone(), 1));
+        let client_sessions = Arc::new(PeerSessionStore::new());
+        let (remote_sender, _remote_receiver) = create_packet_recv_chan();
+
+        let make_conn = || {
+            let client_ctx = client_ctx.clone();
+            let server_ctx = server_ctx.clone();
+            let client_sessions = client_sessions.clone();
+            let remote_sender = remote_sender.clone();
+            async move {
+                let (left, right) = create_ring_tunnel_pair();
+                let mut client = PeerConn::new(1, client_ctx, left, client_sessions);
+                let mut server =
+                    PeerConn::new(2, server_ctx, right, Arc::new(PeerSessionStore::new()));
+                let (l, r) = tokio::join!(
+                    client.do_handshake_as_client(),
+                    server.do_handshake_as_server_ext(|_, _| Ok(())),
+                );
+                l.unwrap();
+                r.unwrap();
+                server.start_recv_loop(remote_sender).await;
+                (client, server)
+            }
+        };
+
+        // Schedule (a) & (c): Generation 1 is evicted while Generation 2 replaces it concurrently.
+        let (conn1, server1) = make_conn().await;
+        let conn1_notifier = conn1.get_close_notifier();
+        peers.add_new_peer_conn(conn1).await.unwrap();
+        let gen1_peer = peers.get_peer_by_id(2).unwrap();
+        assert!(gen1_peer.has_active_conn_handles());
+
+        let (conn2, server2) = make_conn().await;
+        let peers_evict = peers.clone();
+        let peers_admit = peers.clone();
+        let (evict_res, admit_res) = tokio::join!(
+            peers_evict.force_evict_peer(2),
+            peers_admit.add_new_peer_conn(conn2),
+        );
+        evict_res.unwrap();
+        // Either gen2 admitted after gen1 eviction (Ok) or joined gen1 before eviction (Err);
+        // in BOTH schedules gen1's own conn handle MUST be aborted and events MUST stay paired.
+        assert!(gen1_peer.is_evicted());
+        assert!(!gen1_peer.has_active_conn_handles());
+        assert!(
+            conn1_notifier.is_closed(),
+            "evicted generation 1 connection must be aborted even if generation 2 replaces it"
+        );
+        if admit_res.is_ok() {
+            let gen2_peer = peers.get_peer_by_id(2).unwrap();
+            assert!(!Arc::ptr_eq(&gen1_peer, &gen2_peer));
+            assert!(gen2_peer.has_live_conns());
+            assert!(gen2_peer.has_active_conn_handles());
+            // Clean up gen2 so we can test schedule (b) cleanly.
+            peers.force_evict_peer(2).await.unwrap();
+        }
+        drop((server1, server2));
+
+        // Schedule (b): Announced peer loses its conn, then clean_peer_without_conn races with
+        // a replacement admission. Events MUST NEVER emit old PeerRemoved after new PeerAdded.
+        let (conn3, server3) = make_conn().await;
+        let conn3_id = conn3.get_conn_id();
+        peers.add_new_peer_conn(conn3).await.unwrap();
+        peers.close_peer_conn(2, &conn3_id).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while peers.get_peer_by_id(2).unwrap().has_live_conns() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let (conn4, server4) = make_conn().await;
+        let peers_clean = peers.clone();
+        let peers_replace = peers.clone();
+        let ((), replace_res) = tokio::join!(
+            peers_clean.clean_peer_without_conn(),
+            peers_replace.add_new_peer_conn(conn4),
+        );
+        replace_res.unwrap();
+        assert!(peers.get_peer_by_id(2).unwrap().has_live_conns());
+        drop((server3, server4));
+
+        // Verify the entire lifecycle event stream strictly alternates Added -> Removed -> Added...
+        let recorded = events.lock().clone();
+        assert!(!recorded.is_empty());
+        let mut present = false;
+        for ev in &recorded {
+            match ev {
+                LifecycleEvent::Added(2) => {
+                    assert!(
+                        !present,
+                        "duplicate/stale PeerAdded observed in event stream: {recorded:?}"
+                    );
+                    present = true;
+                }
+                LifecycleEvent::Removed(2) => {
+                    assert!(
+                        present,
+                        "unpaired/stale PeerRemoved observed in event stream: {recorded:?}"
+                    );
+                    present = false;
+                }
+                other => panic!("unexpected peer event: {other:?}"),
+            }
+        }
+        assert!(
+            present,
+            "peer 2 has a live replacement connection so final event state must be Added: {recorded:?}"
+        );
     }
 }

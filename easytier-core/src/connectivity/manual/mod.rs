@@ -4,10 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{
-        Arc, Mutex, Weak,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 
@@ -30,7 +27,11 @@ use crate::{
     events::{CoreEvent, CoreEventSink},
     foundation::time,
     host::dns::{DnsQuery, DnsResolver},
-    peers::{PeerConnectionOrigin, peer_manager::PeerManagerCore},
+    peers::{
+        PeerConnectionOrigin,
+        conn::peer_map::{PeerConnBudget, PeerMap},
+        peer_manager::PeerManagerCore,
+    },
     proto::common::TunnelInfo,
     socket::{
         IpVersion, SocketContext,
@@ -209,31 +210,109 @@ fn live_conn_count_for_url(peer_manager: &PeerManagerCore, url: &Url) -> usize {
         .unwrap_or(0)
 }
 
-fn try_claim_manual_slot(remaining: &AtomicUsize) -> bool {
-    let mut current = remaining.load(Ordering::Acquire);
-    while current > 0 {
-        match remaining.compare_exchange_weak(
-            current,
-            current - 1,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => return true,
-            Err(observed) => current = observed,
+fn known_peer_map_and_id_for_url(
+    peer_manager: &PeerManagerCore,
+    url: &Url,
+) -> Option<(Arc<PeerMap>, crate::config::PeerId)> {
+    let candidates = client_url_lookup_candidates(url);
+    let local_map = peer_manager.get_peer_map();
+    if let Some(peer_id) = candidates
+        .iter()
+        .find_map(|candidate| local_map.peer_id_for_client_url(candidate))
+    {
+        return Some((local_map, peer_id));
+    }
+    let foreign_map = peer_manager.get_foreign_network_client().get_peer_map();
+    let peer_id = candidates
+        .iter()
+        .find_map(|candidate| foreign_map.peer_id_for_client_url(candidate))?;
+    Some((foreign_map, peer_id))
+}
+
+fn manual_pre_admit_budget<H: ManualConnectorHost + ?Sized>(
+    host: &H,
+    url: &Url,
+) -> PeerConnBudget {
+    let desired = desired_conns_for_url(host, url);
+    if zone_proxy_target_zone(url).is_some() {
+        PeerConnBudget::Direct { target: desired }
+    } else {
+        PeerConnBudget::DirectClientProtocol {
+            tunnel_type: url.scheme().to_owned(),
+            target: desired,
         }
     }
-    false
+}
+
+fn manual_post_admit_budget<H: ManualConnectorHost + ?Sized>(
+    host: &H,
+    url: &Url,
+) -> PeerConnBudget {
+    let desired = desired_conns_for_url(host, url);
+    if zone_proxy_target_zone(url).is_some() {
+        PeerConnBudget::Direct { target: desired }
+    } else {
+        PeerConnBudget::DirectClientSameProtocol { target: desired }
+    }
+}
+
+struct ManualSlotBudgetState {
+    remaining: usize,
+    closed: bool,
+}
+
+struct ManualSlotBudget {
+    state: parking_lot::Mutex<ManualSlotBudgetState>,
+}
+
+impl ManualSlotBudget {
+    fn new(initial: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: parking_lot::Mutex::new(ManualSlotBudgetState {
+                remaining: initial,
+                closed: initial == 0,
+            }),
+        })
+    }
+
+    fn remaining(&self) -> usize {
+        let guard = self.state.lock();
+        if guard.closed { 0 } else { guard.remaining }
+    }
+
+    fn is_exhausted(&self) -> bool {
+        self.remaining() == 0
+    }
+
+    fn close(&self) {
+        let mut guard = self.state.lock();
+        guard.closed = true;
+        guard.remaining = 0;
+    }
+
+    fn refund(&self) {
+        let mut guard = self.state.lock();
+        if !guard.closed {
+            guard.remaining = guard.remaining.saturating_add(1);
+        }
+    }
 }
 
 struct ManualSlotReservationGuard {
-    remaining: Arc<AtomicUsize>,
+    budget: Arc<ManualSlotBudget>,
     committed: bool,
 }
 
 impl ManualSlotReservationGuard {
-    fn try_claim(remaining: Arc<AtomicUsize>) -> Option<Self> {
-        try_claim_manual_slot(&remaining).then(|| Self {
-            remaining,
+    fn try_claim(budget: Arc<ManualSlotBudget>) -> Option<Self> {
+        let mut guard = budget.state.lock();
+        if guard.closed || guard.remaining == 0 {
+            return None;
+        }
+        guard.remaining -= 1;
+        drop(guard);
+        Some(Self {
+            budget,
             committed: false,
         })
     }
@@ -246,7 +325,7 @@ impl ManualSlotReservationGuard {
 impl Drop for ManualSlotReservationGuard {
     fn drop(&mut self) {
         if !self.committed {
-            self.remaining.fetch_add(1, Ordering::AcqRel);
+            self.budget.refund();
         }
     }
 }
@@ -1147,7 +1226,7 @@ where
         return Ok(());
     }
 
-    let remaining_slots = Arc::new(AtomicUsize::new(slots));
+    let remaining_slots = ManualSlotBudget::new(slots);
     if slots == 1 {
         return reconnect_once(
             data,
@@ -1198,14 +1277,14 @@ async fn reconnect_once<H>(
     normalized_url: &Url,
     ip_versions: &[IpVersion],
     connect_timeout: Duration,
-    remaining_slots: Arc<AtomicUsize>,
+    remaining_slots: Arc<ManualSlotBudget>,
 ) -> anyhow::Result<()>
 where
     H: ManualConnectorHost,
 {
     let mut last_error = anyhow::anyhow!("cannot get IP from URL");
     for &ip_version in ip_versions {
-        if remaining_slots.load(Ordering::Acquire) == 0
+        if remaining_slots.is_exhausted()
             || data
                 .peer_manager
                 .upgrade()
@@ -1242,12 +1321,12 @@ async fn reconnect_with_ip_version<H>(
     ip_version: IpVersion,
     started_at: Instant,
     connect_timeout: Duration,
-    remaining_slots: Arc<AtomicUsize>,
+    remaining_slots: Arc<ManualSlotBudget>,
 ) -> anyhow::Result<()>
 where
     H: ManualConnectorHost,
 {
-    if remaining_slots.load(Ordering::Acquire) == 0
+    if remaining_slots.is_exhausted()
         || data
             .peer_manager
             .upgrade()
@@ -1371,15 +1450,56 @@ where
         .peer_manager
         .upgrade()
         .ok_or_else(|| anyhow::anyhow!("peer manager is gone, cannot reconnect"))?;
-    if missing_conns_for_url(&peer_manager, data.host.as_ref(), normalized_url) == 0 {
-        remaining_slots.store(0, Ordering::Release);
+    admit_manual_tunnel(
+        &peer_manager,
+        data.host.as_ref(),
+        &requested_url,
+        normalized_url,
+        tunnel,
+        started_at,
+        connect_timeout,
+        &remaining_slots,
+    )
+    .await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn admit_manual_tunnel<H: ManualConnectorHost + ?Sized>(
+    peer_manager: &Arc<PeerManagerCore>,
+    host: &H,
+    requested_url: &Url,
+    normalized_url: &Url,
+    tunnel: Box<dyn Tunnel>,
+    started_at: Instant,
+    connect_timeout: Duration,
+    remaining_slots: &Arc<ManualSlotBudget>,
+) -> anyhow::Result<Option<(crate::config::PeerId, crate::peers::conn::peer_conn::PeerConnId)>> {
+    if missing_conns_for_url(peer_manager, host, normalized_url) == 0 {
+        remaining_slots.close();
         drop(tunnel);
-        return Ok(());
+        return Ok(None);
     }
-    let Some(mut slot_guard) = ManualSlotReservationGuard::try_claim(Arc::clone(&remaining_slots))
+    let peer_slot_guard = if let Some((known_map, known_peer_id)) =
+        known_peer_map_and_id_for_url(peer_manager, normalized_url)
+    {
+        let pre_budget = manual_pre_admit_budget(host, normalized_url);
+        match known_map.try_reserve_conn_slot(known_peer_id, &pre_budget) {
+            Some(guard) => Some(guard),
+            None => {
+                remaining_slots.close();
+                drop(tunnel);
+                return Ok(None);
+            }
+        }
+    } else {
+        None
+    };
+    let Some(mut slot_guard) = ManualSlotReservationGuard::try_claim(Arc::clone(remaining_slots))
     else {
+        drop(peer_slot_guard);
         drop(tunnel);
-        return Ok(());
+        return Ok(None);
     };
     let peer_manager_for_handshake = peer_manager.clone();
     let (peer_id, conn_id) =
@@ -1390,23 +1510,24 @@ where
                 .map_err(anyhow::Error::from)
         })
         .await?;
-    let desired = desired_conns_for_url(data.host.as_ref(), normalized_url);
-    let current_for_peer = if zone_proxy_target_zone(normalized_url).is_some() {
-        peer_manager.direct_conn_count(peer_id)
-    } else if normalized_url.scheme() == "tcp" && !is_external_proxy_url(normalized_url) {
-        peer_manager.direct_tcp_conn_count(peer_id)
-    } else {
-        peer_manager.direct_conn_count(peer_id)
+    drop(peer_slot_guard);
+    let target_map = {
+        let local_map = peer_manager.get_peer_map();
+        if local_map.has_peer(peer_id) {
+            local_map
+        } else {
+            peer_manager.get_foreign_network_client().get_peer_map()
+        }
     };
-    if current_for_peer > desired && live_conn_count_for_url(&peer_manager, normalized_url) > 1 {
-        remaining_slots.store(0, Ordering::Release);
+    let post_budget = manual_post_admit_budget(host, normalized_url);
+    if target_map.try_drop_excess_conn(peer_id, &conn_id, &post_budget) {
+        remaining_slots.close();
         slot_guard.commit();
-        let _ = peer_manager.close_peer_conn(peer_id, &conn_id).await;
-        return Ok(());
+        return Ok(None);
     }
     slot_guard.commit();
-    tracing::info!(peer_id, %conn_id, url = %crate::config::redact_url_for_log(&requested_url), "manual reconnect succeeded");
-    Ok(())
+    tracing::info!(peer_id, %conn_id, url = %crate::config::redact_url_for_log(requested_url), "manual reconnect succeeded");
+    Ok(Some((peer_id, conn_id)))
 }
 
 pub(crate) async fn connect_resolved<H>(
@@ -2672,15 +2793,175 @@ mod tests {
             0
         );
 
-        // Also verify RAII manual slot reservation claims exactly up to budget and refunds on drop.
-        let slots = Arc::new(AtomicUsize::new(2));
+        // Also verify RAII manual slot reservation claims exactly up to budget, refunds on drop,
+        // and never resurrects slots after close().
+        let slots = ManualSlotBudget::new(2);
         let mut g1 = ManualSlotReservationGuard::try_claim(slots.clone()).unwrap();
         let g2 = ManualSlotReservationGuard::try_claim(slots.clone()).unwrap();
         assert!(ManualSlotReservationGuard::try_claim(slots.clone()).is_none());
         g1.commit();
         drop(g1);
-        assert_eq!(slots.load(Ordering::Acquire), 0);
+        assert_eq!(slots.remaining(), 0);
         drop(g2);
-        assert_eq!(slots.load(Ordering::Acquire), 1);
+        assert_eq!(slots.remaining(), 1);
+        let g3 = ManualSlotReservationGuard::try_claim(slots.clone()).unwrap();
+        slots.close();
+        drop(g3);
+        assert_eq!(slots.remaining(), 0);
+        assert!(ManualSlotReservationGuard::try_claim(slots).is_none());
+    }
+
+    #[tokio::test]
+    async fn manual_reconnect_single_tcp_url_does_not_self_kill_when_udp_or_incoming_conn_exists() {
+        use crate::config::peers::PeerRuntimeSnapshot;
+        use crate::host::packet::host_packet_channel;
+        use crate::peers::peer_manager::PortablePeerManagerConfig;
+        use crate::tunnel::ring::create_ring_tunnel_pair;
+
+        struct SingleTargetHost;
+
+        #[async_trait]
+        impl VirtualTcpSocketFactory for SingleTargetHost {
+            type Socket = crate::host::testkit::TestTcpSocket;
+
+            async fn connect_tcp(
+                &self,
+                _options: crate::socket::tcp::TcpConnectOptions,
+            ) -> anyhow::Result<Self::Socket> {
+                unreachable!()
+            }
+        }
+
+        #[async_trait]
+        impl VirtualUdpSocketFactory for SingleTargetHost {
+            type Socket = crate::host::testkit::TestUdpSocket;
+
+            async fn bind_udp(&self, _options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
+                unreachable!()
+            }
+        }
+
+        #[async_trait]
+        impl ManualConnectorHost for SingleTargetHost {
+            async fn local_addr_for_remote(
+                &self,
+                _remote_addr: SocketAddr,
+                _context: SocketContext,
+            ) -> anyhow::Result<SocketAddr> {
+                unreachable!()
+            }
+
+            async fn interface_addrs(&self) -> anyhow::Result<ManualInterfaceAddrs> {
+                unreachable!()
+            }
+        }
+
+        let (client_tx, _client_rx) = host_packet_channel();
+        let (server_tx, _server_rx) = host_packet_channel();
+        let mut client_cfg = PortablePeerManagerConfig::new(PeerRuntimeSnapshot::default().runtime);
+        client_cfg.snapshot.security.require_pqc_over_proxy = false;
+        let mut server_cfg = PortablePeerManagerConfig::new(PeerRuntimeSnapshot::default().runtime);
+        server_cfg.snapshot.security.require_pqc_over_proxy = false;
+        let client_pm =
+            Arc::new(PeerManagerCore::new_portable_for_test(client_cfg, client_tx).unwrap());
+        let server_pm =
+            Arc::new(PeerManagerCore::new_portable_for_test(server_cfg, server_tx).unwrap());
+        let server_peer_id = server_pm.my_peer_id();
+        let host = SingleTargetHost;
+
+        // 1. Peer already has a live udp:// manual connection.
+        let udp_url: Url = "udp://198.51.100.40:11010".parse().unwrap();
+        let (c_udp, s_udp) = create_ring_tunnel_pair();
+        let udp_tunnel: Box<dyn Tunnel> = Box::new(ResolvedManualTunnel {
+            inner: c_udp,
+            info: TunnelInfo {
+                tunnel_type: "udp".to_owned(),
+                local_addr: None,
+                remote_addr: Some(udp_url.clone().into()),
+                resolved_remote_addr: None,
+            },
+        });
+        let udp_slots = ManualSlotBudget::new(1);
+        let server_pm_udp = server_pm.clone();
+        let server_udp_task = tokio::spawn(async move {
+            server_pm_udp.add_tunnel_as_server(s_udp).await
+        });
+        let res_c = admit_manual_tunnel(
+            &client_pm,
+            &host,
+            &udp_url,
+            &udp_url,
+            udp_tunnel,
+            Instant::now(),
+            Duration::from_secs(2),
+            &udp_slots,
+        )
+        .await;
+        assert!(res_c.unwrap().is_some());
+        server_udp_task.await.unwrap().unwrap();
+        assert_eq!(client_pm.direct_conn_count(server_peer_id), 1);
+
+        // 2. Peer also receives an incoming (!is_client) TCP connection from the same peer.
+        let (s_in_client_side, c_in_server_side) = create_ring_tunnel_pair();
+        let incoming_tcp_tunnel: Box<dyn Tunnel> = Box::new(ResolvedManualTunnel {
+            inner: s_in_client_side,
+            info: TunnelInfo {
+                tunnel_type: "tcp".to_owned(),
+                local_addr: None,
+                remote_addr: None,
+                resolved_remote_addr: None,
+            },
+        });
+        let server_pm_in = server_pm.clone();
+        let server_in_task = tokio::spawn(async move {
+            server_pm_in.add_client_tunnel(c_in_server_side).await
+        });
+        client_pm
+            .add_tunnel_as_server(incoming_tcp_tunnel)
+            .await
+            .unwrap();
+        server_in_task.await.unwrap().unwrap();
+        assert_eq!(client_pm.direct_conn_count(server_peer_id), 2);
+        assert_eq!(client_pm.direct_tcp_conn_count(server_peer_id), 1);
+
+        // 3. Manual reconnects tcp://198.51.100.40:11010 (desired=1): MUST NOT self-kill
+        // because neither the existing udp:// conn nor the incoming !is_client TCP conn
+        // is a duplicate outbound tcp:// manual connection.
+        let tcp_url: Url = "tcp://198.51.100.40:11010".parse().unwrap();
+        let (c_tcp, s_tcp) = create_ring_tunnel_pair();
+        let tcp_tunnel: Box<dyn Tunnel> = Box::new(ResolvedManualTunnel {
+            inner: c_tcp,
+            info: TunnelInfo {
+                tunnel_type: "tcp".to_owned(),
+                local_addr: None,
+                remote_addr: Some(tcp_url.clone().into()),
+                resolved_remote_addr: None,
+            },
+        });
+        let tcp_slots = ManualSlotBudget::new(1);
+        let server_pm_tcp = server_pm.clone();
+        let server_tcp_task = tokio::spawn(async move {
+            server_pm_tcp.add_tunnel_as_server(s_tcp).await
+        });
+        let res_c = admit_manual_tunnel(
+            &client_pm,
+            &host,
+            &tcp_url,
+            &tcp_url,
+            tcp_tunnel,
+            Instant::now(),
+            Duration::from_secs(2),
+            &tcp_slots,
+        )
+        .await;
+        assert!(
+            res_c.unwrap().is_some(),
+            "manual reconnect of tcp:// with desired=1 must not self-kill when udp:// or incoming conn exists"
+        );
+        server_tcp_task.await.unwrap().unwrap();
+        assert_eq!(client_pm.direct_conn_count(server_peer_id), 3);
+        assert_eq!(client_pm.direct_tcp_conn_count(server_peer_id), 2);
+        assert!(client_url_is_alive(&client_pm, &host, &udp_url));
+        assert!(client_url_is_alive(&client_pm, &host, &tcp_url));
     }
 }
