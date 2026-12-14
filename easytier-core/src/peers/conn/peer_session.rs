@@ -1,10 +1,11 @@
 use std::sync::{
     Arc, RwLock,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, ensure};
+use atomic_shim::AtomicU64;
 use crossbeam_utils::atomic::AtomicCell;
 use dashmap::{DashMap, DashSet, mapref::entry::Entry};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
