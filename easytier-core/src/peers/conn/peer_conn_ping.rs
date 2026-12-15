@@ -58,11 +58,12 @@ const ACTIVE_TRAFFIC_MAX_BACKOFF_IDX: i32 = 0;
 /// 1–2 transient losses are tolerated (anti-flap hysteresis); 3 consecutive misses
 /// close the connection within <= 2.0s on normal RTT links.
 const CONSECUTIVE_LOSS_CLOSE_THRESHOLD: u32 = 3;
-/// Default and minimum per-probe pong timeout (500ms => 3 consecutive misses = 1.5s).
+/// Default per-probe pong timeout before any RTT sample is recorded (500ms => 3 misses = 1.5s).
 const DEFAULT_PING_TIMEOUT: Duration = Duration::from_millis(500);
-const MIN_PING_TIMEOUT: Duration = Duration::from_millis(500);
-/// Upper bound on adaptive per-probe timeout for high-RTT intercontinental links.
-const MAX_PING_TIMEOUT: Duration = Duration::from_secs(2);
+/// Minimum adaptive per-probe pong timeout (300ms).
+const MIN_PING_TIMEOUT: Duration = Duration::from_millis(300);
+/// Upper bound on adaptive per-probe timeout (650ms => 3 consecutive misses = 1.95s <= 2.0s).
+const MAX_PING_TIMEOUT: Duration = Duration::from_millis(650);
 /// Interval for checking one-way TX-without-RX stalls (purely local atomic reads;
 /// sends zero packets on idle or healthy bidirectional links).
 const TX_STALL_CHECK_INTERVAL: Duration = Duration::from_millis(300);
@@ -369,7 +370,7 @@ impl PeerConnPinger {
         if rtt_us == 0 {
             DEFAULT_PING_TIMEOUT
         } else {
-            Duration::from_micros(rtt_us.saturating_mul(3))
+            Duration::from_micros(rtt_us.saturating_mul(2))
                 .clamp(MIN_PING_TIMEOUT, MAX_PING_TIMEOUT)
         }
     }
@@ -1106,11 +1107,11 @@ mod tests {
 
         assert_eq!(pinger.ping_timeout(), Duration::from_millis(500));
 
-        // 20ms RTT -> 3 * 20ms = 60ms, clamped to 500ms floor.
+        // 20ms RTT -> 2 * 20ms = 40ms, clamped to 300ms floor.
         latency.record_latency(20_000);
-        assert_eq!(pinger.ping_timeout(), Duration::from_millis(500));
+        assert_eq!(pinger.ping_timeout(), Duration::from_millis(300));
 
-        // 300ms intercontinental RTT -> 3 * 300ms = 900ms.
+        // 300ms intercontinental RTT -> 2 * 300ms = 600ms (3 misses = 1.8s <= 2.0s).
         let high_rtt = Arc::new(WindowLatency::new(1));
         high_rtt.record_latency(300_000);
         let pinger_high = PeerConnPinger::new(
@@ -1128,9 +1129,9 @@ mod tests {
             PeerConnLiveness::new(),
             Duration::from_secs(32),
         );
-        assert_eq!(pinger_high.ping_timeout(), Duration::from_millis(900));
+        assert_eq!(pinger_high.ping_timeout(), Duration::from_millis(600));
 
-        // 1000ms satellite RTT -> clamped to 2000ms cap.
+        // 1000ms satellite RTT -> clamped to 650ms cap (3 misses = 1.95s <= 2.0s).
         let sat_rtt = Arc::new(WindowLatency::new(1));
         sat_rtt.record_latency(1_000_000);
         let pinger_sat = PeerConnPinger::new(
@@ -1148,7 +1149,7 @@ mod tests {
             PeerConnLiveness::new(),
             Duration::from_secs(32),
         );
-        assert_eq!(pinger_sat.ping_timeout(), Duration::from_secs(2));
+        assert_eq!(pinger_sat.ping_timeout(), Duration::from_millis(650));
     }
 
     #[cfg(not(target_os = "wasi"))]
@@ -1204,15 +1205,84 @@ mod tests {
             "expected true loaded RTT >= 600ms, got {} us",
             measured_rtt_us
         );
-        assert!(
-            pinger.ping_timeout() >= Duration::from_millis(1800),
-            "expected ping_timeout to adapt upward from loaded RTT, got {:?}",
+        assert_eq!(
+            pinger.ping_timeout(),
+            MAX_PING_TIMEOUT,
+            "expected ping_timeout to adapt upward to MAX_PING_TIMEOUT (650ms) from loaded RTT, got {:?}",
             pinger.ping_timeout()
         );
         assert!(
             pinger.stall_check_interval() >= Duration::from_millis(1200),
             "expected stall_check_interval >= 2 * rtt, got {:?}",
             pinger.stall_check_interval()
+        );
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[tokio::test(start_paused = true)]
+    async fn dead_peer_detection_at_300ms_rtt_completes_within_two_seconds() {
+        let (local_tunnel, remote_tunnel) = create_ring_tunnel_pair();
+        let tunnel = MpscTunnel::new(local_tunnel, None);
+        let (mut remote_stream, _remote_sink) = remote_tunnel.split();
+        let (ctrl_sender, _) = broadcast::channel(16);
+        let ctrl_reply = ctrl_sender.clone();
+        let latency = Arc::new(WindowLatency::new(1));
+        latency.record_latency(300_000);
+
+        // Echo the first ping (seq 0) after 300ms to confirm steady-state 300ms RTT,
+        // then drop all subsequent pings to simulate a dead peer.
+        let remote = tokio::spawn(async move {
+            while let Some(Ok(packet)) = remote_stream.next().await {
+                if packet.peer_manager_header().unwrap().packet_type == PacketType::Ping as u8 {
+                    let payload = packet.payload();
+                    let seq = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+                    if seq == 0 {
+                        let reply = ctrl_reply.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                            let _ = reply.send(packet);
+                        });
+                    }
+                }
+            }
+        });
+
+        let mut pinger = PeerConnPinger::new(
+            PeerConnId::new_v4(),
+            10_501,
+            10_502,
+            TransportKind::Udp,
+            tunnel.get_sink(),
+            ctrl_sender,
+            latency,
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(Throughput::new()),
+            Arc::new(NoopPeerContext::default()),
+            "test".to_owned(),
+            PeerConnLiveness::new(),
+            Duration::from_secs(1),
+        );
+
+        // First ping fires at t=1.0s (echoed at t=1.3s), second ping fires at t=2.0s
+        // and starts the 3 consecutive missed probes (3 * 600ms = 1.8s -> closes at t=3.8s).
+        let started_at = tokio::time::Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(5), pinger.pingpong()).await;
+        remote.abort();
+
+        assert!(
+            result.is_ok(),
+            "dead-peer detection at 300ms RTT timed out (elapsed: {:?})",
+            started_at.elapsed()
+        );
+        // Probe 1 starts at t=2.0s; detection must finish within <= 2.0s of that first miss.
+        let detection_after_failure = started_at
+            .elapsed()
+            .saturating_sub(Duration::from_secs(2));
+        assert!(
+            detection_after_failure <= Duration::from_secs(2),
+            "expected dead-peer detection at 300ms RTT <= 2.0s after first missed probe, got {:?} (total {:?})",
+            detection_after_failure,
+            started_at.elapsed()
         );
     }
 }

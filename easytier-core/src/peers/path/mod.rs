@@ -107,6 +107,7 @@ struct TrackedPath {
     transport_loss: Option<f64>,
     outbound_data_rate: Option<(Instant, f64)>,
     remote_ip: Option<std::net::IpAddr>,
+    listener_cost_hint_ms: u32,
     udp_qos_cooldown_until: Option<Instant>,
     udp_qos_probation: bool,
     udp_qos_strikes: u32,
@@ -125,6 +126,7 @@ impl TrackedPath {
             transport_loss: None,
             outbound_data_rate: None,
             remote_ip: None,
+            listener_cost_hint_ms: 0,
             udp_qos_cooldown_until: None,
             udp_qos_probation: false,
             udp_qos_strikes: 0,
@@ -262,12 +264,19 @@ impl TrackedPath {
             self.transport,
             &model,
             model.route_class,
-        );
+        )
+        .with_listener_cost_hint(i64::from(self.listener_cost_hint_ms));
+        let mut class_costs = EffectiveCost::class_costs(&scoring, state, self.transport, &model);
+        let hint_penalty = f64::from(cost::sanitize_listener_relay_cost_hint_ms(i64::from(
+            self.listener_cost_hint_ms,
+        )));
+        class_costs.latency += hint_penalty;
+        class_costs.bulk += hint_penalty;
         PathEvaluation {
             snapshot,
             state,
             cost,
-            class_costs: EffectiveCost::class_costs(&scoring, state, self.transport, &model),
+            class_costs,
             transport: self.transport,
             transport_loss: self.transport_loss,
         }
@@ -576,6 +585,32 @@ impl PathQualityRegistry {
                 tracked
             });
         self.attach_conn_to_link(conn_id, link);
+    }
+
+    /// Records an untrusted listener relay cost hint (`?cost=<ms>`) for a tracked connection.
+    /// Sanitized to a strictly non-negative additive penalty (`0..=10_000 ms`) that flows
+    /// into both per-connection selection cost and OSPF advertised link cost.
+    pub fn record_conn_listener_cost_hint_ms(&self, conn_id: PeerConnId, raw_hint_ms: i64) {
+        let sanitized = cost::sanitize_listener_relay_cost_hint_ms(raw_hint_ms);
+        let link = {
+            let Some(mut entry) = self.by_conn.get_mut(&conn_id) else {
+                return;
+            };
+            if entry.listener_cost_hint_ms == sanitized {
+                return;
+            }
+            entry.listener_cost_hint_ms = sanitized;
+            entry.link
+        };
+        self.readvertise(link, Instant::now());
+    }
+
+    /// Parses and records an untrusted `?cost=<ms>` listener relay cost hint from a URL.
+    pub fn record_conn_listener_url(&self, conn_id: PeerConnId, url: &url::Url) {
+        let hint_ms = cost::parse_listener_relay_cost_hint_ms(url);
+        if hint_ms > 0 {
+            self.record_conn_listener_cost_hint_ms(conn_id, i64::from(hint_ms));
+        }
     }
 
     /// Associates a remote IP with a tracked connection; if the remote IP changed for
@@ -1555,6 +1590,79 @@ mod tests {
         assert!(
             !after_ip_change.snapshot.qos_throttled,
             "remote IP change must clear stale UDP QoS cooldown"
+        );
+    }
+
+    #[test]
+    fn listener_cost_hint_url_increases_conn_and_advertised_ospf_cost_by_50() {
+        let reg = PathQualityRegistry::default();
+        let t0 = Instant::now();
+        let src: PeerId = 9001;
+        let dst_plain: PeerId = 9002;
+        let dst_hinted: PeerId = 9003;
+        let conn_plain = PeerConnId::new_v4();
+        let conn_hinted = PeerConnId::new_v4();
+
+        reg.register_conn_for_link(conn_plain, src, dst_plain, TransportKind::Tcp);
+        reg.register_conn_for_link(conn_hinted, src, dst_hinted, TransportKind::Tcp);
+
+        let plain_url = url::Url::parse("tcp://203.0.113.10:11010").unwrap();
+        let hinted_url = url::Url::parse("tcp://203.0.113.11:11010?cost=50").unwrap();
+        reg.record_conn_listener_url(conn_plain, &plain_url);
+        reg.record_conn_listener_url(conn_hinted, &hinted_url);
+
+        let eval_plain = reg.record_conn_pong(
+            conn_plain,
+            src,
+            dst_plain,
+            TransportKind::Tcp,
+            t0,
+            20_000,
+            10,
+            10_000,
+            10_000,
+            None,
+        );
+        let eval_hinted = reg.record_conn_pong(
+            conn_hinted,
+            src,
+            dst_hinted,
+            TransportKind::Tcp,
+            t0,
+            20_000,
+            10,
+            10_000,
+            10_000,
+            None,
+        );
+
+        assert!(
+            ((eval_hinted.cost.total - eval_plain.cost.total) - 50.0).abs() < 1e-6,
+            "expected ?cost=50 listener to add +50ms to EffectiveCost: plain={}, hinted={}",
+            eval_plain.cost.total,
+            eval_hinted.cost.total
+        );
+        assert_eq!(
+            eval_hinted.cost.as_ospf_cost_i32() - eval_plain.cost.as_ospf_cost_i32(),
+            50,
+            "expected ?cost=50 listener to add +50 to OSPF cost"
+        );
+        assert_eq!(
+            eval_hinted.cost.as_selection_cost_us() - eval_plain.cost.as_selection_cost_us(),
+            50_000,
+            "expected ?cost=50 listener to add +50_000us to selection cost"
+        );
+        let adv_plain = reg.advertised_link_cost(src, dst_plain).unwrap();
+        let adv_hinted = reg.advertised_link_cost(src, dst_hinted).unwrap();
+        let expected_adv_hinted =
+            LinkMonitor::global().damper_config().quantize(eval_hinted.cost.total);
+        assert_eq!(
+            adv_hinted, expected_adv_hinted,
+            "advertised OSPF link cost should match quantized EffectiveCost with +50ms hint: plain={adv_plain}, hinted={adv_hinted}"
+        );
+        assert!(
+            adv_hinted >= adv_plain + 50,
+            "expected ?cost=50 listener to increase advertised OSPF link cost by at least 50: plain={adv_plain}, hinted={adv_hinted}"
         );
     }
 }

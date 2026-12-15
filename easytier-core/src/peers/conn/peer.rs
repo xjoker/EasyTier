@@ -421,18 +421,37 @@ impl Peer {
             self.peer_node_id,
             transport,
         );
-        if let Some(ip) = conn_info
-            .tunnel
-            .as_ref()
-            .and_then(|t| t.remote_addr.as_ref())
-            .and_then(|u| url::Url::parse(&u.url).ok())
-            .and_then(|u| match u.host() {
+        if let Some(tunnel) = conn_info.tunnel.as_ref() {
+            let remote_url = tunnel
+                .remote_addr
+                .as_ref()
+                .and_then(|u| url::Url::parse(&u.url).ok());
+            if let Some(ip) = remote_url.as_ref().and_then(|u| match u.host() {
                 Some(url::Host::Ipv4(v4)) => Some(std::net::IpAddr::V4(v4)),
                 Some(url::Host::Ipv6(v6)) => Some(std::net::IpAddr::V6(v6)),
                 _ => None,
-            })
-        {
-            PathQualityRegistry::global().record_conn_remote_ip(conn.get_conn_id(), ip);
+            }) {
+                PathQualityRegistry::global().record_conn_remote_ip(conn.get_conn_id(), ip);
+            }
+            let local_url = tunnel
+                .local_addr
+                .as_ref()
+                .and_then(|u| url::Url::parse(&u.url).ok());
+            let remote_hint = remote_url
+                .as_ref()
+                .map(crate::peers::path::cost::parse_listener_relay_cost_hint_ms)
+                .unwrap_or(0);
+            let local_hint = local_url
+                .as_ref()
+                .map(crate::peers::path::cost::parse_listener_relay_cost_hint_ms)
+                .unwrap_or(0);
+            let listener_cost_hint_ms = remote_hint.max(local_hint);
+            if listener_cost_hint_ms > 0 {
+                PathQualityRegistry::global().record_conn_listener_cost_hint_ms(
+                    conn.get_conn_id(),
+                    i64::from(listener_cost_hint_ms),
+                );
+            }
         }
 
         conn.start_recv_loop(self.packet_recv_chan.clone()).await;

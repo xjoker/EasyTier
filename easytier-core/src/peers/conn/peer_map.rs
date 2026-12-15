@@ -560,6 +560,19 @@ impl PeerMap {
             return Some(dst_peer_id);
         }
 
+        let primary_gateway = self.get_gateway_peer_id(dst_peer_id, policy.clone()).await;
+
+        // If the optimal route for this policy is a direct route (and not known-dead),
+        // never override it with ECMP relay candidates (e.g. a 10ms direct route in
+        // LeastCost mode must beat a 56ms LFA relay).
+        if primary_gateway == Some(dst_peer_id)
+            && !self
+                .get_peer_by_id(dst_peer_id)
+                .is_some_and(|peer| !peer.has_live_conns())
+        {
+            return Some(dst_peer_id);
+        }
+
         if flow_key.is_some() {
             let mut candidates = self
                 .list_relay_ecmp_candidates(dst_peer_id, policy.clone())
@@ -580,10 +593,19 @@ impl PeerMap {
                 ) {
                     return Some(selected);
                 }
+                // All ECMP relay candidates are unhealthy/ineligible: fail closed instead of
+                // falling back to a topology gateway that is itself one of the failed relays.
+                if let Some(gw) = primary_gateway
+                    && candidates
+                        .iter()
+                        .any(|cand| cand.peer_id == gw && !cand.is_eligible())
+                {
+                    return None;
+                }
             }
         }
 
-        self.get_gateway_peer_id(dst_peer_id, policy).await
+        primary_gateway
     }
 
     pub async fn list_peers_own_foreign_network(
@@ -1698,5 +1720,161 @@ mod tests {
             present,
             "peer 2 has a live replacement connection so final event state must be Added: {recorded:?}"
         );
+    }
+
+    struct StaticEcmpTestRoute {
+        next_hop: Option<PeerId>,
+        candidates: Vec<crate::peers::path::ecmp::RelayEcmpCandidate>,
+    }
+
+    #[async_trait::async_trait]
+    impl Route for StaticEcmpTestRoute {
+        async fn open(&self, _interface: RouteInterfaceBox) -> Result<u8, ()> {
+            Ok(0)
+        }
+        async fn close(&self) {}
+        async fn get_next_hop(&self, _dst_peer_id: PeerId) -> Option<PeerId> {
+            self.next_hop
+        }
+        async fn get_next_hop_with_policy(
+            &self,
+            _dst_peer_id: PeerId,
+            _policy: NextHopPolicy,
+        ) -> Option<PeerId> {
+            self.next_hop
+        }
+        async fn list_relay_ecmp_candidates(
+            &self,
+            _dst_peer_id: PeerId,
+            _policy: NextHopPolicy,
+        ) -> Vec<crate::peers::path::ecmp::RelayEcmpCandidate> {
+            self.candidates.clone()
+        }
+        async fn list_routes(&self) -> Vec<CoreRoute> {
+            Vec::new()
+        }
+        async fn get_peer_id_by_ipv4(&self, _ipv4: &Ipv4Addr) -> Option<PeerId> {
+            None
+        }
+        async fn get_peer_id_by_ipv6(&self, _ipv6: &Ipv6Addr) -> Option<PeerId> {
+            None
+        }
+        async fn list_proxy_cidrs(&self) -> BTreeSet<cidr::Ipv4Cidr> {
+            BTreeSet::new()
+        }
+        async fn list_proxy_cidrs_v6(&self) -> BTreeSet<cidr::Ipv6Cidr> {
+            BTreeSet::new()
+        }
+        async fn get_peer_info(&self, _peer_id: PeerId) -> Option<RoutePeerInfo> {
+            None
+        }
+        async fn get_peer_info_last_update_time(&self) -> quanta::Instant {
+            quanta::Instant::now()
+        }
+        fn get_peer_groups(&self, _peer_id: PeerId) -> Arc<Vec<String>> {
+            Arc::new(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn ecmp_all_unusable_relays_fail_closed_without_falling_back_to_failed_relay() {
+        const ME: PeerId = 1;
+        const RELAY_A: PeerId = 2;
+        const RELAY_B: PeerId = 3;
+        const DST: PeerId = 5;
+
+        let context: ArcPeerContext = Arc::new(NoopPeerContext::default());
+        let (local_tx, _local_rx) = create_packet_recv_chan();
+        let peers = PeerMap::new(local_tx, context, ME);
+
+        peers
+            .add_route(Arc::new(StaticEcmpTestRoute {
+                next_hop: Some(RELAY_A),
+                candidates: vec![
+                    crate::peers::path::ecmp::RelayEcmpCandidate {
+                        peer_id: RELAY_A,
+                        effective_cost_ms: 25,
+                        allow_relay: true,
+                        unusable: true,
+                    },
+                    crate::peers::path::ecmp::RelayEcmpCandidate {
+                        peer_id: RELAY_B,
+                        effective_cost_ms: 25,
+                        allow_relay: true,
+                        unusable: true,
+                    },
+                ],
+            }))
+            .await;
+
+        let flow_key = FlowKey {
+            src: std::net::SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 40000),
+            dst: std::net::SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 443),
+            protocol: 6,
+        };
+
+        let selected = peers
+            .get_gateway_peer_id_for_flow(DST, NextHopPolicy::LeastCost, Some(flow_key))
+            .await;
+        assert_eq!(
+            selected, None,
+            "when all ECMP relay candidates are unusable, must not fall back to a failed relay"
+        );
+    }
+
+    #[tokio::test]
+    async fn least_cost_direct_route_beats_higher_cost_ecmp_relays_for_keyed_flows() {
+        const ME: PeerId = 1;
+        const RELAY_A: PeerId = 2;
+        const RELAY_B: PeerId = 3;
+        const DST: PeerId = 5;
+
+        let context: ArcPeerContext = Arc::new(NoopPeerContext::default());
+        let (local_tx, _local_rx) = create_packet_recv_chan();
+        let peers = PeerMap::new(local_tx, context, ME);
+
+        // OSPF LeastCost chose the direct route (cost 10 -> next_hop = DST),
+        // while LFA relay ECMP candidates exist at higher cost (56ms, 58ms).
+        peers
+            .add_route(Arc::new(StaticEcmpTestRoute {
+                next_hop: Some(DST),
+                candidates: vec![
+                    crate::peers::path::ecmp::RelayEcmpCandidate {
+                        peer_id: RELAY_A,
+                        effective_cost_ms: 56,
+                        allow_relay: true,
+                        unusable: false,
+                    },
+                    crate::peers::path::ecmp::RelayEcmpCandidate {
+                        peer_id: RELAY_B,
+                        effective_cost_ms: 58,
+                        allow_relay: true,
+                        unusable: false,
+                    },
+                ],
+            }))
+            .await;
+
+        for port in 40_000u16..40_016u16 {
+            let flow_key = FlowKey {
+                src: std::net::SocketAddr::new(
+                    std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                    port,
+                ),
+                dst: std::net::SocketAddr::new(
+                    std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+                    443,
+                ),
+                protocol: 6,
+            };
+            let selected = peers
+                .get_gateway_peer_id_for_flow(DST, NextHopPolicy::LeastCost, Some(flow_key))
+                .await;
+            assert_eq!(
+                selected,
+                Some(DST),
+                "direct route (cost 10) must be selected over ECMP relays (cost 56/58) in LeastCost mode"
+            );
+        }
     }
 }
