@@ -36,6 +36,9 @@ async fn main() -> std::process::ExitCode {
     #[cfg(unix)]
     easytier_core::cat_proxy::set_sighup_installer(spawn_cat_proxy_sighup_handler);
 
+    // Wire a shared in-process zero-TUN bridge across all NetworkInstances in this process.
+    let _bridge = easytier_core::bridge::init_global_bridge();
+
     core::main().await
 }
 

@@ -804,13 +804,14 @@ pub struct PeerManagerCore {
     foreign_network_manager: Arc<ForeignNetworkManager>,
     relay_peer_map: Arc<RelayPeerMap>,
     peer_connection_admission: PeerConnectionAdmission,
-    outbound_packet_router: PeerOutboundPacketRouter,
+    outbound_packet_router: Arc<PeerOutboundPacketRouter>,
     recent_traffic: RecentTrafficTracker,
     peer_session_store: Arc<PeerSessionStore>,
     encryptor: Arc<dyn Encryptor + 'static>,
     data_compress_algo: CompressorAlgo,
     exit_nodes: Arc<RwLock<Vec<IpAddr>>>,
     cat_proxy: Arc<arc_swap::ArcSwapOption<crate::cat_proxy::CatProxyRuntime>>,
+    in_process_bridge: Arc<arc_swap::ArcSwapOption<crate::bridge::InProcessBridge>>,
     acl_filter: Arc<AclFilter>,
     context: Arc<CorePeerContext>,
     runtime_config: CoreRuntimeConfigStore,
@@ -1145,7 +1146,10 @@ impl PeerManagerCore {
         );
         let route = route_algo_inst.route_arc();
         let cat_proxy = Arc::new(arc_swap::ArcSwapOption::empty());
-        let outbound_packet_router = PeerOutboundPacketRouter::new(
+        let in_process_bridge = Arc::new(arc_swap::ArcSwapOption::new(
+            crate::bridge::global_bridge(),
+        ));
+        let outbound_packet_router = Arc::new(PeerOutboundPacketRouter::new(
             my_peer_id,
             context.clone(),
             peers.clone(),
@@ -1157,6 +1161,7 @@ impl PeerManagerCore {
             data_compress_algo,
             exit_nodes.clone(),
             cat_proxy.clone(),
+            in_process_bridge.clone(),
             recent_traffic.clone(),
             traffic_metrics.clone(),
             acl_filter.clone(),
@@ -1165,7 +1170,7 @@ impl PeerManagerCore {
             self_tx_counters.self_tx_bytes.clone(),
             self_tx_counters.compress_tx_bytes_before.clone(),
             self_tx_counters.compress_tx_bytes_after.clone(),
-        );
+        ));
 
         Self {
             my_peer_id,
@@ -1189,6 +1194,7 @@ impl PeerManagerCore {
             data_compress_algo,
             exit_nodes,
             cat_proxy,
+            in_process_bridge,
             acl_filter,
             runtime_config: core_context.runtime_config_store(),
             runtime_config_update: Mutex::new(()),
@@ -1491,6 +1497,7 @@ impl PeerManagerCore {
         if refresh_acl_groups {
             self.route.refresh_acl_groups().await;
         }
+        self.sync_in_process_bridge_routes();
         Ok((published, committed))
     }
 
@@ -1877,6 +1884,44 @@ impl PeerManagerCore {
         self.cat_proxy.load_full()
     }
 
+    pub fn set_in_process_bridge(&self, bridge: Option<Arc<crate::bridge::InProcessBridge>>) {
+        if let Some(prev) = self.in_process_bridge.swap(bridge) {
+            prev.unregister_endpoint(self.context.instance_id());
+        }
+    }
+
+    pub fn in_process_bridge(&self) -> Option<Arc<crate::bridge::InProcessBridge>> {
+        self.in_process_bridge.load_full()
+    }
+
+    fn exposed_proxy_cidrs(&self) -> Vec<cidr::Ipv4Cidr> {
+        self.context
+            .proxy_networks()
+            .into_iter()
+            .filter_map(|p| {
+                let IpAddr::V4(addr) = p.real.address else {
+                    return None;
+                };
+                cidr::Ipv4Cidr::new(addr, p.real.prefix_len).ok()
+            })
+            .collect()
+    }
+
+    fn sync_in_process_bridge_routes(&self) {
+        if let Some(bridge) = self.in_process_bridge.load_full() {
+            let local_cidr = self.context.ipv4().map(|inet| inet.network());
+            let exposed_proxy_cidrs = self.exposed_proxy_cidrs();
+            let flags = self.context.flags();
+            bridge.update_endpoint_routes(
+                self.context.instance_id(),
+                local_cidr,
+                exposed_proxy_cidrs,
+                !flags.disable_kcp_input,
+                !flags.disable_quic_input,
+            );
+        }
+    }
+
     pub fn reload_cat_proxy(
         &self,
     ) -> Option<Result<crate::cat_proxy::ReloadSummary, crate::cat_proxy::yaml::YamlError>> {
@@ -1930,7 +1975,9 @@ impl PeerManagerCore {
     /// keeping this peer's route lookup and packet identity independent.
     pub(super) fn inherit_exit_nodes(&mut self, network: &Self) {
         self.exit_nodes = network.exit_nodes.clone();
-        self.outbound_packet_router.exit_nodes = self.exit_nodes.clone();
+        Arc::get_mut(&mut self.outbound_packet_router)
+            .expect("inherit_exit_nodes requires unique outbound_packet_router")
+            .exit_nodes = self.exit_nodes.clone();
     }
 
     fn reload_acl(&self, acl: Option<&crate::proto::acl::Acl>) {
@@ -1944,6 +1991,9 @@ impl PeerManagerCore {
     }
 
     pub(crate) async fn stop(&self) {
+        if let Some(bridge) = self.in_process_bridge.load_full() {
+            bridge.unregister_endpoint(self.context.instance_id());
+        }
         let mut tasks = {
             let mut task_slot = self.tasks.lock().await;
             std::mem::replace(&mut *task_slot, JoinSet::new())
@@ -2015,9 +2065,51 @@ impl PeerManagerCore {
             self.counters.self_tx_bytes.clone(),
             self.counters.compress_tx_bytes_before.clone(),
             self.counters.compress_tx_bytes_after.clone(),
+            self.in_process_bridge.clone(),
         );
 
         self.tasks.lock().await.spawn(router.run());
+    }
+
+    async fn start_in_process_bridge(&self) {
+        let Some(bridge) = self.in_process_bridge.load_full() else {
+            return;
+        };
+        let (inject_tx, mut inject_rx) =
+            tokio::sync::mpsc::channel(crate::bridge::DEFAULT_BRIDGE_CHANNEL_CAPACITY);
+        let local_cidr = self.context.ipv4().map(|inet| inet.network());
+        let exposed_proxy_cidrs = self.exposed_proxy_cidrs();
+        let flags = self.context.flags();
+        bridge.register_endpoint(crate::bridge::BridgeEndpoint {
+            network_name: self.network_name.clone(),
+            instance_id: self.context.instance_id(),
+            local_cidr,
+            exposed_proxy_cidrs,
+            inject_tx,
+            kcp_enabled: !flags.disable_kcp_input,
+            quic_enabled: !flags.disable_quic_input,
+        });
+
+        let outbound_router = self.outbound_packet_router.clone();
+        let bridge_network_name = self.network_name.clone();
+        self.tasks.lock().await.spawn(async move {
+            while let Some(packet) = inject_rx.recv().await {
+                let Some(meta) = crate::bridge::parse_ipv4_meta(packet.payload()) else {
+                    continue;
+                };
+                if let Err(e) = outbound_router
+                    .send_msg_by_ip_from_bridge(packet, IpAddr::V4(meta.dst_ip))
+                    .await
+                {
+                    tracing::debug!(
+                        dst_network = %bridge_network_name,
+                        dst_ip = %meta.dst_ip,
+                        ?e,
+                        "failed to route packet received from in-process bridge"
+                    );
+                }
+            }
+        });
     }
 
     pub(crate) async fn run(&self) -> Result<(), Error> {
@@ -2036,6 +2128,7 @@ impl PeerManagerCore {
         self.peer_rpc_mgr.run();
 
         self.start_peer_recv().await;
+        self.start_in_process_bridge().await;
         PeerMaintenanceTasks::new(
             self.peers.clone(),
             self.relay_peer_map.clone(),
@@ -2779,6 +2872,7 @@ pub(crate) struct PeerOutboundPacketRouter {
     data_compress_algo: CompressorAlgo,
     exit_nodes: Arc<RwLock<Vec<IpAddr>>>,
     cat_proxy: Arc<arc_swap::ArcSwapOption<crate::cat_proxy::CatProxyRuntime>>,
+    in_process_bridge: Arc<arc_swap::ArcSwapOption<crate::bridge::InProcessBridge>>,
     exit_flow_bindings: parking_lot::Mutex<ExitFlowBindings>,
     recent_traffic: RecentTrafficTracker,
     traffic_metrics: Arc<TrafficMetricRecorder>,
@@ -2801,6 +2895,7 @@ impl PeerOutboundPacketRouter {
         data_compress_algo: CompressorAlgo,
         exit_nodes: Arc<RwLock<Vec<IpAddr>>>,
         cat_proxy: Arc<arc_swap::ArcSwapOption<crate::cat_proxy::CatProxyRuntime>>,
+        in_process_bridge: Arc<arc_swap::ArcSwapOption<crate::bridge::InProcessBridge>>,
         recent_traffic: RecentTrafficTracker,
         traffic_metrics: Arc<TrafficMetricRecorder>,
         acl_filter: Arc<AclFilter>,
@@ -2824,6 +2919,7 @@ impl PeerOutboundPacketRouter {
             data_compress_algo,
             exit_nodes,
             cat_proxy,
+            in_process_bridge,
             exit_flow_bindings: parking_lot::Mutex::new(ExitFlowBindings::default()),
             recent_traffic,
             traffic_metrics,
@@ -2937,21 +3033,41 @@ impl PeerOutboundPacketRouter {
     }
 
     pub async fn check_allow_kcp_to_dst(&self, dst_ip: &IpAddr) -> bool {
-        self.check_allow_wrapped_proxy_to_dst(
-            dst_ip,
-            |feature_flag| feature_flag.kcp_input,
-            |feature_flag| feature_flag.no_relay_kcp,
-        )
-        .await
+        if self
+            .check_allow_wrapped_proxy_to_dst(
+                dst_ip,
+                |feature_flag| feature_flag.kcp_input,
+                |feature_flag| feature_flag.no_relay_kcp,
+            )
+            .await
+        {
+            return true;
+        }
+        if let IpAddr::V4(v4) = dst_ip
+            && let Some(bridge) = self.in_process_bridge.load_full()
+        {
+            return bridge.check_allow_kcp_to_dst(&self.context.network_name(), *v4);
+        }
+        false
     }
 
     pub async fn check_allow_quic_to_dst(&self, dst_ip: &IpAddr) -> bool {
-        self.check_allow_wrapped_proxy_to_dst(
-            dst_ip,
-            |feature_flag| feature_flag.quic_input,
-            |feature_flag| feature_flag.no_relay_quic,
-        )
-        .await
+        if self
+            .check_allow_wrapped_proxy_to_dst(
+                dst_ip,
+                |feature_flag| feature_flag.quic_input,
+                |feature_flag| feature_flag.no_relay_quic,
+            )
+            .await
+        {
+            return true;
+        }
+        if let IpAddr::V4(v4) = dst_ip
+            && let Some(bridge) = self.in_process_bridge.load_full()
+        {
+            return bridge.check_allow_quic_to_dst(&self.context.network_name(), *v4);
+        }
+        false
     }
 
     pub async fn send_msg_for_proxy(
@@ -3284,9 +3400,28 @@ impl PeerOutboundPacketRouter {
 
     pub async fn send_msg_by_ip(
         &self,
+        msg: ZCPacket,
+        ip_addr: IpAddr,
+        not_send_to_self: bool,
+    ) -> Result<(), Error> {
+        self.send_msg_by_ip_inner(msg, ip_addr, not_send_to_self, false)
+            .await
+    }
+
+    pub async fn send_msg_by_ip_from_bridge(
+        &self,
+        msg: ZCPacket,
+        ip_addr: IpAddr,
+    ) -> Result<(), Error> {
+        self.send_msg_by_ip_inner(msg, ip_addr, true, true).await
+    }
+
+    async fn send_msg_by_ip_inner(
+        &self,
         mut msg: ZCPacket,
         mut ip_addr: IpAddr,
         not_send_to_self: bool,
+        from_bridge: bool,
     ) -> Result<(), Error> {
         tracing::trace!(
             "do send_msg in peer manager, msg: {:?}, ip_addr: {}",
@@ -3340,6 +3475,29 @@ impl PeerOutboundPacketRouter {
                     .await
             }
         };
+
+        if !from_bridge
+            && (dst_peers.is_empty()
+                || (dst_peers.len() == 1
+                    && dst_peers[0] == self.my_peer_id
+                    && !self.context.is_ip_local_virtual_ip(&ip_addr)))
+            && let Some(bridge) = self.in_process_bridge.load_full()
+        {
+            match bridge.try_forward_ipv4(&self.context.network_name(), msg) {
+                Ok(outcome) => {
+                    tracing::trace!(
+                        src_network = %self.context.network_name(),
+                        dst_ip = %ip_addr,
+                        ?outcome,
+                        "routed outbound packet via in-process bridge"
+                    );
+                    return Ok(());
+                }
+                Err(returned) => {
+                    msg = returned;
+                }
+            }
+        }
 
         if dst_peers.is_empty() {
             tracing::info!("no peer id for ip: {}", ip_addr);
@@ -3471,6 +3629,8 @@ pub(crate) struct PeerPacketRouter {
     is_credential_node: bool,
     traffic_metrics: Arc<TrafficMetricRecorder>,
     stats_mgr: Arc<StatsManager>,
+    network_name: String,
+    in_process_bridge: Arc<arc_swap::ArcSwapOption<crate::bridge::InProcessBridge>>,
     counters: PeerPacketRouterCounters,
     revocation_gossip: crate::security::RevocationGossipState,
 }
@@ -3500,8 +3660,9 @@ impl PeerPacketRouter {
         self_tx_bytes: CounterHandle,
         compress_tx_bytes_before: CounterHandle,
         compress_tx_bytes_after: CounterHandle,
+        in_process_bridge: Arc<arc_swap::ArcSwapOption<crate::bridge::InProcessBridge>>,
     ) -> Self {
-        let label_set = LabelSet::new().with_label_type(LabelType::NetworkName(network_name));
+        let label_set = LabelSet::new().with_label_type(LabelType::NetworkName(network_name.clone()));
         Self {
             packet_recv,
             my_peer_id,
@@ -3520,6 +3681,8 @@ impl PeerPacketRouter {
             is_credential_node,
             traffic_metrics,
             stats_mgr: stats_mgr.clone(),
+            network_name,
+            in_process_bridge,
             counters: PeerPacketRouterCounters {
                 self_tx_packets,
                 self_tx_bytes,
@@ -3829,6 +3992,24 @@ impl PeerPacketRouter {
             self.route.as_ref(),
         ) {
             return;
+        }
+
+        if packet_type == PacketType::Data as u8
+            && let Some(bridge) = self.in_process_bridge.load_full()
+        {
+            match bridge.try_forward_ipv4(&self.network_name, ret) {
+                Ok(outcome) => {
+                    tracing::trace!(
+                        src_network = %self.network_name,
+                        ?outcome,
+                        "handled inbound data packet via in-process bridge"
+                    );
+                    return;
+                }
+                Err(returned) => {
+                    ret = returned;
+                }
+            }
         }
 
         tracing::trace!(?ret, "try_process_packet_from_peer");
@@ -6366,6 +6547,7 @@ rules:
             core.counters.self_tx_bytes.clone(),
             core.counters.compress_tx_bytes_before.clone(),
             core.counters.compress_tx_bytes_after.clone(),
+            core.in_process_bridge.clone(),
         );
 
         let peer_ingress = PeerPacketIngress::Peer {

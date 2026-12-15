@@ -215,6 +215,16 @@ pub trait ConfigLoader: Send + Sync {
         None
     }
 
+    fn get_bridge_config(&self) -> Option<crate::bridge::BridgeConfig> {
+        None
+    }
+    fn set_bridge_config(&self, _config: Option<crate::bridge::BridgeConfig>) {}
+
+    fn get_bridge_acl(&self) -> Vec<crate::bridge::BridgeAclRuleConfig> {
+        Vec::new()
+    }
+    fn set_bridge_acl(&self, _rules: Vec<crate::bridge::BridgeAclRuleConfig>) {}
+
     fn get_network_config_source(&self) -> ConfigSource {
         ConfigSource::User
     }
@@ -842,6 +852,10 @@ struct Config {
     discovery: Option<DiscoveryConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     security: Option<super::SecurityConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bridge: Option<crate::bridge::BridgeConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    bridge_acl: Vec<crate::bridge::BridgeAclRuleConfig>,
 }
 
 #[cfg(feature = "rich-config-errors")]
@@ -905,6 +919,14 @@ impl TomlConfig {
 
     pub fn cat_proxy_config(&self) -> Option<String> {
         self.config.lock().unwrap().cat_proxy_config.clone()
+    }
+
+    pub fn bridge_config(&self) -> Option<crate::bridge::BridgeConfig> {
+        self.config.lock().unwrap().bridge.clone()
+    }
+
+    pub fn bridge_acl(&self) -> Vec<crate::bridge::BridgeAclRuleConfig> {
+        self.config.lock().unwrap().bridge_acl.clone()
     }
 
     fn normalize_config_source(config: &mut Config) {
@@ -1061,6 +1083,8 @@ impl TomlConfig {
             .transpose()
             .context("failed to normalize [secure_mode] config")?;
         let has_network_identity = config.network_identity.is_some();
+
+        crate::bridge::apply_global_bridge_config(config.bridge.as_ref(), &config.bridge_acl);
 
         let config = TomlConfig {
             config: Arc::new(Mutex::new(config)),
@@ -1534,6 +1558,22 @@ impl ConfigLoader for TomlConfig {
 
     fn get_discovery(&self) -> Option<DiscoveryConfig> {
         self.config.lock().unwrap().discovery.clone()
+    }
+
+    fn get_bridge_config(&self) -> Option<crate::bridge::BridgeConfig> {
+        self.config.lock().unwrap().bridge.clone()
+    }
+
+    fn set_bridge_config(&self, config: Option<crate::bridge::BridgeConfig>) {
+        self.config.lock().unwrap().bridge = config;
+    }
+
+    fn get_bridge_acl(&self) -> Vec<crate::bridge::BridgeAclRuleConfig> {
+        self.config.lock().unwrap().bridge_acl.clone()
+    }
+
+    fn set_bridge_acl(&self, rules: Vec<crate::bridge::BridgeAclRuleConfig>) {
+        self.config.lock().unwrap().bridge_acl = rules;
     }
 
     fn get_network_config_source(&self) -> ConfigSource {
