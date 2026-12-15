@@ -54,6 +54,9 @@ CASES=(
     "FastFailover:FastFailover_pass.cfg:pass"
     "FastFailover:FastFailover_neg_spurious_flap.cfg:fail:NoSpuriousFlapOnSingleMiss"
     "FastFailover:FastFailover_neg_no_switch.cfg:fail:ActiveRouteValid"
+    "MultiRelayEcmp:MultiRelayEcmp_pass.cfg:pass"
+    "MultiRelayEcmp:MultiRelayEcmp_neg_unusable.cfg:fail:NeverSelectsUnusable"
+    "MultiRelayEcmp:MultiRelayEcmp_neg_slow_band.cfg:fail:RespectsLatencyBand"
 )
 
 PASS_COUNT=0

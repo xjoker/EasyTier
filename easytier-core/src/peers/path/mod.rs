@@ -1,6 +1,7 @@
 //! Path quality, `NodeZone` cross-zone hard gate, `PathFsm`, and `EffectiveCost` scoring.
 
 pub mod cost;
+pub mod ecmp;
 pub mod fsm;
 pub mod link_monitor;
 pub mod quality;
