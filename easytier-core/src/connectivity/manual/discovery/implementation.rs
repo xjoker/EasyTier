@@ -403,8 +403,14 @@ pub(crate) fn resolve_http_endpoint(
 }
 
 fn choose_weighted<T>(options: &[(T, u64)]) -> Option<&T> {
-    let total_weight = options.iter().map(|(_, weight)| *weight).sum();
+    if options.is_empty() {
+        return None;
+    }
+    let total_weight: u64 = options.iter().map(|(_, weight)| *weight).sum();
     let mut rng = rand::thread_rng();
+    if total_weight == 0 {
+        return options.choose(&mut rng).map(|(item, _)| item);
+    }
     let selected = rng.gen_range(0..total_weight);
     let mut accumulated = 0;
 
@@ -440,22 +446,43 @@ pub(crate) async fn resolve_txt_endpoint(
         })
 }
 
-fn srv_record_url(protocol: &str, record: DnsSrvRecord) -> anyhow::Result<(Url, u64)> {
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct SrvCandidate {
+    pub(super) url: Url,
+    pub(super) priority: u16,
+    pub(super) weight: u16,
+}
+
+fn srv_record_url(protocol: &str, record: DnsSrvRecord) -> anyhow::Result<SrvCandidate> {
     if record.port == 0 {
         anyhow::bail!("SRV port must be non-zero");
     }
     let url = format!("{protocol}://{}:{}", record.target, record.port);
-    // Preserve the existing EasyTier selection rule, which treats SRV priority
-    // as the candidate weight.
-    Ok((Url::parse(&url)?, u64::from(record.priority)))
+    Ok(SrvCandidate {
+        url: Url::parse(&url)?,
+        priority: record.priority,
+        weight: record.weight,
+    })
 }
 
-pub(super) fn deduplicate_srv_candidates(candidates: Vec<(Url, u64)>) -> Vec<(Url, u64)> {
+pub(super) fn deduplicate_srv_candidates(candidates: Vec<SrvCandidate>) -> Vec<SrvCandidate> {
     candidates
         .into_iter()
         .collect::<HashSet<_>>()
         .into_iter()
         .collect()
+}
+
+fn choose_srv_candidate(candidates: &[SrvCandidate]) -> Option<&Url> {
+    // RFC 2782: select from the lowest-priority group first, then weight by
+    // `weight` with a uniform fallback when all weights in the group are zero.
+    let min_priority = candidates.iter().map(|c| c.priority).min()?;
+    let lowest_priority_group: Vec<(&Url, u64)> = candidates
+        .iter()
+        .filter(|c| c.priority == min_priority)
+        .map(|c| (&c.url, u64::from(c.weight)))
+        .collect();
+    choose_weighted(&lowest_priority_group).copied()
 }
 
 pub(crate) async fn resolve_srv_endpoint(
@@ -497,7 +524,7 @@ pub(crate) async fn resolve_srv_endpoint(
     }
     let candidates = deduplicate_srv_candidates(candidates);
 
-    choose_weighted(&candidates)
+    choose_srv_candidate(&candidates)
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("failed to choose an SRV endpoint for {domain_name}"))
 }
@@ -1239,16 +1266,114 @@ mod tests {
     }
 
     #[test]
-    fn srv_discovery_deduplicates_url_and_priority() {
+    fn srv_discovery_deduplicates_url_priority_and_weight() {
         let endpoint: Url = "tcp://peer.example.com:11010".parse().unwrap();
         let candidates = deduplicate_srv_candidates(vec![
-            (endpoint.clone(), 10),
-            (endpoint.clone(), 10),
-            (endpoint.clone(), 20),
+            SrvCandidate {
+                url: endpoint.clone(),
+                priority: 10,
+                weight: 5,
+            },
+            SrvCandidate {
+                url: endpoint.clone(),
+                priority: 10,
+                weight: 5,
+            },
+            SrvCandidate {
+                url: endpoint.clone(),
+                priority: 20,
+                weight: 5,
+            },
         ]);
 
         assert_eq!(candidates.len(), 2);
-        assert!(candidates.contains(&(endpoint.clone(), 10)));
-        assert!(candidates.contains(&(endpoint, 20)));
+        assert!(candidates.contains(&SrvCandidate {
+            url: endpoint.clone(),
+            priority: 10,
+            weight: 5,
+        }));
+        assert!(candidates.contains(&SrvCandidate {
+            url: endpoint,
+            priority: 20,
+            weight: 5,
+        }));
+    }
+
+    #[tokio::test]
+    async fn srv_discovery_handles_zero_priority_with_positive_weight() {
+        let resolver = TestResolver {
+            txt: String::new(),
+            srv: vec![
+                DnsSrvRecord {
+                    priority: 0,
+                    weight: 10,
+                    port: 11010,
+                    target: "primary.example.com.".to_owned(),
+                },
+                DnsSrvRecord {
+                    priority: 10,
+                    weight: 100,
+                    port: 11011,
+                    target: "backup.example.com.".to_owned(),
+                },
+            ],
+            queries: Mutex::new(Vec::new()),
+        };
+
+        for _ in 0..16 {
+            let endpoint = resolve_srv_endpoint(
+                &resolver,
+                "discovery.example",
+                &["tcp".to_owned()],
+                SocketContext::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(endpoint.as_str(), "tcp://primary.example.com.:11010");
+        }
+    }
+
+    #[tokio::test]
+    async fn srv_discovery_handles_zero_priority_and_zero_weight_without_panic() {
+        let resolver = TestResolver {
+            txt: String::new(),
+            srv: vec![
+                DnsSrvRecord {
+                    priority: 0,
+                    weight: 0,
+                    port: 11010,
+                    target: "a.example.com.".to_owned(),
+                },
+                DnsSrvRecord {
+                    priority: 0,
+                    weight: 0,
+                    port: 11011,
+                    target: "b.example.com.".to_owned(),
+                },
+                DnsSrvRecord {
+                    priority: 5,
+                    weight: 50,
+                    port: 11012,
+                    target: "backup.example.com.".to_owned(),
+                },
+            ],
+            queries: Mutex::new(Vec::new()),
+        };
+
+        for _ in 0..16 {
+            let endpoint = resolve_srv_endpoint(
+                &resolver,
+                "discovery.example",
+                &["tcp".to_owned()],
+                SocketContext::default(),
+            )
+            .await
+            .unwrap();
+            assert!(
+                endpoint.as_str() == "tcp://a.example.com.:11010"
+                    || endpoint.as_str() == "tcp://b.example.com.:11011",
+                "unexpected endpoint: {endpoint}"
+            );
+        }
     }
 }

@@ -307,6 +307,20 @@ fn native_reuse_addr(bind_options: &TcpBindOptions) -> bool {
         .unwrap_or_else(native_reuse_addr_default)
 }
 
+fn normalize_tcp_listen_bind_options(purpose: TcpListenPurpose, bind_options: &mut TcpBindOptions) {
+    if bind_options.bind_device.is_none()
+        && matches!(
+            purpose,
+            TcpListenPurpose::PortLease | TcpListenPurpose::PortForward
+        )
+    {
+        // Port forwards follow the bind IP across interface recreation when no
+        // explicit bind_device isolation was configured. An implicit device
+        // binding would retain the deleted interface's index.
+        bind_options.bind_device = Some(String::new());
+    }
+}
+
 pub(crate) async fn bind_tcp_listener(
     options: TcpListenOptions,
 ) -> Result<RuntimeTcpListener, TunnelError> {
@@ -315,9 +329,7 @@ pub(crate) async fn bind_tcp_listener(
     let addr = bind_options.local_addr.ok_or_else(|| {
         TunnelError::InvalidAddr("tcp listener requires a local bind address".to_owned())
     })?;
-    if bind_options.bind_device.is_none() && purpose == TcpListenPurpose::PortLease {
-        bind_options.bind_device = Some(String::new());
-    }
+    normalize_tcp_listen_bind_options(purpose, &mut bind_options);
     let listener = create_tcp_socket(addr, &bind_options).await?.listen(1024)?;
     Ok(RuntimeTcpListener {
         listener,
@@ -374,6 +386,41 @@ mod tests {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     use super::*;
+
+    #[test]
+    fn port_forward_tcp_listen_preserves_explicit_bind_device_and_disables_implicit_auto() {
+        let mut implicit = TcpListenOptions::port_forward("127.0.0.1:0".parse().unwrap()).bind;
+        normalize_tcp_listen_bind_options(TcpListenPurpose::PortForward, &mut implicit);
+        assert!(matches!(
+            bind_dev_from_options(&implicit, false),
+            BindDev::Disabled
+        ));
+
+        let mut explicit = TcpListenOptions::port_forward("127.0.0.1:0".parse().unwrap())
+            .bind
+            .with_bind_device(Some("eth0".to_owned()));
+        normalize_tcp_listen_bind_options(TcpListenPurpose::PortForward, &mut explicit);
+        match bind_dev_from_options(&explicit, false) {
+            BindDev::Custom(dev) => assert_eq!(dev, "eth0"),
+            other => panic!("expected BindDev::Custom(\"eth0\"), got {other:?}"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn port_forward_listener_honors_device_binding(
+        #[values(None, Some("lo"), Some(""))] device: Option<&str>,
+    ) {
+        let mut options = TcpListenOptions::port_forward("127.0.0.1:0".parse().unwrap());
+        options.bind.bind_device = device.map(str::to_owned);
+        let listener = bind_tcp_listener(options).await.unwrap();
+        let bound = SockRef::from(&listener.listener).device().unwrap();
+        assert_eq!(
+            bound.as_deref(),
+            device.filter(|name| !name.is_empty()).map(str::as_bytes)
+        );
+    }
 
     #[tokio::test]
     async fn runtime_tcp_owned_split_preserves_full_duplex_and_shutdown() {

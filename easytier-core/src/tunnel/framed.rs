@@ -9,8 +9,8 @@ use std::{
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures::{Sink, Stream};
 use pin_project_lite::pin_project;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio_util::io::poll_write_buf;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_util::io::{poll_read_buf, poll_write_buf};
 use zerocopy::FromBytes as _;
 
 use crate::{
@@ -21,6 +21,9 @@ use crate::{
 };
 
 pub const TCP_MTU_BYTES: usize = 2000;
+const SMALL_READ_SIZE: usize = 512;
+const HOT_SLAB_CAPACITY: usize = 4 * 1024;
+const BURST_RECLAIM_THRESHOLD: usize = 16 * 1024;
 
 pub fn reserve_buf(buf: &mut BytesMut, min_size: usize, max_size: usize) {
     if buf.capacity() < min_size {
@@ -34,6 +37,7 @@ pin_project! {
         reader: R,
         buf: BytesMut,
         max_packet_size: usize,
+        burst_allocated: bool,
         _associate_data: Option<Box<dyn Any + Send + 'static>>,
         error: Option<TunnelError>,
     }
@@ -51,8 +55,9 @@ impl<R> FramedReader<R> {
     ) -> Self {
         Self {
             reader,
-            buf: BytesMut::with_capacity(max_packet_size),
+            buf: BytesMut::new(),
             max_packet_size,
+            burst_allocated: false,
             _associate_data: associate_data,
             error: None,
         }
@@ -110,21 +115,44 @@ where
                 return Poll::Ready(Some(packet));
             }
 
-            reserve_buf(this.buf, *this.max_packet_size, *this.max_packet_size * 2);
+            // A complete header here has already passed extract_one_packet's
+            // length checks. Start small on idle streams, retain a 4 KiB hot
+            // slab on active MTU streams to avoid per-packet malloc/free, and
+            // reclaim >16 KiB RPC burst allocations once drained.
+            let needed = TCPTunnelHeader::ref_from_prefix(this.buf.as_ref())
+                .map_or(SMALL_READ_SIZE, |header| {
+                    TCP_TUNNEL_HEADER_SIZE + header.len.get() as usize
+                });
+            if this.buf.capacity() < needed {
+                let target = if needed > SMALL_READ_SIZE {
+                    needed.saturating_mul(2).max(HOT_SLAB_CAPACITY)
+                } else {
+                    SMALL_READ_SIZE
+                };
+                this.buf.reserve(target - this.buf.len());
+                if target > BURST_RECLAIM_THRESHOLD || this.buf.capacity() > BURST_RECLAIM_THRESHOLD
+                {
+                    *this.burst_allocated = true;
+                }
+            }
 
-            let cap = this.buf.capacity() - this.buf.len();
-            let buf = this.buf.chunk_mut().as_mut_ptr();
-            let buf = unsafe { std::slice::from_raw_parts_mut(buf, cap) };
-            let mut buf = ReadBuf::new(buf);
-
-            let ret = ready!(this.reader.as_mut().poll_read(cx, &mut buf));
-            let len = buf.filled().len();
-            unsafe { this.buf.advance_mut(len) };
-
-            match ret {
-                Ok(_) if len == 0 => return Poll::Ready(None),
-                Ok(_) => {}
-                Err(error) => return Poll::Ready(Some(Err(TunnelError::IOError(error)))),
+            match poll_read_buf(this.reader.as_mut(), cx, this.buf) {
+                Poll::Pending => {
+                    // A split tail can pin a much larger backing allocation;
+                    // reclaim >16 KiB burst slabs back to the 4 KiB hot slab.
+                    if this.buf.is_empty()
+                        && (*this.burst_allocated || this.buf.capacity() > BURST_RECLAIM_THRESHOLD)
+                    {
+                        *this.buf = BytesMut::with_capacity(HOT_SLAB_CAPACITY);
+                        *this.burst_allocated = false;
+                    }
+                    return Poll::Pending;
+                }
+                Poll::Ready(Ok(0)) => return Poll::Ready(None),
+                Poll::Ready(Ok(_)) => {}
+                Poll::Ready(Err(error)) => {
+                    return Poll::Ready(Some(Err(TunnelError::IOError(error))));
+                }
             }
         }
     }
@@ -343,7 +371,68 @@ where
 
 #[cfg(test)]
 mod tests {
+    use futures::{FutureExt, StreamExt};
+    use tokio::io::AsyncWriteExt;
+
     use super::*;
+
+    #[tokio::test]
+    async fn framed_reader_starts_empty_and_retains_hot_slab_on_active_mtu_stream() {
+        let (mut tx, rx) = tokio::io::duplex(8192);
+        let mut reader = FramedReader::new(rx, TCP_MTU_BYTES);
+        assert_eq!(reader.buf.capacity(), 0);
+
+        let mtu_body_len = 1400usize;
+        let header = (mtu_body_len as u32).to_le_bytes();
+        tx.write_all(&header[..2]).await.unwrap();
+        assert!(reader.next().now_or_never().is_none());
+        assert!(reader.buf.capacity() <= SMALL_READ_SIZE);
+
+        tx.write_all(&header[2..]).await.unwrap();
+        tx.write_all(&[0; 1399]).await.unwrap();
+        assert!(reader.next().now_or_never().is_none());
+        tx.write_all(&[42]).await.unwrap();
+
+        let first = reader.next().await.unwrap().unwrap();
+        assert_eq!(first.payload().last(), Some(&42));
+        // Poll until pending after draining; the 4 KiB hot slab stays retained.
+        assert!(reader.next().now_or_never().is_none());
+        assert!(reader.buf.capacity() > 0);
+        assert!(reader.buf.capacity() <= BURST_RECLAIM_THRESHOLD);
+        assert!(!reader.burst_allocated);
+    }
+
+    #[tokio::test]
+    async fn framed_reader_reclaims_burst_allocation_above_threshold_to_hot_slab() {
+        let max_packet_size = 64 * 1024;
+        let burst_body_len = 20 * 1024;
+        let (mut tx, rx) = tokio::io::duplex(64 * 1024);
+        let mut reader = FramedReader::new(rx, max_packet_size);
+
+        tx.write_u32_le(burst_body_len as u32).await.unwrap();
+        tx.write_all(&vec![7u8; burst_body_len]).await.unwrap();
+
+        let burst = reader.next().await.unwrap().unwrap();
+        assert_eq!(burst.payload().last(), Some(&7));
+        assert!(reader.burst_allocated);
+
+        // Once drained and idle (Poll::Pending), the >16 KiB burst slab is
+        // reclaimed down to the 4 KiB hot slab.
+        assert!(reader.next().now_or_never().is_none());
+        assert!(!reader.burst_allocated);
+        assert_eq!(reader.buf.capacity(), HOT_SLAB_CAPACITY);
+    }
+
+    #[tokio::test]
+    async fn oversized_frame_fails_before_growing_buffer() {
+        let mut reader = FramedReader::new(&b"\xff\xff\xff\xff"[..], TCP_MTU_BYTES);
+        assert!(matches!(
+            reader.next().await,
+            Some(Err(TunnelError::InvalidPacket(_)))
+        ));
+        assert!(reader.buf.capacity() <= SMALL_READ_SIZE);
+        assert!(reader.next().await.is_none());
+    }
 
     #[test]
     fn framed_reader_rejects_short_peer_manager_body() {
