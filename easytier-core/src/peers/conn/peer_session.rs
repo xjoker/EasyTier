@@ -95,6 +95,11 @@ impl PendingSession {
         protected: bool,
         pubkey: &[u8; 32],
     ) -> anyhow::Result<()> {
+        if active.is_valid() && protected && !self.protected {
+            return Err(anyhow!(
+                "peer session requires an upgraded handshake"
+            ));
+        }
         if active.is_valid() && active.is_pqc() && !self.is_pqc() {
             return Err(anyhow!(
                 "rejecting classical handshake against existing PQC session"
@@ -1985,5 +1990,68 @@ mod tests {
                 .is_err(),
             "initiator classical Sync against existing PQC session must be rejected"
         );
+    }
+
+    #[test]
+    fn unprotected_connection_session_cannot_downgrade_protected_connection_session() {
+        let store = PeerSessionStore::new();
+        let key = SessionKey::new("mesh".into(), 20);
+        let pubkey = [0x55u8; 32];
+
+        // 1. Admit a protected connection-only session for `pubkey`.
+        let protected_session = admit_private(&store, &key, pubkey, [0x11u8; 32]);
+        assert!(protected_session.is_valid());
+
+        // 2. Attempt to replace it with an unprotected connection-only session
+        //    carrying a DIFFERENT root key for the same pubkey.
+        let mut downgrade_conn = store
+            .prepare_initiator(
+                store.begin().unwrap(),
+                key.clone(),
+                PeerSessionAction::Create,
+                2,
+                Some([0x22u8; 32]),
+                0,
+                "aes-gcm".into(),
+                "aes-gcm".into(),
+                pubkey,
+                false,
+            )
+            .unwrap();
+        store.reserve(&mut downgrade_conn).unwrap();
+        let err = store.connection_only(downgrade_conn, pubkey).unwrap_err();
+        assert!(
+            err.to_string().contains("upgraded handshake"),
+            "expected downgrade rejection, got: {err}"
+        );
+        // Existing protected connection session must remain valid and intact.
+        assert!(protected_session.is_valid());
+
+        // 3. Also verify an unprotected commit with a different root key for the same pubkey
+        //    cannot downgrade/invalidate the active protected connection session.
+        let mut downgrade_commit = store
+            .prepare_initiator(
+                store.begin().unwrap(),
+                key.clone(),
+                PeerSessionAction::Create,
+                2,
+                Some([0x33u8; 32]),
+                0,
+                "aes-gcm".into(),
+                "aes-gcm".into(),
+                pubkey,
+                false,
+            )
+            .unwrap();
+        store.reserve(&mut downgrade_commit).unwrap();
+        let err = store
+            .commit(downgrade_commit, pubkey, || Ok(None))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("upgraded handshake"),
+            "expected commit downgrade rejection, got: {err}"
+        );
+        assert!(protected_session.is_valid());
+        assert!(store.get(&key).is_none());
     }
 }

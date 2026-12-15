@@ -25,7 +25,6 @@ use crate::{
 };
 
 const ORDINARY_QUEUE_CAPACITY: usize = 32;
-const CONTROL_QUEUE_CAPACITY: usize = 32;
 pub(crate) const NETWORK_QUEUE_SLOTS: usize = 480;
 pub(crate) const MAX_PER_CONN_NETWORK_SLOTS: usize = 128;
 const CONTROL_DEFICIT_QUANTUM: u8 = 4;
@@ -115,23 +114,14 @@ impl MpscTunnelSender {
                 },
             ));
         }
-        if let Some(control) = &self.control
+        let target = if let Some(control) = &self.control
             && is_control(&packet)
         {
-            if control.is_closed() {
-                return Err(TunnelError::Shutdown);
-            }
-            return Ok((
-                control,
-                QueuedPacket {
-                    packet,
-                    _slot: None,
-                    _shared_cap: None,
-                    enqueued_at: None,
-                },
-            ));
-        }
-        if self.sender.is_closed() {
+            control
+        } else {
+            &self.sender
+        };
+        if target.is_closed() {
             return Err(TunnelError::Shutdown);
         }
         let (slot, shared_cap) = if let Some(base_slots) = &self.base_slots {
@@ -159,7 +149,7 @@ impl MpscTunnelSender {
         };
         let enqueued_at = (slot.is_some() && can_expire(&packet)).then(Instant::now);
         Ok((
-            &self.sender,
+            target,
             QueuedPacket {
                 packet,
                 _slot: slot,
@@ -189,7 +179,12 @@ impl MpscTunnelSender {
     }
 
     pub(crate) fn should_yield_after_send(&self) -> bool {
-        self.sender.max_capacity() - self.sender.capacity() == ORDINARY_QUEUE_CAPACITY
+        let queued = self.sender.max_capacity() - self.sender.capacity()
+            + self
+                .control
+                .as_ref()
+                .map_or(0, |control| control.max_capacity() - control.capacity());
+        queued == ORDINARY_QUEUE_CAPACITY
     }
 }
 
@@ -197,10 +192,11 @@ impl MpscTunnelSender {
 /// per RPC. Ordinary fragments stay FIFO, including pre-encrypted relay traffic.
 ///
 /// Connection queues use 3 tiers:
-/// - Tier 0 (`heartbeat`): `Ping`/`Pong` only, strict priority.
-/// - Tier 1 (`control`): `HandShake`, `RevocationGossip`, `Rpc*`, bounded `cap = 32`
-///   with a 4:4 deficit quantum against Tier 2 data.
-/// - Tier 2 (`data`): `32` base slots + up to `128` borrowed from shared `NETWORK_QUEUE_SLOTS`.
+/// - Tier 0 (`heartbeat`): `Ping`/`Pong` only, strict priority, bypasses slot accounting.
+/// - Tier 1 (`control`): `HandShake`, `RevocationGossip`, `Rpc*`, shares the per-connection
+///   `32` base + up to `128` borrowed (`NETWORK_QUEUE_SLOTS`) slot budget with Tier 2,
+///   with a 4:4 deficit quantum against Tier 2 data on dequeue.
+/// - Tier 2 (`data`): shares the `32` base + up to `128` borrowed slot budget.
 pub(crate) struct MpscTunnelReceiver {
     receiver: Receiver<QueuedPacket>,
     heartbeat: Option<Receiver<QueuedPacket>>,
@@ -227,7 +223,7 @@ impl MpscTunnelReceiver {
             (None, None)
         };
         let (control_tx, control_rx) = if connection {
-            let (tx, rx) = channel(CONTROL_QUEUE_CAPACITY);
+            let (tx, rx) = channel(ORDINARY_QUEUE_CAPACITY + MAX_PER_CONN_NETWORK_SLOTS);
             (Some(tx), Some(rx))
         } else {
             (None, None)
@@ -636,7 +632,7 @@ mod tests {
                 rpc_fragment(b"tail"),
             ]))
             .unwrap();
-        for _ in 0..ORDINARY_QUEUE_CAPACITY {
+        for _ in 1..ORDINARY_QUEUE_CAPACITY {
             sender
                 .try_send(make_packet(PacketType::Data, b"expired"))
                 .unwrap();
@@ -951,8 +947,32 @@ mod tests {
             NETWORK_QUEUE_SLOTS - 2 * MAX_PER_CONN_NETWORK_SLOTS
         );
 
-        // Even while connection A's Tier 2 data queue is completely full, Tier 1 control packets
-        // (HandShake, RevocationGossip, RpcReq) and Tier 0 Ping still enqueue without blocking!
+        // Even while connection A's 160-slot budget is completely full, Tier 1 control packets
+        // MUST respect the same per-connection + shared slot budget and return BufferFull
+        // (only Tier 0 Ping/Pong heartbeats bypass slot accounting).
+        for kind in [
+            PacketType::HandShake,
+            PacketType::RevocationGossip,
+            PacketType::RpcReq,
+            PacketType::RpcResp,
+        ] {
+            let mut pkt = ZCPacket::new_with_payload(b"ctrl");
+            pkt.fill_peer_manager_hdr(1, 2, kind as u8);
+            assert!(matches!(
+                saturated.try_send(pkt),
+                Err(TunnelError::BufferFull)
+            ));
+        }
+        let mut ping = ZCPacket::new_with_payload(b"ping");
+        ping.fill_peer_manager_hdr(1, 2, PacketType::Ping as u8);
+        saturated.try_send(ping).unwrap();
+        assert_eq!(saturated_rx.try_recv().unwrap().payload(), b"ping");
+
+        // Once 3 slots drain, control packets acquire slots and dequeue ahead of the
+        // remaining bulk data within the first deficit quantum!
+        for _ in 0..3 {
+            assert_eq!(saturated_rx.try_recv().unwrap().payload(), b"bulk");
+        }
         for kind in [
             PacketType::HandShake,
             PacketType::RevocationGossip,
@@ -962,7 +982,11 @@ mod tests {
             pkt.fill_peer_manager_hdr(1, 2, kind as u8);
             saturated.try_send(pkt).unwrap();
         }
-        // Control packets dequeue ahead of saturated data within the first quantum!
+        // 3 slots were freed and re-acquired by control packets, so connection A is full again.
+        assert!(matches!(
+            saturated.try_send(data_fragment(b"overflow-after-ctrl")),
+            Err(TunnelError::BufferFull)
+        ));
         for expected_kind in [
             PacketType::HandShake as u8,
             PacketType::RevocationGossip as u8,
@@ -971,5 +995,45 @@ mod tests {
             let pkt = saturated_rx.try_recv().unwrap();
             assert_eq!(pkt.peer_manager_header().unwrap().packet_type, expected_kind);
         }
+    }
+
+    #[test]
+    fn control_packets_respect_shared_network_budget_and_release_permits_on_dequeue() {
+        let network_slots = Arc::new(Semaphore::new(2));
+        let (mut sender, mut receiver) = MpscTunnelReceiver::channel(true);
+        sender.set_network_slots(network_slots.clone());
+
+        // Fill base slots (32) with Data.
+        for _ in 0..ORDINARY_QUEUE_CAPACITY {
+            sender.try_send(data_fragment(b"base")).unwrap();
+        }
+        assert_eq!(network_slots.available_permits(), 2);
+
+        // Control packets borrow from the shared network_slots budget.
+        let mut handshake = ZCPacket::new_with_payload(b"hs");
+        handshake.fill_peer_manager_hdr(1, 2, PacketType::HandShake as u8);
+        let mut gossip = ZCPacket::new_with_payload(b"gossip");
+        gossip.fill_peer_manager_hdr(1, 2, PacketType::RevocationGossip as u8);
+        sender.try_send(handshake).unwrap();
+        sender.try_send(gossip).unwrap();
+        assert_eq!(network_slots.available_permits(), 0);
+
+        // Once shared budget is exhausted, additional control packets hit BufferFull.
+        for kind in [
+            PacketType::RpcReq,
+            PacketType::RpcResp,
+            PacketType::HandShake,
+            PacketType::RevocationGossip,
+        ] {
+            let mut pkt = ZCPacket::new_with_payload(b"denied");
+            pkt.fill_peer_manager_hdr(1, 2, kind as u8);
+            assert!(matches!(sender.try_send(pkt), Err(TunnelError::BufferFull)));
+        }
+
+        // Control packets still dequeue ahead of buffered data and release their shared permits.
+        assert_eq!(receiver.try_recv().unwrap().payload(), b"hs");
+        assert_eq!(network_slots.available_permits(), 1);
+        assert_eq!(receiver.try_recv().unwrap().payload(), b"gossip");
+        assert_eq!(network_slots.available_permits(), 2);
     }
 }
