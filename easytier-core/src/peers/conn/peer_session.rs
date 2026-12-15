@@ -1,5 +1,6 @@
+use std::collections::HashMap;
 use std::sync::{
-    Arc, RwLock,
+    Arc, RwLock, Weak,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
@@ -40,9 +41,11 @@ impl Drop for Replacement {
 pub(crate) struct PendingSession {
     attempt: SessionAttempt,
     key: SessionKey,
+    protected: bool,
     session: Arc<PeerSession>,
     wire_root_key: Option<[u8; 32]>,
     pending_sync_root_key: Option<[u8; 32]>,
+    pending_sync_generation: Option<u32>,
     is_pqc: bool,
     pub action: PeerSessionAction,
     pub initial_epoch: u32,
@@ -50,7 +53,8 @@ pub(crate) struct PendingSession {
 
 impl PendingSession {
     pub fn generation(&self) -> u32 {
-        self.session.session_generation()
+        self.pending_sync_generation
+            .unwrap_or_else(|| self.session.session_generation())
     }
 
     pub fn root_key(&self) -> Option<[u8; 32]> {
@@ -85,12 +89,39 @@ impl PendingSession {
         }
     }
 
-    pub(super) fn reuse_counters(&mut self, active: &Arc<PeerSession>) -> anyhow::Result<()> {
+    fn reuse_counters(
+        &mut self,
+        active: &Arc<PeerSession>,
+        protected: bool,
+        pubkey: &[u8; 32],
+    ) -> anyhow::Result<()> {
+        if active.is_valid() && active.is_pqc() && !self.is_pqc() {
+            return Err(anyhow!(
+                "rejecting classical handshake against existing PQC session"
+            ));
+        }
         if self.pending_sync_root_key.is_none() && self.session.root_key() == active.root_key() {
             ensure!(
-                active.is_valid() && self.generation() == active.session_generation(),
+                active.is_valid()
+                    && self.protected == protected
+                    && self.is_pqc() == active.is_pqc()
+                    && self.generation() == active.session_generation(),
                 "inconsistent active session"
             );
+            active.check_binding(pubkey)?;
+            active.check_session_algorithms(&self.session)?;
+            self.session = active.clone();
+        } else if self.pending_sync_root_key.is_none()
+            && self.action == PeerSessionAction::Sync
+            && self.is_pqc()
+            && active.is_valid()
+            && active.is_pqc()
+            && self.protected == protected
+        {
+            active.check_binding(pubkey)?;
+            active.check_session_algorithms(&self.session)?;
+            self.pending_sync_root_key = Some(self.session.root_key());
+            self.pending_sync_generation = Some(self.generation());
             self.session = active.clone();
         }
         Ok(())
@@ -122,6 +153,7 @@ impl SessionKey {
 #[derive(Clone)]
 pub struct PeerSessionStore {
     sessions: Arc<DashMap<SessionKey, PeerSessionEntry>>,
+    connection_sessions: Arc<DashMap<SessionKey, ConnectionSessions>>,
     permits: Arc<Semaphore>,
     inbound: Arc<Semaphore>,
     replacing: Arc<DashSet<SessionKey>>,
@@ -129,8 +161,16 @@ pub struct PeerSessionStore {
     retired: Arc<DashMap<SessionKey, (u64, crate::foundation::time::Instant)>>,
 }
 
+type ConnectionSessions = HashMap<[u8; 32], ConnectionSession>;
+
+struct ConnectionSession {
+    session: Weak<PeerSession>,
+    protected: bool,
+}
+
 struct PeerSessionEntry {
     session: Arc<PeerSession>,
+    protected: bool,
     last_used_at: AtomicCell<Instant>,
     revision: u64,
     admin_auth: Option<[u8; 32]>,
@@ -140,6 +180,7 @@ impl PeerSessionEntry {
     fn new(session: Arc<PeerSession>) -> Self {
         Self {
             session,
+            protected: false,
             last_used_at: AtomicCell::new(Instant::now()),
             revision: 0,
             admin_auth: None,
@@ -155,6 +196,7 @@ impl Default for PeerSessionStore {
     fn default() -> Self {
         Self {
             sessions: Arc::new(DashMap::new()),
+            connection_sessions: Arc::new(DashMap::new()),
             permits: Arc::new(Semaphore::new(MAX_PENDING_SESSIONS)),
             inbound: Arc::new(Semaphore::new(MAX_PENDING_SESSIONS)),
             replacing: Arc::new(DashSet::new()),
@@ -180,8 +222,26 @@ impl PeerSessionStore {
     pub fn generation(&self, key: &SessionKey) -> Option<u32> {
         self.sessions
             .get(key)
-            .filter(|entry| entry.session.is_valid())
+            .filter(|entry| entry.protected && entry.session.is_valid())
             .map(|entry| entry.session.session_generation())
+    }
+
+    pub(crate) fn reject_downgrade(&self, key: &SessionKey) -> anyhow::Result<()> {
+        ensure!(
+            !self.sessions.get(key).is_some_and(|entry| entry.protected),
+            "peer session requires an upgraded handshake"
+        );
+        Ok(())
+    }
+
+    fn check_ca_not_revoked(key: &SessionKey) -> anyhow::Result<()> {
+        if let Some(tm) = crate::security::SecurityRegistry::global().get(&key.network_name)
+            && let Some(cert) = tm.peer_cert(key.peer_id)
+            && tm.is_revoked(cert.serial)
+        {
+            anyhow::bail!("peer certificate revoked");
+        }
+        Ok(())
     }
 
     pub fn remove(&self, key: &SessionKey) {
@@ -223,7 +283,12 @@ impl PeerSessionStore {
         attempt: &SessionAttempt,
         key: &SessionKey,
         current: Option<&PeerSessionEntry>,
+        protected: bool,
     ) -> anyhow::Result<()> {
+        ensure!(
+            protected || !current.is_some_and(|entry| entry.protected),
+            "peer session requires an upgraded handshake"
+        );
         ensure!(
             attempt.started.elapsed() < ADMISSION_TIMEOUT,
             "expired session attempt"
@@ -261,7 +326,12 @@ impl PeerSessionStore {
             }
             keep
         });
+        self.connection_sessions.retain(|_, sessions| {
+            sessions.retain(|_, entry| entry.session.strong_count() > 0);
+            !sessions.is_empty()
+        });
         shrink_dashmap(&self.sessions, None);
+        shrink_dashmap(&self.connection_sessions, None);
     }
 
     #[allow(clippy::too_many_arguments, dead_code)]
@@ -274,6 +344,7 @@ impl PeerSessionStore {
         recv_algorithm: String,
         peer_static_pubkey: Option<[u8; 32]>,
         new_network: bool,
+        protected: bool,
     ) -> anyhow::Result<PendingSession> {
         self.prepare_responder_with_pqc(
             attempt,
@@ -283,6 +354,7 @@ impl PeerSessionStore {
             recv_algorithm,
             peer_static_pubkey,
             new_network,
+            protected,
             false,
         )
     }
@@ -297,18 +369,35 @@ impl PeerSessionStore {
         recv_algorithm: String,
         peer_static_pubkey: Option<[u8; 32]>,
         new_network: bool,
+        protected: bool,
         handshake_is_pqc: bool,
     ) -> anyhow::Result<PendingSession> {
         let current = self.sessions.get(&key);
-        self.check_attempt(&attempt, &key, current.as_deref())?;
+        self.check_attempt(&attempt, &key, current.as_deref(), protected)?;
+        ensure!(
+            !protected || peer_static_pubkey.is_some(),
+            "protected handshake needs a key"
+        );
         if let (Some(entry), Some(pubkey)) = (&current, peer_static_pubkey) {
             entry.session.check_binding(&pubkey)?;
+        }
+        if let Some(entry) = current
+            .as_ref()
+            .filter(|entry| !new_network && entry.session.is_valid())
+            && entry.session.is_pqc()
+            && !handshake_is_pqc
+        {
+            return Err(anyhow!(
+                "rejecting classical handshake against existing PQC session"
+            ));
         }
         let generation = current.as_ref().map_or(1, |entry| {
             entry.session.session_generation().wrapping_add(1)
         });
         let (session, action, initial_epoch, wire_root_key, pending_sync_root_key) =
-            if let Some(entry) = current.filter(|entry| !new_network && entry.session.is_valid()) {
+            if let Some(entry) = current.filter(|entry| {
+                !new_network && entry.protected == protected && entry.session.is_valid()
+            }) {
                 let session = entry.session.clone();
                 session.check_encrypt_algo_same(&send_algorithm, &recv_algorithm)?;
                 let existing_is_pqc = session.is_pqc();
@@ -366,12 +455,16 @@ impl PeerSessionStore {
                     None,
                 )
             };
+        let pending_sync_generation = pending_sync_root_key
+            .map(|_| session.session_generation().wrapping_add(1));
         Ok(PendingSession {
             attempt,
             key,
+            protected,
             session,
             wire_root_key,
             pending_sync_root_key,
+            pending_sync_generation,
             is_pqc: handshake_is_pqc,
             action,
             initial_epoch,
@@ -390,6 +483,7 @@ impl PeerSessionStore {
         send_algorithm: String,
         recv_algorithm: String,
         peer_static_pubkey: [u8; 32],
+        protected: bool,
     ) -> anyhow::Result<PendingSession> {
         self.prepare_initiator_with_pqc(
             attempt,
@@ -401,6 +495,7 @@ impl PeerSessionStore {
             send_algorithm,
             recv_algorithm,
             peer_static_pubkey,
+            protected,
             false,
         )
     }
@@ -417,23 +512,32 @@ impl PeerSessionStore {
         send_algorithm: String,
         recv_algorithm: String,
         peer_static_pubkey: [u8; 32],
+        protected: bool,
         is_pqc: bool,
     ) -> anyhow::Result<PendingSession> {
         let current = self.sessions.get(&key);
-        self.check_attempt(&attempt, &key, current.as_deref())?;
-        let existing = current
-            .filter(|entry| entry.session.is_valid())
-            .map(|entry| entry.session.clone());
-        if let Some(session) = &existing {
-            session.check_binding(&peer_static_pubkey)?;
-            session.check_encrypt_algo_same(&send_algorithm, &recv_algorithm)?;
-            if session.is_pqc() && !is_pqc {
+        self.check_attempt(&attempt, &key, current.as_deref(), protected)?;
+        if let Some(entry) = &current {
+            entry.session.check_binding(&peer_static_pubkey)?;
+            if entry.session.is_valid() && entry.session.is_pqc() && !is_pqc {
                 return Err(anyhow!(
                     "rejecting classical handshake against existing PQC session"
                 ));
             }
+            if protected && !entry.protected {
+                ensure!(
+                    root_key_32.is_some_and(|root| root != entry.session.root_key()),
+                    "upgrade requires a new root"
+                );
+            }
         }
-        let session = match (action, root_key_32) {
+        let existing = current
+            .filter(|entry| entry.protected == protected && entry.session.is_valid())
+            .map(|entry| entry.session.clone());
+        if let Some(session) = &existing {
+            session.check_encrypt_algo_same(&send_algorithm, &recv_algorithm)?;
+        }
+        let (session, pending_sync_root_key) = match (action, root_key_32) {
             (PeerSessionAction::Join, None) => {
                 let session = existing.ok_or_else(|| anyhow!("no local session for JOIN"))?;
                 if !session.is_pqc() && is_pqc {
@@ -445,37 +549,51 @@ impl PeerSessionStore {
                     session.session_generation() == b_session_generation,
                     "JOIN generation mismatch"
                 );
-                session
+                (session, None)
             }
             (PeerSessionAction::Sync | PeerSessionAction::Create, Some(root)) => {
-                if let Some(session) = existing.filter(|session| session.root_key() == root) {
+                if let Some(session) = existing
+                    .as_ref()
+                    .filter(|session| session.root_key() == root)
+                    .cloned()
+                {
                     ensure!(
                         action == PeerSessionAction::Sync
                             && session.session_generation() == b_session_generation,
                         "unexpected root reuse"
                     );
-                    session
+                    (session, None)
+                } else if let Some(session) = existing
+                    .filter(|_| action == PeerSessionAction::Sync && is_pqc)
+                {
+                    (session, Some(root))
                 } else {
-                    Arc::new(PeerSession::new_with_pqc(
-                        key.peer_id,
-                        root,
-                        b_session_generation,
-                        initial_epoch,
-                        send_algorithm,
-                        recv_algorithm,
-                        Some(peer_static_pubkey),
-                        is_pqc,
-                    ))
+                    (
+                        Arc::new(PeerSession::new_with_pqc(
+                            key.peer_id,
+                            root,
+                            b_session_generation,
+                            initial_epoch,
+                            send_algorithm,
+                            recv_algorithm,
+                            Some(peer_static_pubkey),
+                            is_pqc,
+                        )),
+                        None,
+                    )
                 }
             }
             _ => return Err(anyhow!("invalid root for session action")),
         };
+        let pending_sync_generation = pending_sync_root_key.map(|_| b_session_generation);
         Ok(PendingSession {
             attempt,
             key,
+            protected,
             session,
             wire_root_key: root_key_32,
-            pending_sync_root_key: None,
+            pending_sync_root_key,
+            pending_sync_generation,
             is_pqc,
             action,
             initial_epoch,
@@ -488,7 +606,7 @@ impl PeerSessionStore {
             Entry::Occupied(entry) => Some(entry.get()),
             Entry::Vacant(_) => None,
         };
-        self.check_attempt(&pending.attempt, &pending.key, current)?;
+        self.check_attempt(&pending.attempt, &pending.key, current, pending.protected)?;
         ensure!(pending.session.is_valid(), "invalidated session");
         if pending.pending_sync_root_key.is_none()
             && current.is_some_and(|entry| Arc::ptr_eq(&entry.session, &pending.session))
@@ -510,6 +628,47 @@ impl PeerSessionStore {
         Ok(())
     }
 
+    pub(crate) fn reserve_relay_responder(
+        &self,
+        pending: &mut PendingSession,
+        pubkey: &[u8; 32],
+    ) -> anyhow::Result<()> {
+        Self::check_ca_not_revoked(&pending.key)?;
+        self.reserve(pending)?;
+        if pending.attempt.replacing.is_some()
+            && let Entry::Vacant(_slot) = self.sessions.entry(pending.key.clone())
+            && let Some((active, protected)) = self.connection_session(pending, pubkey)?
+            && active.is_valid()
+        {
+            if active.is_pqc() && !pending.is_pqc() {
+                pending.attempt.replacing = None;
+                return Err(anyhow!(
+                    "rejecting classical relay handshake against existing PQC session"
+                ));
+            }
+            if protected == pending.protected
+                && active.check_binding(pubkey).is_ok()
+                && active.check_session_algorithms(&pending.session).is_ok()
+            {
+                pending.initial_epoch = active.next_sync_epoch();
+                pending.action = PeerSessionAction::Sync;
+                if pending.is_pqc() {
+                    let base_root_key = PeerSession::new_root_key();
+                    pending.wire_root_key = Some(base_root_key);
+                    pending.pending_sync_root_key = Some(base_root_key);
+                    pending.pending_sync_generation =
+                        Some(active.session_generation().wrapping_add(1));
+                } else {
+                    pending.wire_root_key = Some(active.root_key());
+                    pending.pending_sync_root_key = None;
+                    pending.pending_sync_generation = None;
+                }
+                pending.session = active;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn before_send<T>(
         &self,
         pending: &PendingSession,
@@ -520,7 +679,7 @@ impl PeerSessionStore {
             Entry::Occupied(entry) => Some(entry.get()),
             Entry::Vacant(_) => None,
         };
-        self.check_attempt(&pending.attempt, &pending.key, current)?;
+        self.check_attempt(&pending.attempt, &pending.key, current, pending.protected)?;
         ensure!(
             pending.attempt.replacing.is_some() || !self.replacing.contains(&pending.key),
             "session replacement in progress"
@@ -531,63 +690,131 @@ impl PeerSessionStore {
 
     pub(crate) fn connection_only(
         &self,
-        pending: PendingSession,
+        mut pending: PendingSession,
+        pubkey: [u8; 32],
     ) -> anyhow::Result<Arc<PeerSession>> {
+        Self::check_ca_not_revoked(&pending.key)?;
+        let slot = self.sessions.entry(pending.key.clone());
         ensure!(
-            pending.attempt.replacing.is_some() && !self.sessions.contains_key(&pending.key),
+            pending.attempt.replacing.is_some() && matches!(slot, Entry::Vacant(_)),
             "unverified connection cannot replace a shared session"
         );
-        self.before_send(&pending, |_| Ok(pending.session.clone()))
+        self.check_attempt(&pending.attempt, &pending.key, None, pending.protected)?;
+        ensure!(pending.session.is_valid(), "invalidated session");
+        pending
+            .session
+            .check_or_set_peer_static_pubkey(Some(pubkey))?;
+
+        let previous = self.connection_session(&pending, &pubkey)?;
+        if let Some((active, protected)) = &previous {
+            pending.reuse_counters(active, *protected, &pubkey)?;
+        }
+        let session = pending.session;
+        self.connection_sessions
+            .entry(pending.key.clone())
+            .or_default()
+            .insert(
+                pubkey,
+                ConnectionSession {
+                    session: Arc::downgrade(&session),
+                    protected: pending.protected,
+                },
+            );
+        if let Some((previous, _)) = previous
+            && !Arc::ptr_eq(&previous, &session)
+        {
+            previous.invalidate();
+        }
+        Ok(session)
+    }
+
+    // Only admission uses this index, while holding the matching sessions entry.
+    fn connection_session(
+        &self,
+        pending: &PendingSession,
+        pubkey: &[u8; 32],
+    ) -> anyhow::Result<Option<(Arc<PeerSession>, bool)>> {
+        let Some(sessions) = self.connection_sessions.get(&pending.key) else {
+            return Ok(None);
+        };
+        let root = pending.session.root_key();
+        let mut previous = None;
+        for (key, entry) in sessions.iter() {
+            let Some(session) = entry.session.upgrade() else {
+                continue;
+            };
+            if key == pubkey {
+                previous = Some((session, entry.protected));
+            } else {
+                ensure!(
+                    session.root_key() != root,
+                    "root belongs to a different peer key"
+                );
+            }
+        }
+        Ok(previous)
     }
 
     pub(crate) fn commit(
         &self,
-        pending: PendingSession,
+        mut pending: PendingSession,
         pubkey: [u8; 32],
         authorize: impl FnOnce() -> anyhow::Result<Option<[u8; 32]>>,
     ) -> anyhow::Result<Arc<PeerSession>> {
-        let PendingSession {
-            key,
-            session,
-            attempt,
-            pending_sync_root_key,
-            is_pqc,
-            initial_epoch,
-            ..
-        } = pending;
-        let slot = self.sessions.entry(key.clone());
+        Self::check_ca_not_revoked(&pending.key)?;
+        let slot = self.sessions.entry(pending.key.clone());
         let current = match &slot {
             Entry::Occupied(entry) => Some(entry.get()),
             Entry::Vacant(_) => None,
         };
-        self.check_attempt(&attempt, &key, current)?;
+        self.check_attempt(&pending.attempt, &pending.key, current, pending.protected)?;
         ensure!(
-            attempt.replacing.is_some() || !self.replacing.contains(&key),
+            pending.attempt.replacing.is_some() || !self.replacing.contains(&pending.key),
             "session replacement in progress"
         );
-        ensure!(session.is_valid(), "invalidated session");
-        if current.is_some_and(|entry| entry.session.is_pqc()) && !is_pqc {
+        ensure!(pending.session.is_valid(), "invalidated session");
+        if current.is_some_and(|entry| entry.session.is_pqc()) && !pending.is_pqc() {
             return Err(anyhow!(
                 "rejecting classical session commit against existing PQC session"
             ));
         }
         let admin_auth = authorize()?;
-        session.check_or_set_peer_static_pubkey(Some(pubkey))?;
+        pending
+            .session
+            .check_or_set_peer_static_pubkey(Some(pubkey))?;
+
+        let previous = self.connection_session(&pending, &pubkey)?;
+        if let Some((active, protected)) = &previous {
+            pending.reuse_counters(active, *protected, &pubkey)?;
+        }
+        let PendingSession {
+            key,
+            session,
+            protected,
+            pending_sync_root_key,
+            pending_sync_generation,
+            is_pqc,
+            initial_epoch,
+            ..
+        } = pending;
+        if let Some(new_root_key) = pending_sync_root_key {
+            if is_pqc {
+                session.mark_pqc();
+            }
+            session.sync_root_key(
+                new_root_key,
+                pending_sync_generation.unwrap_or_else(|| session.session_generation()),
+                initial_epoch,
+                true,
+            );
+        }
         let mut replacement = PeerSessionEntry::new(session.clone());
+        replacement.protected = protected;
         replacement.admin_auth = admin_auth;
-        match slot {
+        let _entry = match slot {
             Entry::Occupied(mut entry) => {
                 if Arc::ptr_eq(&entry.get().session, &session) {
-                    if let Some(new_root_key) = pending_sync_root_key {
-                        if is_pqc {
-                            session.mark_pqc();
-                        }
-                        session.sync_root_key(
-                            new_root_key,
-                            session.session_generation(),
-                            initial_epoch,
-                            true,
-                        );
+                    if pending_sync_root_key.is_some() {
                         entry.get_mut().revision = self.next_revision();
                     }
                     entry.get().touch();
@@ -599,10 +826,20 @@ impl PeerSessionStore {
                     replacement.revision = self.next_revision();
                     entry.insert(replacement);
                 }
+                entry.into_ref()
             }
             Entry::Vacant(entry) => {
                 replacement.revision = self.next_revision();
-                entry.insert(replacement);
+                entry.insert(replacement)
+            }
+        };
+        if let Some((previous, _)) = previous {
+            self.connection_sessions.remove_if_mut(&key, |_, sessions| {
+                sessions.remove(&pubkey);
+                sessions.is_empty()
+            });
+            if !Arc::ptr_eq(&previous, &session) {
+                previous.invalidate();
             }
         }
         Ok(session)
@@ -612,6 +849,8 @@ impl PeerSessionStore {
 pub struct PeerSession {
     peer_id: PeerId,
     peer_static_pubkey: RwLock<Option<[u8; 32]>>,
+    send_cipher_algorithm: String,
+    recv_cipher_algorithm: String,
     datagram: SecureDatagramSession,
     invalidated: AtomicBool,
     is_pqc: AtomicBool,
@@ -665,6 +904,8 @@ impl PeerSession {
         Self {
             peer_id,
             peer_static_pubkey: RwLock::new(peer_static_pubkey),
+            send_cipher_algorithm: send_cipher_algorithm.clone(),
+            recv_cipher_algorithm: recv_cipher_algorithm.clone(),
             datagram: SecureDatagramSession::new(
                 root_key,
                 session_generation,
@@ -730,6 +971,10 @@ impl PeerSession {
 
     pub fn next_sync_epoch(&self) -> u32 {
         self.datagram.next_sync_epoch()
+    }
+
+    pub(crate) fn check_session_algorithms(&self, other: &Self) -> anyhow::Result<()> {
+        self.check_encrypt_algo_same(&other.send_cipher_algorithm, &other.recv_cipher_algorithm)
     }
 
     pub fn check_encrypt_algo_same(
@@ -870,7 +1115,493 @@ mod tests {
             "aes-gcm".into(),
             Some(public),
             false,
+            true,
         )
+    }
+
+    fn admit_private(
+        store: &PeerSessionStore,
+        key: &SessionKey,
+        public: [u8; 32],
+        root: [u8; 32],
+    ) -> Arc<PeerSession> {
+        let mut pending = store
+            .prepare_initiator(
+                store.begin().unwrap(),
+                key.clone(),
+                PeerSessionAction::Create,
+                1,
+                Some(root),
+                0,
+                "aes-gcm".into(),
+                "aes-gcm".into(),
+                public,
+                true,
+            )
+            .unwrap();
+        store.reserve(&mut pending).unwrap();
+        store.connection_only(pending, public).unwrap()
+    }
+
+    #[test]
+    fn relay_reservation_sees_private_session_admitted_after_prepare() {
+        let store = PeerSessionStore::new();
+        let key = SessionKey::new("mesh".into(), 20);
+        let public = [7; 32];
+        let mut pending = candidate(&store, &key, public).unwrap();
+        assert_eq!(pending.action, PeerSessionAction::Create);
+        let active = admit_private(&store, &key, public, [2; 32]);
+        store
+            .reserve_relay_responder(&mut pending, &public)
+            .unwrap();
+        assert_eq!(pending.action, PeerSessionAction::Sync);
+        assert!(Arc::ptr_eq(&pending.session, &active));
+        assert!(pending.root_key() == Some(active.root_key()));
+        assert_eq!(pending.initial_epoch, active.next_sync_epoch());
+        let published = store.commit(pending, public, || Ok(None)).unwrap();
+        assert!(Arc::ptr_eq(&published, &active));
+        assert!(active.is_valid());
+    }
+
+    #[test]
+    fn relay_reservation_skips_incompatible_private_sessions() {
+        let key = SessionKey::new("mesh".into(), 20);
+        let public = [7; 32];
+        for (remote, protected, send, recv, expired) in [
+            ([8; 32], true, "aes-gcm", "aes-gcm", false),
+            (public, false, "aes-gcm", "aes-gcm", false),
+            (public, true, "aes-256-gcm", "aes-gcm", false),
+            (public, true, "aes-gcm", "aes-256-gcm", false),
+            (public, true, "aes-gcm", "aes-gcm", true),
+        ] {
+            let store = PeerSessionStore::new();
+            let active = admit_private(&store, &key, public, [2; 32]);
+            if expired {
+                active.invalidate();
+            }
+            let mut pending = store
+                .prepare_responder(
+                    store.begin().unwrap(),
+                    key.clone(),
+                    None,
+                    send.into(),
+                    recv.into(),
+                    Some(remote),
+                    false,
+                    protected,
+                )
+                .unwrap();
+            let candidate = pending.session.clone();
+            store
+                .reserve_relay_responder(&mut pending, &remote)
+                .unwrap();
+            assert_eq!(pending.action, PeerSessionAction::Create);
+            assert!(Arc::ptr_eq(&pending.session, &candidate));
+        }
+    }
+
+    #[test]
+    fn direct_responder_does_not_select_a_private_session() {
+        let store = PeerSessionStore::new();
+        let key = SessionKey::new("mesh".into(), 20);
+        let public = [7; 32];
+        let active = admit_private(&store, &key, public, [2; 32]);
+        let mut pending = candidate(&store, &key, public).unwrap();
+        store.reserve(&mut pending).unwrap();
+        assert_eq!(pending.action, PeerSessionAction::Create);
+        assert!(pending.root_key() != Some(active.root_key()));
+    }
+
+    #[test]
+    fn repeated_private_admission_reuses_the_live_session() {
+        let store = PeerSessionStore::new();
+        let key = SessionKey::new("mesh".into(), 20);
+        let public = [7; 32];
+        let root = [2; 32];
+        let active = admit_private(&store, &key, public, root);
+        let reconnect = admit_private(&store, &key, public, root);
+        assert!(Arc::ptr_eq(&active, &reconnect));
+        assert!(store.get(&key).is_none());
+        assert!(store.generation(&key).is_none());
+        assert!(store.reject_downgrade(&key).is_ok());
+
+        drop(active);
+        drop(reconnect);
+        store.evict_unused_sessions();
+        assert!(store.connection_sessions.is_empty());
+    }
+
+    #[test]
+    fn private_sessions_with_the_same_peer_id_keep_distinct_peer_keys() {
+        let store = PeerSessionStore::new();
+        let key = SessionKey::new("mesh".into(), 20);
+        let public = [7; 32];
+        let first = admit_private(&store, &key, public, [2; 32]);
+        let other = admit_private(&store, &key, [8; 32], [3; 32]);
+        assert!(first.is_valid());
+        assert!(other.is_valid());
+
+        let next = candidate(&store, &key, public).unwrap();
+        store.commit(next, public, || Ok(None)).unwrap();
+        assert!(!first.is_valid());
+        assert!(other.is_valid());
+    }
+
+    #[test]
+    fn only_successful_root_replacement_retires_a_private_session() {
+        let store = PeerSessionStore::new();
+        let key = SessionKey::new("mesh".into(), 20);
+        let public = [7; 32];
+        let active = admit_private(&store, &key, public, [2; 32]);
+        let rejected = candidate(&store, &key, public).unwrap();
+        assert!(rejected.root_key() != Some(active.root_key()));
+        assert!(
+            store
+                .commit(rejected, public, || anyhow::bail!("revoked"))
+                .is_err()
+        );
+        assert!(active.is_valid());
+        assert!(store.get(&key).is_none());
+
+        let next = candidate(&store, &key, public).unwrap();
+        let published = store.commit(next, public, || Ok(None)).unwrap();
+        assert!(published.root_key() != active.root_key());
+        assert!(!active.is_valid());
+        assert!(Arc::ptr_eq(&published, &store.get(&key).unwrap()));
+    }
+
+    #[test]
+    fn conflicting_same_root_metadata_cannot_publish_a_session() {
+        let store = PeerSessionStore::new();
+        let key = SessionKey::new("mesh".into(), 20);
+        let public = [7; 32];
+        let root = [2; 32];
+        let active = admit_private(&store, &key, public, root);
+
+        for (key_bytes, generation, send, recv, protected) in [
+            ([8; 32], 1, "aes-gcm", "aes-gcm", true),
+            (public, 2, "aes-gcm", "aes-gcm", true),
+            (public, 1, "aes-256-gcm", "aes-gcm", true),
+            (public, 1, "aes-gcm", "aes-256-gcm", true),
+            (public, 1, "aes-gcm", "aes-gcm", false),
+        ] {
+            let pending = store
+                .prepare_initiator(
+                    store.begin().unwrap(),
+                    key.clone(),
+                    PeerSessionAction::Sync,
+                    generation,
+                    Some(root),
+                    1,
+                    send.into(),
+                    recv.into(),
+                    key_bytes,
+                    protected,
+                )
+                .unwrap();
+            assert!(store.commit(pending, key_bytes, || Ok(None)).is_err());
+            assert!(active.is_valid());
+            assert!(store.get(&key).is_none());
+            assert!(store.reject_downgrade(&key).is_ok());
+        }
+    }
+
+    #[test]
+    fn upgrade_rotates_even_on_join_and_fences_in_flight_results() {
+        let store = PeerSessionStore::new();
+        let key = SessionKey::new("mesh".into(), 9);
+        let public = [7; 32];
+        let legacy = || {
+            store.prepare_responder(
+                store.begin()?,
+                key.clone(),
+                None,
+                "aes-gcm".into(),
+                "aes-gcm".into(),
+                None,
+                false,
+                false,
+            )
+        };
+        let cached = store
+            .commit(legacy().unwrap(), public, || Ok(None))
+            .unwrap();
+        assert!(store.generation(&key).is_none());
+        let in_flight = legacy().unwrap();
+        let no_hint = store.begin().unwrap();
+        let upgrade = || {
+            store.prepare_responder(
+                store.begin()?,
+                key.clone(),
+                Some(cached.session_generation()),
+                "aes-gcm".into(),
+                "aes-gcm".into(),
+                Some(public),
+                false,
+                true,
+            )
+        };
+        let rejected = upgrade().unwrap();
+        assert!(
+            store
+                .commit(rejected, public, || anyhow::bail!("not admitted"))
+                .is_err()
+        );
+        let pending = upgrade().unwrap();
+        assert_eq!(pending.action, PeerSessionAction::Create);
+        assert!(pending.root_key() != Some(cached.root_key()));
+        assert!(cached.is_valid());
+        assert!(store.reject_downgrade(&key).is_ok());
+        let current = store.commit(pending, public, || Ok(None)).unwrap();
+        assert!(!cached.is_valid());
+        assert!(store.before_send(&in_flight, |_| Ok(())).is_err());
+        assert!(store.commit(in_flight, public, || Ok(None)).is_err());
+        assert!(legacy().is_err());
+        assert!(
+            store
+                .prepare_initiator(
+                    no_hint,
+                    key.clone(),
+                    PeerSessionAction::Create,
+                    1,
+                    Some(cached.root_key()),
+                    0,
+                    "aes-gcm".into(),
+                    "aes-gcm".into(),
+                    public,
+                    false
+                )
+                .is_err()
+        );
+        assert!(Arc::ptr_eq(&current, &store.get(&key).unwrap()));
+        assert!(
+            store
+                .reject_downgrade(&SessionKey::new("mesh".into(), 10))
+                .is_ok()
+        );
+        assert!(
+            store
+                .reject_downgrade(&SessionKey::new("other".into(), 9))
+                .is_ok()
+        );
+        let old_attempt = store.begin().unwrap();
+        let root = current.root_key();
+        drop(current);
+        store.evict_unused_sessions_idle(Duration::ZERO);
+        assert!(store.reject_downgrade(&key).is_ok());
+        assert!(
+            store
+                .prepare_initiator(
+                    old_attempt,
+                    key.clone(),
+                    PeerSessionAction::Sync,
+                    2,
+                    Some(root),
+                    1,
+                    "aes-gcm".into(),
+                    "aes-gcm".into(),
+                    public,
+                    true
+                )
+                .is_err()
+        );
+        assert!(legacy().unwrap().root_key() != Some(root));
+    }
+
+    #[test]
+    fn initiator_cannot_upgrade_by_reusing_a_legacy_root() {
+        let store = PeerSessionStore::new();
+        let key = SessionKey::new("net".into(), 2);
+        let public = [4; 32];
+        let prepare = |action, root, protected| {
+            store.prepare_initiator(
+                store.begin()?,
+                key.clone(),
+                action,
+                1,
+                root,
+                0,
+                "aes-gcm".into(),
+                "aes-gcm".into(),
+                public,
+                protected,
+            )
+        };
+        let first = prepare(PeerSessionAction::Create, Some([8; 32]), false).unwrap();
+        let legacy = store.commit(first, public, || Ok(None)).unwrap();
+        assert!(prepare(PeerSessionAction::Join, None, true).is_err());
+        assert!(prepare(PeerSessionAction::Sync, Some(legacy.root_key()), true).is_err());
+        let upgrade = prepare(PeerSessionAction::Create, Some([9; 32]), true).unwrap();
+        store.commit(upgrade, public, || Ok(None)).unwrap();
+        assert!(!legacy.is_valid());
+        assert!(prepare(PeerSessionAction::Join, None, false).is_err());
+        assert!(prepare(PeerSessionAction::Sync, Some([8; 32]), false).is_err());
+        assert!(prepare(PeerSessionAction::Create, Some([7; 32]), false).is_err());
+    }
+
+    #[test]
+    fn classical_relay_ik_cannot_reuse_or_downgrade_private_pqc_session() {
+        let store = PeerSessionStore::new();
+        let key = SessionKey::new("pqc-mesh".into(), 20);
+        let public = [7; 32];
+        let pqc_root = [0x55; 32];
+
+        // Admit a protected PQC private session (simulating an unverified PQC XX client).
+        let mut init_pending = store
+            .prepare_initiator_with_pqc(
+                store.begin().unwrap(),
+                key.clone(),
+                PeerSessionAction::Create,
+                1,
+                Some(pqc_root),
+                0,
+                "aes-gcm".into(),
+                "aes-gcm".into(),
+                public,
+                true,
+                true,
+            )
+            .unwrap();
+        store.reserve(&mut init_pending).unwrap();
+        let active_pqc = store.connection_only(init_pending, public).unwrap();
+        assert!(active_pqc.is_pqc());
+
+        // Classical relay IK (protected=true, is_pqc=false) must NOT reuse or downgrade active_pqc!
+        let mut classical_relay = store
+            .prepare_responder_with_pqc(
+                store.begin().unwrap(),
+                key.clone(),
+                None,
+                "aes-gcm".into(),
+                "aes-gcm".into(),
+                Some(public),
+                false,
+                true,
+                false,
+            )
+            .unwrap();
+        let err = store
+            .reserve_relay_responder(&mut classical_relay, &public)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("PQC"),
+            "expected PQC rejection, got: {err}"
+        );
+        assert!(active_pqc.is_valid());
+        assert!(store.get(&key).is_none());
+
+        // A PQC relay IK (protected=true, is_pqc=true) CAN cleanly sync and promote active_pqc.
+        let mut pqc_relay = store
+            .prepare_responder_with_pqc(
+                store.begin().unwrap(),
+                key.clone(),
+                None,
+                "aes-gcm".into(),
+                "aes-gcm".into(),
+                Some(public),
+                false,
+                true,
+                true,
+            )
+            .unwrap();
+        store
+            .reserve_relay_responder(&mut pqc_relay, &public)
+            .unwrap();
+        assert_eq!(pqc_relay.action, PeerSessionAction::Sync);
+        assert!(Arc::ptr_eq(&pqc_relay.session, &active_pqc));
+        let new_hybrid_root = [0xAA; 32];
+        pqc_relay.apply_hybrid_root_key(new_hybrid_root);
+        let published = store.commit(pqc_relay, public, || Ok(None)).unwrap();
+        assert!(Arc::ptr_eq(&published, &active_pqc));
+        assert!(published.is_pqc());
+        assert_eq!(published.root_key(), new_hybrid_root);
+    }
+
+    #[test]
+    fn revoked_ca_serial_rejected_before_weak_session_reuse() {
+        use easytier_ca::{
+            NodeCertificate, NodeRole, RevocationTombstone, SignedRevocationTombstone, TrustStore,
+            generate_keypair,
+        };
+        use crate::config::AuthMode;
+        use crate::security::{SecurityRegistry, TrustManager};
+
+        let net_name = format!("ca-revoke-session-test-{}", uuid::Uuid::new_v4());
+        let (root_sk, root_pk) = generate_keypair();
+        let trust_store = TrustStore::new(root_pk);
+        let public = [0x33u8; 32];
+        let serial = 9001u64;
+        let cert = NodeCertificate {
+            serial,
+            node_id: "peer-20".to_string(),
+            static_pubkey: public,
+            network_id: net_name.clone(),
+            virtual_ips: vec!["10.144.0.20/24".to_string()],
+            groups: vec![],
+            allowed_proxy_cidrs: vec![],
+            node_zone: String::new(),
+            role: NodeRole::Client,
+            epoch: 1,
+            not_before: 1_700_000_000,
+            not_after: 1_900_000_000,
+        };
+        let tm = Arc::new(
+            TrustManager::new(&net_name, AuthMode::CaStrict, trust_store, None).unwrap(),
+        );
+        tm.register_peer_cert(20, cert.clone());
+        SecurityRegistry::global().register(tm.clone());
+
+        let store = PeerSessionStore::new();
+        let key = SessionKey::new(net_name.clone(), 20);
+        let active = admit_private(&store, &key, public, [0x44; 32]);
+        assert!(active.is_valid());
+
+        // Revoke peer 20's certificate serial.
+        let tombstone = SignedRevocationTombstone::sign(
+            RevocationTombstone {
+                network_id: net_name.clone(),
+                serial,
+                cert_fingerprint: cert.fingerprint().unwrap(),
+                epoch: 1,
+                seq: 1,
+                issued_at: 1_750_000_000,
+                reason: "compromised".to_string(),
+            },
+            &root_sk,
+        )
+        .unwrap();
+        assert!(tm.apply_tombstone(tombstone).unwrap());
+
+        // Weak-session reuse via reserve_relay_responder, connection_only, and commit must all reject!
+        let mut pending = candidate(&store, &key, public).unwrap();
+        let err = store
+            .reserve_relay_responder(&mut pending, &public)
+            .unwrap_err();
+        assert!(err.to_string().contains("revoked"), "{err}");
+
+        let mut pending_conn = store
+            .prepare_initiator(
+                store.begin().unwrap(),
+                key.clone(),
+                PeerSessionAction::Create,
+                1,
+                Some([0x44; 32]),
+                0,
+                "aes-gcm".into(),
+                "aes-gcm".into(),
+                public,
+                true,
+            )
+            .unwrap();
+        store.reserve(&mut pending_conn).unwrap();
+        let err = store.connection_only(pending_conn, public).unwrap_err();
+        assert!(err.to_string().contains("revoked"), "{err}");
+
+        let pending_commit = candidate(&store, &key, public).unwrap();
+        let err = store.commit(pending_commit, public, || Ok(None)).unwrap_err();
+        assert!(err.to_string().contains("revoked"), "{err}");
+
+        SecurityRegistry::global().unregister(&net_name);
     }
 
     #[test]
@@ -1123,6 +1854,7 @@ mod tests {
                 "aes-gcm".to_string(),
                 Some(pubkey),
                 false,
+                true,
                 false,
             )
             .unwrap();
@@ -1163,6 +1895,7 @@ mod tests {
                 Some(pubkey),
                 false,
                 true,
+                true,
             )
             .unwrap();
         assert_eq!(upgrade_pending.action, PeerSessionAction::Sync);
@@ -1194,6 +1927,7 @@ mod tests {
                     "aes-gcm".to_string(),
                     Some(pubkey),
                     false,
+                    true,
                     false,
                 )
                 .is_err(),
@@ -1209,6 +1943,7 @@ mod tests {
                     "aes-gcm".to_string(),
                     Some(pubkey),
                     false,
+                    true,
                     false,
                 )
                 .is_err(),
@@ -1226,6 +1961,7 @@ mod tests {
                     "aes-gcm".to_string(),
                     "aes-gcm".to_string(),
                     pubkey,
+                    true,
                     false,
                 )
                 .is_err(),
@@ -1243,6 +1979,7 @@ mod tests {
                     "aes-gcm".to_string(),
                     "aes-gcm".to_string(),
                     pubkey,
+                    true,
                     false,
                 )
                 .is_err(),

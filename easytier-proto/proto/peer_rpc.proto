@@ -399,6 +399,7 @@ message RelayNoiseMsg1Pb {
   optional uint32 a_session_generation = 3;
   common.UUID a_conn_id = 4;
   string client_encryption_algorithm = 5;
+  bool protected_session = 6;
   optional bytes mlkem768_ek = 100;
 }
 
@@ -410,6 +411,7 @@ message RelayNoiseMsg2Pb {
   common.UUID b_conn_id = 7;
   common.UUID a_conn_id_echo = 8;
   string server_encryption_algorithm = 10;
+  bool protected_session = 11;
   optional bytes mlkem768_ct = 100;
 }
 

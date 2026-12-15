@@ -31,6 +31,7 @@ CASES=(
     "HandshakePolicy:HandshakePolicy_pass.cfg:pass"
     "HandshakePolicy:HandshakePolicy_neg_downgrade.cfg:fail:NoClassicalOverUntrustedProxy"
     "HandshakePolicy:HandshakePolicy_neg_missing_query.cfg:fail:NoClassicalOverUntrustedProxy"
+    "HandshakePolicy:HandshakePolicy_neg_protected_downgrade.cfg:fail:NoProtectedSessionDowngrade"
     "CrossConnector:CrossConnector_pass.cfg:pass"
     "CrossConnector:CrossConnector_neg_independent.cfg:fail:BoundedPerProtocol"
     "CrossConnector:CrossConnector_neg_cross_proto_kill.cfg:fail:NoCrossProtocolSelfKill"

@@ -6,8 +6,9 @@
  *   - Inner encryption enforcement over untrusted proxy links
  *   - Legacy (non-Noise) handshake rejection under strict PQC policy
  *   - Both initiator and responder ML-KEM-768 PQC downgrade rejection
+ *   - Protected-session (encrypted-root-v1 / protected_session) non-downgrade (#2982)
  *
- * Pinned HEAD revision: d2df88dd
+ * Pinned HEAD revision: wave1b-sec-2982-2995
  * Modeled Rust source ranges:
  *   - easytier-core/src/config/security.rs:76-107
  *       (is_untrusted_proxy_tunnel)
@@ -19,26 +20,29 @@
  *       (PeerConn::pqc_policy)
  *   - easytier-core/src/peers/conn/peer_conn.rs:651-690
  *       (enforce_proxy_encryption_policy, reject_legacy_handshake_if_strict)
- *   - easytier-core/src/peers/conn/peer_conn.rs:1383-1402
- *       (initiator Noise handshake PQC downgrade check)
- *   - easytier-core/src/peers/conn/peer_conn.rs:1595-1623
- *       (responder Noise handshake PQC downgrade check)
+ *   - easytier-core/src/peers/conn/peer_conn.rs:1281-1290,1962-1975,2090-2095
+ *       (PeerSessionStore::reject_downgrade on unprotected Noise & legacy HandShake)
+ *   - easytier-core/src/peers/conn/peer_session.rs:195-245
+ *       (PeerSessionStore::reject_downgrade, check_attempt protected non-downgrade)
  *
  * Historical / mutation controls:
- *   - HandshakePolicy_pass.cfg              (HEAD: all classification & enforcement branches active)
- *   - HandshakePolicy_neg_downgrade.cfg     (drops proxy PQC escalation ->
- *                                            MUST FAIL NoClassicalOverUntrustedProxy)
- *   - HandshakePolicy_neg_missing_query.cfg (drops ?proxy= query classification ->
- *                                            MUST FAIL NoClassicalOverUntrustedProxy)
+ *   - HandshakePolicy_pass.cfg                    (HEAD: all classification & enforcement branches active)
+ *   - HandshakePolicy_neg_downgrade.cfg           (drops proxy PQC escalation ->
+ *                                                  MUST FAIL NoClassicalOverUntrustedProxy)
+ *   - HandshakePolicy_neg_missing_query.cfg       (drops ?proxy= query classification ->
+ *                                                  MUST FAIL NoClassicalOverUntrustedProxy)
+ *   - HandshakePolicy_neg_protected_downgrade.cfg (drops protected-to-legacy downgrade check ->
+ *                                                  MUST FAIL NoProtectedSessionDowngrade)
  *)
 EXTENDS Naturals
 
 CONSTANTS
-    EnforceResponderPqc,     \* TRUE on HEAD (peer_conn.rs:1604-1619)
-    EnforceProxyEscalation,  \* TRUE on HEAD (pqc.rs:111)
-    EnforceLegacyReject,     \* TRUE on HEAD (peer_conn.rs:671-690)
-    CheckProxyQuery,         \* TRUE on HEAD (security.rs:93-103: ?proxy=<domain> classification)
-    CheckResolvedAddr        \* TRUE on HEAD (peer_conn.rs:620-625: resolved_remote_addr check)
+    EnforceResponderPqc,          \* TRUE on HEAD (peer_conn.rs)
+    EnforceProxyEscalation,       \* TRUE on HEAD (pqc.rs:111)
+    EnforceLegacyReject,          \* TRUE on HEAD (peer_conn.rs:671-690)
+    CheckProxyQuery,              \* TRUE on HEAD (security.rs:93-103: ?proxy=<domain> classification)
+    CheckResolvedAddr,            \* TRUE on HEAD (peer_conn.rs:620-625: resolved_remote_addr check)
+    EnforceProtectedNoDowngrade   \* TRUE on HEAD (#2982: peer_session.rs reject_downgrade / check_attempt)
 
 VARIABLES
     phase,                   \* "init" | "evaluated"
@@ -53,11 +57,14 @@ VARIABLES
     secureMode,              \* BOOLEAN ([secure_mode] active)
     enableEncryption,        \* BOOLEAN (flags().enable_encryption)
     handshakeKind,           \* "legacy" | "noise_classical" | "noise_pqc"
+    existingProtected,       \* BOOLEAN (PeerSessionStore already has protected=TRUE session)
+    offerProtected,          \* BOOLEAN (peer handshake advertises encrypted-root-v1 / protected_session)
     outcome                  \* "pending" | "accepted_pqc" | "accepted_classical" | "rejected"
 
 vars == <<phase, role, tunnelType, remoteHasProxyQuery, resolvedHasProxy,
           globalPqcPolicy, globalRequirePqc, requirePqcOverProxy,
-          requireEncOverProxy, secureMode, enableEncryption, handshakeKind, outcome>>
+          requireEncOverProxy, secureMode, enableEncryption, handshakeKind,
+          existingProtected, offerProtected, outcome>>
 
 Roles == {"initiator", "responder"}
 TunnelTypes == {"tcp", "udp", "tcp+proxy", "ss2022", "vless"}
@@ -89,12 +96,16 @@ EncryptionAllowed(isProxy, reqEnc, secMode, encFlag) ==
 
 \* Derived handshake decision from all policy inputs (uses implementation classifier)
 EvaluateHandshake(r, tt, hasProxyQ, hasResolvedProxy, rawPqc, globReq,
-                  reqPqcProxy, reqEncProxy, secMode, encFlag, hsKind) ==
+                  reqPqcProxy, reqEncProxy, secMode, encFlag, hsKind,
+                  existingProt, offerProt) ==
     LET isProxy == ClassifiedAsUntrustedProxy(tt, hasProxyQ, hasResolvedProxy)
         effPqc  == EffectivePqcPolicy(rawPqc, globReq, isProxy, reqPqcProxy)
         encOk   == EncryptionAllowed(isProxy, reqEncProxy, secMode, encFlag)
     IN
     IF ~encOk THEN
+        "rejected"
+    ELSE IF EnforceProtectedNoDowngrade /\ existingProt /\ ~offerProt THEN
+        \* #2982: PeerSessionStore::reject_downgrade & check_attempt
         "rejected"
     ELSE IF hsKind = "legacy" THEN
         \* peer_conn.rs:671-690
@@ -126,6 +137,8 @@ TypeOK ==
     /\ secureMode \in BOOLEAN
     /\ enableEncryption \in BOOLEAN
     /\ handshakeKind \in HandshakeKinds
+    /\ existingProtected \in BOOLEAN
+    /\ offerProtected \in BOOLEAN
     /\ outcome \in Outcomes
 
 Init ==
@@ -141,9 +154,11 @@ Init ==
     /\ secureMode = TRUE
     /\ enableEncryption = TRUE
     /\ handshakeKind = "noise_pqc"
+    /\ existingProtected = FALSE
+    /\ offerProtected = TRUE
     /\ outcome = "pending"
 
-\* Exhaustively explore every combination of role, link type, config, and peer offer.
+\* Exhaustively explore every combination of role, link type, config, session protection, and peer offer.
 RunHandshake ==
     /\ phase = "init"
     /\ \E r \in Roles,
@@ -156,7 +171,10 @@ RunHandshake ==
           reqEncProxy \in BOOLEAN,
           secMode \in BOOLEAN,
           encFlag \in BOOLEAN,
-          hsKind \in HandshakeKinds :
+          hsKind \in HandshakeKinds,
+          existingProt \in BOOLEAN,
+          offerProt \in BOOLEAN :
+        /\ (hsKind = "legacy" => offerProt = FALSE)
         /\ phase' = "evaluated"
         /\ role' = r
         /\ tunnelType' = tt
@@ -169,8 +187,11 @@ RunHandshake ==
         /\ secureMode' = secMode
         /\ enableEncryption' = encFlag
         /\ handshakeKind' = hsKind
+        /\ existingProtected' = existingProt
+        /\ offerProtected' = offerProt
         /\ outcome' = EvaluateHandshake(r, tt, hasProxyQ, hasResolvedProxy, rawPqc, globReq,
-                                        reqPqcProxy, reqEncProxy, secMode, encFlag, hsKind)
+                                        reqPqcProxy, reqEncProxy, secMode, encFlag, hsKind,
+                                        existingProt, offerProt)
 
 Quiescent ==
     /\ phase = "evaluated"
@@ -210,5 +231,11 @@ NoLegacyUnderStrictPqc ==
 NoClassicalUnderStrictGlobal ==
     (outcome = "accepted_classical") =>
         ~(globalPqcPolicy = "strict" \/ globalRequirePqc)
+
+\* #2982: Once a peer has an active protected session (encrypted-root-v1 / protected_session),
+\* no unprotected handshake (legacy or un-upgraded Noise) may ever be accepted.
+NoProtectedSessionDowngrade ==
+    (outcome \in {"accepted_classical", "accepted_pqc"}) =>
+        ~(existingProtected /\ ~offerProtected)
 
 =============================================================================
