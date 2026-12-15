@@ -1734,6 +1734,13 @@ impl PeerManagerCore {
             .unwrap_or(0)
     }
 
+    pub fn direct_udp_conn_count(&self, peer_id: PeerId) -> usize {
+        self.peers
+            .get_peer_by_id(peer_id)
+            .map(|peer| peer.direct_udp_conn_count())
+            .unwrap_or(0)
+    }
+
     pub async fn add_client_tunnel(
         &self,
         tunnel: Box<dyn Tunnel>,
@@ -1763,6 +1770,25 @@ impl PeerManagerCore {
     ) -> Result<Option<(PeerId, PeerConnId)>, Error> {
         self.peer_connection_admission
             .add_client_tunnel_with_budget(tunnel, origin, peer_id_hint, budget, reserved_peer_id)
+            .await
+    }
+
+    pub(crate) async fn add_client_tunnel_with_budget_outcome(
+        &self,
+        tunnel: Box<dyn Tunnel>,
+        origin: PeerConnectionOrigin,
+        peer_id_hint: Option<PeerId>,
+        budget: Option<crate::peers::conn::peer_map::PeerConnBudget>,
+        reserved_peer_id: Option<PeerId>,
+    ) -> Result<ClientTunnelAdmitOutcome, Error> {
+        self.peer_connection_admission
+            .add_client_tunnel_with_budget_outcome(
+                tunnel,
+                origin,
+                peer_id_hint,
+                budget,
+                reserved_peer_id,
+            )
             .await
     }
 
@@ -2245,6 +2271,12 @@ impl Drop for ReservedPeerId<'_> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientTunnelAdmitOutcome {
+    Admitted(PeerId, PeerConnId),
+    BudgetSaturated(PeerId),
+}
+
 impl PeerConnectionAdmission {
     fn new(
         my_peer_id: PeerId,
@@ -2278,7 +2310,12 @@ impl PeerConnectionAdmission {
             self.admit_client(tunnel, origin, peer_id_hint, None, None),
         )
         .await??;
-        Ok(admitted.expect("unbounded client tunnel admission always admits"))
+        match admitted {
+            ClientTunnelAdmitOutcome::Admitted(peer_id, conn_id) => Ok((peer_id, conn_id)),
+            ClientTunnelAdmitOutcome::BudgetSaturated(_) => {
+                unreachable!("unbounded client tunnel admission always admits")
+            }
+        }
     }
 
     pub async fn add_client_tunnel_with_budget(
@@ -2289,6 +2326,29 @@ impl PeerConnectionAdmission {
         budget: Option<crate::peers::conn::peer_map::PeerConnBudget>,
         reserved_peer_id: Option<PeerId>,
     ) -> Result<Option<(PeerId, PeerConnId)>, Error> {
+        match self
+            .add_client_tunnel_with_budget_outcome(
+                tunnel,
+                origin,
+                peer_id_hint,
+                budget,
+                reserved_peer_id,
+            )
+            .await?
+        {
+            ClientTunnelAdmitOutcome::Admitted(peer_id, conn_id) => Ok(Some((peer_id, conn_id))),
+            ClientTunnelAdmitOutcome::BudgetSaturated(_) => Ok(None),
+        }
+    }
+
+    pub async fn add_client_tunnel_with_budget_outcome(
+        &self,
+        tunnel: Box<dyn Tunnel>,
+        origin: PeerConnectionOrigin,
+        peer_id_hint: Option<PeerId>,
+        budget: Option<crate::peers::conn::peer_map::PeerConnBudget>,
+        reserved_peer_id: Option<PeerId>,
+    ) -> Result<ClientTunnelAdmitOutcome, Error> {
         crate::foundation::time::timeout(
             ADMISSION_TIMEOUT,
             self.admit_client(tunnel, origin, peer_id_hint, budget, reserved_peer_id),
@@ -2303,7 +2363,7 @@ impl PeerConnectionAdmission {
         peer_id_hint: Option<PeerId>,
         budget: Option<crate::peers::conn::peer_map::PeerConnBudget>,
         reserved_peer_id: Option<PeerId>,
-    ) -> Result<Option<(PeerId, PeerConnId)>, Error> {
+    ) -> Result<ClientTunnelAdmitOutcome, Error> {
         let mut peer = PeerConn::new_with_peer_id_hint_and_origin(
             self.my_peer_id,
             self.context.clone(),
@@ -2340,7 +2400,7 @@ impl PeerConnectionAdmission {
             )
             .await?
             else {
-                return Ok(None);
+                return Ok(ClientTunnelAdmitOutcome::BudgetSaturated(peer_id));
             };
             self.recent_traffic.clear(peer_id);
         } else {
@@ -2350,10 +2410,10 @@ impl PeerConnectionAdmission {
                 .add_new_peer_conn_with_budget(peer, budget.as_ref(), reserved_peer_id)
                 .await?;
             if !admitted {
-                return Ok(None);
+                return Ok(ClientTunnelAdmitOutcome::BudgetSaturated(peer_id));
             }
         }
-        Ok(Some((peer_id, conn_id)))
+        Ok(ClientTunnelAdmitOutcome::Admitted(peer_id, conn_id))
     }
 
     #[tracing::instrument(ret, skip(self, tunnel))]

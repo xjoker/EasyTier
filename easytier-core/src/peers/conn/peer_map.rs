@@ -61,6 +61,8 @@ pub enum PeerConnBudget {
     Direct { target: usize },
     /// Multi-TCP direct connection cap (checks both direct TCP and aggregate direct counts).
     DirectTcp { target: usize, min_total: usize },
+    /// Direct UDP connection cap (allows adding a UDP direct tunnel alongside an existing TCP one).
+    DirectUdp { target: usize, min_total: usize },
     /// Outbound (`is_client`) direct connections matching a specific tunnel protocol/type.
     /// Used by manual connectors so a single-conn URL (e.g. `tcp://`) is never killed
     /// because a different protocol URL (e.g. `udp://`) or an incoming server conn exists.
@@ -184,6 +186,12 @@ impl PeerMap {
                 live_tcp.saturating_add(inflight) < *target
                     || live_total.saturating_add(inflight) < *min_total
             }
+            PeerConnBudget::DirectUdp { target, min_total } => {
+                let live_udp = peer.as_ref().map_or(0, |p| p.direct_udp_conn_count());
+                let live_total = peer.as_ref().map_or(0, |p| p.direct_conn_count());
+                live_udp.saturating_add(inflight) < *target
+                    || live_total.saturating_add(inflight) < *min_total
+            }
             PeerConnBudget::DirectClientProtocol {
                 tunnel_type,
                 target,
@@ -227,6 +235,9 @@ impl PeerMap {
             PeerConnBudget::DirectTcp { target, min_total } => {
                 peer.direct_tcp_conn_count() > *target && peer.direct_conn_count() > *min_total
             }
+            PeerConnBudget::DirectUdp { target, min_total } => {
+                peer.direct_udp_conn_count() > *target && peer.direct_conn_count() > *min_total
+            }
             PeerConnBudget::DirectClientProtocol {
                 tunnel_type,
                 target,
@@ -246,6 +257,31 @@ impl PeerMap {
             .inflight
             .get(&peer_id)
             .map_or(0, |v| *v)
+    }
+
+    /// Returns `true` if `peer_id` already has live connections meeting or exceeding `budget`.
+    /// Used by manual connectors to keep redundant sibling URLs (e.g. IPv4 + IPv6 for the same
+    /// peer and protocol) in hot standby instead of redialing at 1 Hz.
+    pub fn is_budget_satisfied(&self, peer_id: PeerId, budget: &PeerConnBudget) -> bool {
+        let Some(peer) = self.get_peer_by_id(peer_id) else {
+            return false;
+        };
+        match budget {
+            PeerConnBudget::Direct { target } => peer.direct_conn_count() >= *target,
+            PeerConnBudget::DirectTcp { target, min_total } => {
+                peer.direct_tcp_conn_count() >= *target && peer.direct_conn_count() >= *min_total
+            }
+            PeerConnBudget::DirectUdp { target, min_total } => {
+                peer.direct_udp_conn_count() >= *target && peer.direct_conn_count() >= *min_total
+            }
+            PeerConnBudget::DirectClientProtocol {
+                tunnel_type,
+                target,
+            } => peer.direct_client_conn_count_for_tunnel_type(tunnel_type) >= *target,
+            PeerConnBudget::DirectClientSameProtocol { target } => {
+                peer.direct_conn_count() >= *target
+            }
+        }
     }
 
     pub async fn add_new_peer_conn(&self, peer_conn: PeerConn) -> Result<(), Error> {

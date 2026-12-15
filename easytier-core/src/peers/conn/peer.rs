@@ -930,6 +930,22 @@ impl Peer {
             .count()
     }
 
+    pub fn direct_udp_conn_count(&self) -> usize {
+        self.conns
+            .iter()
+            .filter(|entry| {
+                let conn = entry.value();
+                !conn.is_closed()
+                    && !conn.is_hole_punched()
+                    && conn
+                        .get_conn_info()
+                        .tunnel
+                        .as_ref()
+                        .is_some_and(|t| t.tunnel_type == "udp")
+            })
+            .count()
+    }
+
     pub(crate) fn has_direct_attached_conn(&self) -> bool {
         self.conns.iter().any(|entry| {
             let conn = entry.value();

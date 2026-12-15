@@ -704,6 +704,10 @@ struct ManualConnectorState {
     connectors: DashSet<Url>,
     reconnecting: DashSet<Url>,
     removed: DashSet<Url>,
+    /// Remembers the `PeerId` observed for each manual connector URL so redundant sibling
+    /// URLs (e.g. IPv4 + IPv6 for the same peer and protocol) stay in hot standby while
+    /// that peer already satisfies the protocol connection budget instead of redialing at 1 Hz.
+    url_peer_ids: dashmap::DashMap<Url, crate::config::PeerId>,
     // The same lock guards connector ownership, retries, and reconnect transitions.
     state_lock: Mutex<ConnectorControl>,
 }
@@ -726,6 +730,7 @@ impl ManualConnectorState {
     fn deactivate(&self, url: &Url, control: &mut ConnectorControl) {
         control.retries.remove(url);
         self.connectors.remove(url);
+        self.url_peer_ids.remove(url);
         if self.reconnecting.contains(url) {
             self.removed.insert(url.clone());
         }
@@ -989,6 +994,12 @@ where
                     };
                     for url in take_dead_connectors_for_reconnect(&data.state, |url| {
                         client_url_is_alive(&peer_manager, data.host.as_ref(), url)
+                            || sibling_peer_budget_satisfied(
+                                &data.state,
+                                &peer_manager,
+                                data.host.as_ref(),
+                                url,
+                            )
                     }) {
                         let task_data = data.clone();
                         let reservation =
@@ -1088,6 +1099,29 @@ fn client_url_is_alive<H: ManualConnectorHost + ?Sized>(
         return live_conn_count_for_url(peer_manager, url) >= desired;
     }
     true
+}
+
+/// Returns `true` if `url` previously connected to (or was budget-saturated by) a `PeerId`
+/// whose live connections already satisfy this URL's protocol budget (e.g., an IPv4 + IPv6
+/// dual-stack peer configured with two manual URLs of the same protocol). Keeping the
+/// redundant sibling URL in hot standby avoids 1 Hz handshake / zombie-UDP storms while
+/// resuming within 1 tick as soon as the active connection to that peer drops.
+fn sibling_peer_budget_satisfied<H: ManualConnectorHost + ?Sized>(
+    state: &ManualConnectorState,
+    peer_manager: &PeerManagerCore,
+    host: &H,
+    url: &Url,
+) -> bool {
+    let Some(peer_id) = state.url_peer_ids.get(url).map(|entry| *entry.value()) else {
+        return false;
+    };
+    let pre_budget = manual_pre_admit_budget(host, url);
+    let local_map = peer_manager.get_peer_map();
+    if local_map.is_budget_satisfied(peer_id, &pre_budget) {
+        return true;
+    }
+    let foreign_map = peer_manager.get_foreign_network_client().get_peer_map();
+    foreign_map.is_budget_satisfied(peer_id, &pre_budget)
 }
 
 async fn resolve_manual_endpoint(
@@ -1475,6 +1509,7 @@ where
         started_at,
         connect_timeout,
         &remaining_slots,
+        Some(&data.state.url_peer_ids),
     )
     .await?;
     Ok(())
@@ -1490,6 +1525,7 @@ async fn admit_manual_tunnel<H: ManualConnectorHost + ?Sized>(
     started_at: Instant,
     connect_timeout: Duration,
     remaining_slots: &Arc<ManualSlotBudget>,
+    url_peer_ids: Option<&dashmap::DashMap<Url, crate::config::PeerId>>,
 ) -> anyhow::Result<Option<(crate::config::PeerId, crate::peers::conn::peer_conn::PeerConnId)>> {
     if missing_conns_for_url(peer_manager, host, normalized_url) == 0 {
         remaining_slots.close();
@@ -1503,6 +1539,9 @@ async fn admit_manual_tunnel<H: ManualConnectorHost + ?Sized>(
         match known_map.try_reserve_conn_slot(known_peer_id, &pre_budget) {
             Some(guard) => (Some(guard), Some(known_peer_id)),
             None => {
+                if let Some(cache) = url_peer_ids {
+                    cache.insert(normalized_url.clone(), known_peer_id);
+                }
                 remaining_slots.close();
                 drop(tunnel);
                 return Ok(None);
@@ -1520,25 +1559,40 @@ async fn admit_manual_tunnel<H: ManualConnectorHost + ?Sized>(
     let post_budget = manual_post_admit_budget(host, normalized_url);
     let post_budget_for_admit = post_budget.clone();
     let peer_manager_for_handshake = peer_manager.clone();
-    let Some((peer_id, conn_id)) =
-        with_timeout_budget("handshake", started_at, connect_timeout, async move {
-            peer_manager_for_handshake
-                .add_client_tunnel_with_budget(
-                    tunnel,
-                    PeerConnectionOrigin::Manual,
-                    None,
-                    Some(post_budget_for_admit),
-                    reserved_peer_id,
-                )
-                .await
-                .map_err(anyhow::Error::from)
-        })
-        .await?
-    else {
-        drop(peer_slot_guard);
-        remaining_slots.close();
-        slot_guard.commit();
-        return Ok(None);
+    let outcome = with_timeout_budget("handshake", started_at, connect_timeout, async move {
+        peer_manager_for_handshake
+            .add_client_tunnel_with_budget_outcome(
+                tunnel,
+                PeerConnectionOrigin::Manual,
+                None,
+                Some(post_budget_for_admit),
+                reserved_peer_id,
+            )
+            .await
+            .map_err(anyhow::Error::from)
+    })
+    .await?;
+    let (peer_id, conn_id) = match outcome {
+        crate::peers::peer_manager::ClientTunnelAdmitOutcome::Admitted(peer_id, conn_id) => {
+            if let Some(cache) = url_peer_ids {
+                cache.insert(normalized_url.clone(), peer_id);
+            }
+            (peer_id, conn_id)
+        }
+        crate::peers::peer_manager::ClientTunnelAdmitOutcome::BudgetSaturated(peer_id) => {
+            if let Some(cache) = url_peer_ids {
+                cache.insert(normalized_url.clone(), peer_id);
+            }
+            drop(peer_slot_guard);
+            remaining_slots.close();
+            slot_guard.commit();
+            tracing::debug!(
+                peer_id,
+                url = %crate::config::redact_url_for_log(requested_url),
+                "manual connector sibling url entered standby because peer protocol budget is satisfied"
+            );
+            return Ok(None);
+        }
     };
     drop(peer_slot_guard);
     let target_map = {
@@ -2924,6 +2978,7 @@ mod tests {
             Instant::now(),
             Duration::from_secs(2),
             &udp_slots,
+            None,
         )
         .await;
         assert!(res_c.unwrap().is_some());
@@ -2981,6 +3036,7 @@ mod tests {
             Instant::now(),
             Duration::from_secs(2),
             &tcp_slots,
+            None,
         )
         .await;
         assert!(
@@ -3086,6 +3142,7 @@ mod tests {
             Instant::now(),
             Duration::from_secs(2),
             &slots,
+            None,
         )
         .await
         .unwrap();
@@ -3106,6 +3163,163 @@ mod tests {
         assert!(
             dead.is_empty(),
             "live uppercase manual connector must not be re-queued for reconnect: {dead:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dual_stack_sibling_manual_url_enters_standby_without_reconnect_storm() {
+        use crate::config::peers::PeerRuntimeSnapshot;
+        use crate::host::packet::host_packet_channel;
+        use crate::peers::peer_manager::{PeerManagerCore, PortablePeerManagerConfig};
+        use crate::tunnel::ring::create_ring_tunnel_pair;
+
+        struct DualStackHost;
+
+        #[async_trait]
+        impl VirtualTcpSocketFactory for DualStackHost {
+            type Socket = crate::host::testkit::TestTcpSocket;
+            async fn connect_tcp(
+                &self,
+                _options: crate::socket::tcp::TcpConnectOptions,
+            ) -> anyhow::Result<Self::Socket> {
+                unreachable!()
+            }
+        }
+
+        #[async_trait]
+        impl VirtualUdpSocketFactory for DualStackHost {
+            type Socket = crate::host::testkit::TestUdpSocket;
+            async fn bind_udp(&self, _options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
+                unreachable!()
+            }
+        }
+
+        #[async_trait]
+        impl ManualConnectorHost for DualStackHost {
+            async fn local_addr_for_remote(
+                &self,
+                _remote_addr: SocketAddr,
+                _context: SocketContext,
+            ) -> anyhow::Result<SocketAddr> {
+                unreachable!()
+            }
+            async fn interface_addrs(&self) -> anyhow::Result<ManualInterfaceAddrs> {
+                unreachable!()
+            }
+        }
+
+        let v4_url: Url = "udp://203.0.113.1:14010".parse().unwrap();
+        let v6_url: Url = "udp://[2001:db8::1]:14010".parse().unwrap();
+
+        let (client_tx, _client_rx) = host_packet_channel();
+        let (server_tx, _server_rx) = host_packet_channel();
+        let mut client_cfg = PortablePeerManagerConfig::new(PeerRuntimeSnapshot::default().runtime);
+        client_cfg.snapshot.security.require_pqc_over_proxy = false;
+        let mut server_cfg = PortablePeerManagerConfig::new(PeerRuntimeSnapshot::default().runtime);
+        server_cfg.snapshot.security.require_pqc_over_proxy = false;
+        let client_pm =
+            Arc::new(PeerManagerCore::new_portable_for_test(client_cfg, client_tx).unwrap());
+        let server_pm =
+            Arc::new(PeerManagerCore::new_portable_for_test(server_cfg, server_tx).unwrap());
+        let host = DualStackHost;
+        let state = ManualConnectorState::default();
+        state.add_configured(v4_url.clone());
+        state.add_configured(v6_url.clone());
+
+        // 1. IPv4 UDP connects and is admitted.
+        let (c1, s1) = create_ring_tunnel_pair();
+        let t1: Box<dyn Tunnel> = Box::new(ResolvedManualTunnel {
+            inner: c1,
+            info: TunnelInfo {
+                tunnel_type: "udp".to_owned(),
+                local_addr: None,
+                remote_addr: Some(v4_url.clone().into()),
+                resolved_remote_addr: None,
+            },
+        });
+        let spm1 = server_pm.clone();
+        let sh1 = tokio::spawn(async move { spm1.add_tunnel_as_server(s1).await });
+        let admitted1 = admit_manual_tunnel(
+            &client_pm,
+            &host,
+            &v4_url,
+            &v4_url,
+            t1,
+            Instant::now(),
+            Duration::from_secs(2),
+            &ManualSlotBudget::new(1),
+            Some(&state.url_peer_ids),
+        )
+        .await
+        .unwrap();
+        let (peer_id, conn_id1) = admitted1.expect("v4 udp must be admitted");
+        assert_eq!(state.url_peer_ids.get(&v4_url).map(|e| *e), Some(peer_id));
+        sh1.await.unwrap().unwrap();
+
+        // 2. Sibling IPv6 UDP hits protocol budget saturation for the same peer_id and learns peer_id.
+        let (c2, s2) = create_ring_tunnel_pair();
+        let t2: Box<dyn Tunnel> = Box::new(ResolvedManualTunnel {
+            inner: c2,
+            info: TunnelInfo {
+                tunnel_type: "udp".to_owned(),
+                local_addr: None,
+                remote_addr: Some(v6_url.clone().into()),
+                resolved_remote_addr: None,
+            },
+        });
+        let spm2 = server_pm.clone();
+        let sh2 = tokio::spawn(async move { spm2.add_tunnel_as_server(s2).await });
+        let admitted2 = admit_manual_tunnel(
+            &client_pm,
+            &host,
+            &v6_url,
+            &v6_url,
+            t2,
+            Instant::now(),
+            Duration::from_secs(2),
+            &ManualSlotBudget::new(1),
+            Some(&state.url_peer_ids),
+        )
+        .await
+        .unwrap();
+        assert!(admitted2.is_none(), "sibling v6 udp must not exceed protocol budget");
+        assert_eq!(state.url_peer_ids.get(&v6_url).map(|e| *e), Some(peer_id));
+        let _ = sh2.await;
+
+        // 3. Reconnect polling must keep v6 in hot standby (0 reconnect storm!).
+        let dead = take_dead_connectors_for_reconnect(&state, |url| {
+            client_url_is_alive(&client_pm, &host, url)
+                || sibling_peer_budget_satisfied(&state, &client_pm, &host, url)
+        });
+        assert!(
+            dead.is_empty(),
+            "sibling dual-stack manual URL must stay in standby while primary is live: {dead:?}"
+        );
+
+        // 4. When primary IPv4 drops, sibling IPv6 immediately wakes up for reconnect!
+        client_pm
+            .get_peer_map()
+            .close_peer_conn(peer_id, &conn_id1)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while client_pm
+                .get_peer_map()
+                .get_peer_by_id(peer_id)
+                .is_some_and(|p| p.has_live_conns())
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let dead_after_drop = take_dead_connectors_for_reconnect(&state, |url| {
+            client_url_is_alive(&client_pm, &host, url)
+                || sibling_peer_budget_satisfied(&state, &client_pm, &host, url)
+        });
+        assert!(
+            dead_after_drop.contains(&v6_url),
+            "sibling v6 url must wake up immediately when primary v4 drops: {dead_after_drop:?}"
         );
     }
 }

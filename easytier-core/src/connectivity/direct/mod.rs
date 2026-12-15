@@ -127,6 +127,8 @@ fn peer_needs_direct_conns(
     } else {
         peer_manager.direct_conn_count(peer_id) < target_conns
             || (tcp_target > 1 && peer_manager.direct_tcp_conn_count(peer_id) < tcp_target)
+            || (peer_manager.direct_tcp_conn_count(peer_id) > 0
+                && peer_manager.direct_udp_conn_count(peer_id) == 0)
     }
 }
 
@@ -698,6 +700,7 @@ where
             proxy_zone,
             tcp_target,
         );
+        let has_udp_listener = available_listeners.iter().any(|l| l.scheme() == "udp");
         let mut last_error: Option<anyhow::Error> = None;
 
         while !available_listeners.is_empty() {
@@ -705,13 +708,19 @@ where
             let need_tcp = !is_zone_proxied
                 && tcp_target > 1
                 && self.peer_manager.direct_tcp_conn_count(dst_peer_id) < tcp_target;
-            if !need_any && !need_tcp {
+            let need_udp = !is_zone_proxied
+                && has_udp_listener
+                && self.peer_manager.direct_udp_conn_count(dst_peer_id) == 0;
+            if !need_any && !need_tcp && !need_udp {
                 return Ok(());
             }
 
             let listener = available_listeners.last().expect("non-empty listener list");
             let current_scheme = listener.scheme().to_owned();
-            if !need_any && current_scheme != "tcp" {
+            if !need_any
+                && !(need_tcp && current_scheme == "tcp")
+                && !(need_udp && current_scheme == "udp")
+            {
                 while available_listeners
                     .last()
                     .is_some_and(|listener| listener.scheme() == current_scheme)
@@ -721,9 +730,18 @@ where
                 continue;
             }
             let is_multi_tcp_scheme = !is_zone_proxied && tcp_target > 1 && current_scheme == "tcp";
+            let is_udp_upgrade_scheme =
+                !is_zone_proxied && has_udp_listener && current_scheme == "udp";
             let missing_slots = if is_multi_tcp_scheme {
                 tcp_target
                     .saturating_sub(self.peer_manager.direct_tcp_conn_count(dst_peer_id))
+                    .max(
+                        target_conns
+                            .saturating_sub(self.peer_manager.direct_conn_count(dst_peer_id)),
+                    )
+            } else if is_udp_upgrade_scheme {
+                1usize
+                    .saturating_sub(self.peer_manager.direct_udp_conn_count(dst_peer_id))
                     .max(
                         target_conns
                             .saturating_sub(self.peer_manager.direct_conn_count(dst_peer_id)),
@@ -732,7 +750,13 @@ where
                 target_conns.saturating_sub(self.peer_manager.direct_conn_count(dst_peer_id))
             };
             if missing_slots == 0 {
-                return Ok(());
+                while available_listeners
+                    .last()
+                    .is_some_and(|listener| listener.scheme() == current_scheme)
+                {
+                    available_listeners.pop();
+                }
+                continue;
             }
             let remaining_slots = SlotBudget::new(missing_slots);
 
@@ -811,19 +835,28 @@ where
                 );
             }
             let (reached, batch_error) = race_direct_connect_tasks(&mut tasks, || {
-                !peer_needs_direct_conns(
+                if is_udp_upgrade_scheme {
+                    self.peer_manager.direct_udp_conn_count(dst_peer_id) >= 1
+                } else if is_multi_tcp_scheme {
+                    self.peer_manager.direct_tcp_conn_count(dst_peer_id) >= tcp_target
+                        && self.peer_manager.direct_conn_count(dst_peer_id) >= target_conns
+                } else {
+                    self.peer_manager.direct_conn_count(dst_peer_id) >= target_conns
+                }
+            })
+            .await;
+            if let Some(err) = batch_error {
+                last_error = Some(err);
+            }
+            if reached
+                && !peer_needs_direct_conns(
                     &self.peer_manager,
                     dst_peer_id,
                     target_conns,
                     tcp_target,
                     is_zone_proxied,
                 )
-            })
-            .await;
-            if let Some(err) = batch_error {
-                last_error = Some(err);
-            }
-            if reached {
+            {
                 return Ok(());
             }
         }
@@ -834,6 +867,14 @@ where
             tcp_target,
             is_zone_proxied,
         ) {
+            return Ok(());
+        }
+        // If we already have a working TCP direct connection and only the opportunistic UDP
+        // upgrade was unavailable (e.g. peer has no UDP listener or UDP is blocked), blacklist
+        // the peer for the normal cooldown instead of retrying every loop interval.
+        if !is_zone_proxied && self.peer_manager.direct_conn_count(dst_peer_id) >= target_conns {
+            self.peer_blacklist
+                .insert(dst_peer_id, DIRECT_CONNECTOR_BLACKLIST_TIMEOUT);
             return Ok(());
         }
         Err(last_error.unwrap_or_else(|| {
@@ -1004,10 +1045,13 @@ where
             .is_some_and(|u| u.query_pairs().any(|(k, v)| k == "proxy" && !v.is_empty()));
         let tcp_target = configured_tcp_conns();
         let is_multi_tcp = !has_proxy_param && tcp_target > 1 && url.starts_with("tcp://");
+        let is_udp_upgrade = !has_proxy_param && url.starts_with("udp://");
         let reached_target = || {
             remaining_slots.is_exhausted()
                 || if is_multi_tcp {
                     self.peer_manager.direct_tcp_conn_count(dst_peer_id) >= tcp_target
+                } else if is_udp_upgrade {
+                    self.peer_manager.direct_udp_conn_count(dst_peer_id) >= 1
                 } else {
                     self.peer_manager.direct_conn_count(dst_peer_id) >= target_conns
                 }
@@ -1456,6 +1500,15 @@ where
         let budget = if is_multi_tcp {
             PeerConnBudget::DirectTcp {
                 target: tcp_target,
+                min_total: target_conns,
+            }
+        } else if tunnel
+            .info()
+            .as_ref()
+            .is_some_and(|i| i.tunnel_type == "udp")
+        {
+            PeerConnBudget::DirectUdp {
+                target: 1,
                 min_total: target_conns,
             }
         } else {
