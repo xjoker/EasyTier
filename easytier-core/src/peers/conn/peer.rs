@@ -9,6 +9,7 @@ use std::{
 };
 
 use arc_swap::ArcSwapOption;
+use atomic_shim::AtomicU64;
 use crossbeam_utils::atomic::AtomicCell;
 use dashmap::{DashMap, DashSet};
 use parking_lot::{Mutex, RwLock};
@@ -56,6 +57,38 @@ const SAFE_WECMP_RTT_DELTA_US: u64 = 15_000;
 const INTERACTIVE_UDP_BUDGET_BYTES_PER_SEC: u64 = 32_000;
 const INTERACTIVE_UDP_BUDGET_BURST_BYTES: u64 = 16 * 1024;
 const INTERACTIVE_UDP_MAX_PROBE_LOSS: f64 = 0.02;
+const SINGLE_CONN_FLOW_CACHE_SLOTS: usize = 64;
+
+fn new_single_conn_flow_cache() -> Arc<[AtomicU64; SINGLE_CONN_FLOW_CACHE_SLOTS]> {
+    Arc::new(std::array::from_fn(|_| AtomicU64::new(0)))
+}
+
+fn clear_single_conn_flow_cache(cache: &[AtomicU64; SINGLE_CONN_FLOW_CACHE_SLOTS]) {
+    for slot in cache {
+        slot.store(0, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn flow_key_tag(key: FlowKey) -> u64 {
+    const K: u64 = 0x517cc1b727220a95;
+    let mut h = (key.protocol as u64).wrapping_mul(K);
+    for addr in [key.src, key.dst] {
+        h = (h.rotate_left(5) ^ (addr.port() as u64)).wrapping_mul(K);
+        match addr.ip() {
+            std::net::IpAddr::V4(v4) => {
+                h = (h.rotate_left(5) ^ (u32::from(v4) as u64)).wrapping_mul(K);
+            }
+            std::net::IpAddr::V6(v6) => {
+                let bits = u128::from(v6);
+                h = (h.rotate_left(5) ^ (bits as u64)).wrapping_mul(K);
+                h = (h.rotate_left(5) ^ ((bits >> 64) as u64)).wrapping_mul(K);
+            }
+        }
+    }
+    // Non-zero tag so 0 always represents an empty cache slot.
+    h | 1
+}
 
 fn interactive_udp_budget() -> &'static crate::foundation::token_bucket::TokenBucket {
     static BUCKET: std::sync::OnceLock<Arc<crate::foundation::token_bucket::TokenBucket>> =
@@ -174,6 +207,8 @@ pub struct Peer {
 
     default_conn: Arc<ArcSwapOption<PeerConn>>,
     default_conn_update_lock: Arc<Mutex<()>>,
+    conn_count: Arc<AtomicUsize>,
+    single_conn_flow_cache: Arc<[AtomicU64; SINGLE_CONN_FLOW_CACHE_SLOTS]>,
     flow_bindings: Mutex<FlowBindings>,
     data_active: Arc<AtomicBool>,
     peer_identity_type: Arc<AtomicCell<Option<PeerIdentityType>>>,
@@ -201,6 +236,8 @@ impl Peer {
         let connection_binding_copy = connection_binding.clone();
         let default_conn = Arc::new(ArcSwapOption::empty());
         let default_conn_update_lock = Arc::new(Mutex::new(()));
+        let conn_count = Arc::new(AtomicUsize::new(0));
+        let single_conn_flow_cache = new_single_conn_flow_cache();
         let data_active = Arc::new(AtomicBool::new(false));
         let flow_bindings = Mutex::new(FlowBindings::default());
 
@@ -209,6 +246,8 @@ impl Peer {
         let context_copy = context.clone();
         let default_conn_copy = default_conn.clone();
         let default_conn_update_lock_copy = default_conn_update_lock.clone();
+        let conn_count_copy = conn_count.clone();
+        let single_conn_flow_cache_copy = single_conn_flow_cache.clone();
         let close_event_listener = AbortOnDropHandle::new(tokio::spawn(
             async move {
                 loop {
@@ -228,6 +267,8 @@ impl Peer {
                                 let _update_guard = default_conn_update_lock_copy.lock();
                                 let removed_conn = conns_copy.remove(&ret);
                                 if let Some((_, conn)) = removed_conn.as_ref() {
+                                    conn_count_copy.fetch_sub(1, Ordering::Release);
+                                    clear_single_conn_flow_cache(&single_conn_flow_cache_copy);
                                     let cached_conn = default_conn_copy.load();
                                     if cached_conn
                                         .as_ref()
@@ -270,6 +311,7 @@ impl Peer {
         let default_conn_copy = default_conn.clone();
         let data_active_copy = data_active.clone();
         let default_conn_update_lock_copy = default_conn_update_lock.clone();
+        let single_conn_flow_cache_copy = single_conn_flow_cache.clone();
         let default_conn_update_task = AbortOnDropHandle::new(tokio::spawn(async move {
             let mut switch_guard = SwitchGuard::default();
             loop {
@@ -328,6 +370,7 @@ impl Peer {
                     option(&best),
                 ) {
                     default_conn_copy.store(Some(best.clone()));
+                    clear_single_conn_flow_cache(&single_conn_flow_cache_copy);
                     drop(guard);
                     monitor.record_switch(
                         (best.get_my_peer_id(), peer_node_id),
@@ -352,6 +395,8 @@ impl Peer {
             shutdown_notifier,
             default_conn,
             default_conn_update_lock,
+            conn_count,
+            single_conn_flow_cache,
             flow_bindings,
             data_active,
             peer_identity_type,
@@ -464,17 +509,31 @@ impl Peer {
         }
         conn.start_pingpong();
         let conn_id = conn.get_conn_id();
-        self.conns.insert(conn_id, Arc::new(conn));
+        if self.conns.insert(conn_id, Arc::new(conn)).is_none() {
+            let prev = self.conn_count.fetch_add(1, Ordering::AcqRel);
+            if prev == 0 {
+                clear_single_conn_flow_cache(&self.single_conn_flow_cache);
+            } else if prev == 1 {
+                let now = Instant::now();
+                let mut flows = self.flow_bindings.lock();
+                for binding in flows.buckets.values_mut() {
+                    binding.last_active = now;
+                }
+            }
+        }
         if self.is_evicted() {
             let _update_guard = self.default_conn_update_lock.lock();
-            if let Some((_, removed_conn)) = self.conns.remove(&conn_id)
-                && self
+            if let Some((_, removed_conn)) = self.conns.remove(&conn_id) {
+                self.conn_count.fetch_sub(1, Ordering::Release);
+                clear_single_conn_flow_cache(&self.single_conn_flow_cache);
+                if self
                     .default_conn
                     .load()
                     .as_ref()
                     .is_some_and(|cached| Arc::ptr_eq(cached, &removed_conn))
-            {
-                self.default_conn.store(None);
+                {
+                    self.default_conn.store(None);
+                }
             }
             PathQualityRegistry::global().remove_conn(&conn_id);
             return Err(Error::Other(anyhow::anyhow!(
@@ -518,6 +577,7 @@ impl Peer {
 
         if let Some(conn) = selected.as_ref() {
             self.default_conn.store(Some(conn.clone()));
+            clear_single_conn_flow_cache(&self.single_conn_flow_cache);
         }
         selected
     }
@@ -598,7 +658,42 @@ impl Peer {
             .map(|entry| entry.value().clone())
     }
 
+    #[inline]
+    fn record_single_conn_flow_if_needed(&self, key: FlowKey, conn_id: PeerConnId, pkt_len: usize) {
+        let tag = flow_key_tag(key);
+        let slot = (tag as usize) & (SINGLE_CONN_FLOW_CACHE_SLOTS - 1);
+        if self.single_conn_flow_cache[slot].load(Ordering::Relaxed) == tag {
+            return;
+        }
+        self.record_single_conn_flow_slow(key, conn_id, pkt_len, slot, tag);
+    }
+
+    #[cold]
+    fn record_single_conn_flow_slow(
+        &self,
+        key: FlowKey,
+        conn_id: PeerConnId,
+        pkt_len: usize,
+        slot: usize,
+        tag: u64,
+    ) {
+        let now = Instant::now();
+        let pkt_bytes = (pkt_len.max(64)) as u64;
+        let mut flows = self.flow_bindings.lock();
+        let bucket = flows.bucket(key);
+        flows.bind(bucket, conn_id, now, pkt_bytes, false);
+        self.single_conn_flow_cache[slot].store(tag, Ordering::Relaxed);
+    }
+
     fn select_flow_conn(&self, key: FlowKey, pkt_len: usize) -> Option<ArcPeerConn> {
+        if self.conn_count.load(Ordering::Acquire) <= 1 {
+            let conn = match self.default_conn.load_full() {
+                Some(conn) if !conn.is_closed() => conn,
+                _ => self.select_conn()?,
+            };
+            self.record_single_conn_flow_if_needed(key, conn.get_conn_id(), pkt_len);
+            return Some(conn);
+        }
         let now = Instant::now();
         let pkt_bytes = (pkt_len.max(64)) as u64;
         let always_interactive = is_always_interactive_flow(key);
@@ -687,6 +782,23 @@ impl Peer {
         }
         if let Some(key) = msg.flow_key {
             let pkt_len = msg.buf_len();
+            if self.conn_count.load(Ordering::Acquire) <= 1 {
+                let default_conn = self.default_conn.load();
+                if let Some(conn) = default_conn.as_ref()
+                    && !conn.is_closed()
+                {
+                    self.record_single_conn_flow_if_needed(key, conn.get_conn_id(), pkt_len);
+                    conn.send_msg(msg).await?;
+                    return Ok(None);
+                }
+                drop(default_conn);
+                let Some(conn) = self.select_conn() else {
+                    return Ok(Some(msg));
+                };
+                self.record_single_conn_flow_if_needed(key, conn.get_conn_id(), pkt_len);
+                conn.send_msg(msg).await?;
+                return Ok(None);
+            }
             let Some(conn) = self.select_flow_conn(key, pkt_len) else {
                 return Ok(Some(msg));
             };
@@ -824,6 +936,8 @@ impl Peer {
             let _update_guard = self.default_conn_update_lock.lock();
             let removed_conn = self.conns.remove(conn_id);
             if let Some((_, conn)) = removed_conn.as_ref() {
+                self.conn_count.fetch_sub(1, Ordering::Release);
+                clear_single_conn_flow_cache(&self.single_conn_flow_cache);
                 let cached_conn = self.default_conn.load();
                 if cached_conn
                     .as_ref()

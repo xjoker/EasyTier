@@ -2097,6 +2097,7 @@ impl PeerManagerCore {
             self.context.clone(),
             self.is_secure_mode_enabled,
             self.route.clone(),
+            self.route_algo_inst.ospf_route(),
             self.exit_nodes.clone(),
             is_credential_node,
             self.traffic_metrics.clone(),
@@ -3684,6 +3685,7 @@ pub(crate) struct PeerPacketRouter {
     context: ArcPeerContext,
     secure_mode_enabled: bool,
     route: ArcRoute,
+    ospf_route: Option<Arc<PeerRoute>>,
     exit_nodes: Arc<RwLock<Vec<IpAddr>>>,
     is_credential_node: bool,
     traffic_metrics: Arc<TrafficMetricRecorder>,
@@ -3710,6 +3712,7 @@ impl PeerPacketRouter {
         context: ArcPeerContext,
         secure_mode_enabled: bool,
         route: ArcRoute,
+        ospf_route: Option<Arc<PeerRoute>>,
         exit_nodes: Arc<RwLock<Vec<IpAddr>>>,
         is_credential_node: bool,
         traffic_metrics: Arc<TrafficMetricRecorder>,
@@ -3736,6 +3739,7 @@ impl PeerPacketRouter {
             context,
             secure_mode_enabled,
             route,
+            ospf_route,
             exit_nodes,
             is_credential_node,
             traffic_metrics,
@@ -3947,17 +3951,38 @@ impl PeerPacketRouter {
         if is_rpf_exempt_src_ip(src_ip) {
             return true;
         }
-        let Some(peer_info) = self.route.get_peer_info(from_peer_id).await else {
-            return true;
-        };
         let is_same_virtual_network = self.context.is_ip_in_same_network(&src_ip);
-        if is_inbound_src_ip_authorized(src_ip, &peer_info, &[], is_same_virtual_network) {
-            return true;
-        }
-        if !is_same_virtual_network {
-            let exit_nodes = self.exit_nodes.read().await;
-            if is_inbound_src_ip_authorized(src_ip, &peer_info, &exit_nodes, false) {
+        if let Some(ospf_route) = &self.ospf_route {
+            match ospf_route.with_peer_info(from_peer_id, |peer_info| {
+                is_inbound_src_ip_authorized(src_ip, peer_info, &[], is_same_virtual_network)
+            }) {
+                None | Some(true) => return true,
+                Some(false) => {
+                    if !is_same_virtual_network {
+                        let exit_nodes = self.exit_nodes.read().await;
+                        if ospf_route
+                            .with_peer_info(from_peer_id, |peer_info| {
+                                is_inbound_src_ip_authorized(src_ip, peer_info, &exit_nodes, false)
+                            })
+                            .unwrap_or(true)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        } else {
+            let Some(peer_info) = self.route.get_peer_info(from_peer_id).await else {
                 return true;
+            };
+            if is_inbound_src_ip_authorized(src_ip, &peer_info, &[], is_same_virtual_network) {
+                return true;
+            }
+            if !is_same_virtual_network {
+                let exit_nodes = self.exit_nodes.read().await;
+                if is_inbound_src_ip_authorized(src_ip, &peer_info, &exit_nodes, false) {
+                    return true;
+                }
             }
         }
         tracing::warn!(
@@ -6707,6 +6732,7 @@ rules:
             core.context.clone(),
             true, // secure_mode_enabled
             core.route.clone(),
+            core.route_algo_inst.ospf_route(),
             core.exit_nodes.clone(),
             false,
             core.traffic_metrics.clone(),

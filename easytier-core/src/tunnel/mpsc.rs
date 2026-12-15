@@ -81,6 +81,7 @@ pub struct MpscTunnelSender {
     shared_slot_cap: Option<Arc<Semaphore>>,
     network_slots: Option<Arc<Semaphore>>,
     max_queue_delay_us: Option<Arc<AtomicU32>>,
+    yield_counter: Arc<AtomicU32>,
 }
 
 impl MpscTunnelSender {
@@ -147,7 +148,17 @@ impl MpscTunnelSender {
         } else {
             (None, None)
         };
-        let enqueued_at = (slot.is_some() && can_expire(&packet)).then(Instant::now);
+        let enqueued_at = if slot.is_some()
+            && self
+                .max_queue_delay_us
+                .as_ref()
+                .is_some_and(|delay| delay.load(Ordering::Relaxed) != 0)
+            && can_expire(&packet)
+        {
+            Some(Instant::now())
+        } else {
+            None
+        };
         Ok((
             target,
             QueuedPacket {
@@ -179,12 +190,16 @@ impl MpscTunnelSender {
     }
 
     pub(crate) fn should_yield_after_send(&self) -> bool {
+        const YIELD_STRIDE_MASK: u32 = 15;
         let queued = self.sender.max_capacity() - self.sender.capacity()
             + self
                 .control
                 .as_ref()
                 .map_or(0, |control| control.max_capacity() - control.capacity());
-        queued == ORDINARY_QUEUE_CAPACITY
+        if queued != ORDINARY_QUEUE_CAPACITY {
+            return false;
+        }
+        (self.yield_counter.fetch_add(1, Ordering::Relaxed) & YIELD_STRIDE_MASK) == 0
     }
 }
 
@@ -239,6 +254,7 @@ impl MpscTunnelReceiver {
                     .then(|| Arc::new(Semaphore::new(MAX_PER_CONN_NETWORK_SLOTS))),
                 network_slots: None,
                 max_queue_delay_us: max_queue_delay_us.clone(),
+                yield_counter: Arc::new(AtomicU32::new(0)),
             },
             Self {
                 receiver,
@@ -286,10 +302,12 @@ impl MpscTunnelReceiver {
             && let Some(max_queue_delay_us) = &self.max_queue_delay_us
         {
             let limit_us = max_queue_delay_us.load(Ordering::Relaxed);
-            let age = enqueued_at.elapsed();
-            if limit_us != 0 && age > Duration::from_micros(limit_us.into()) {
-                tracing::trace!(?age, limit_us, "dropping expired peer send packet");
-                return None;
+            if limit_us != 0 {
+                let age = enqueued_at.elapsed();
+                if age > Duration::from_micros(limit_us.into()) {
+                    tracing::trace!(?age, limit_us, "dropping expired peer send packet");
+                    return None;
+                }
             }
         }
 
@@ -576,6 +594,7 @@ mod tests {
             shared_slot_cap: None,
             network_slots: None,
             max_queue_delay_us: None,
+            yield_counter: Arc::new(AtomicU32::new(0)),
         };
         sender
             .send(ZCPacket::new_with_payload(b"first"))

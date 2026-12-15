@@ -5077,6 +5077,18 @@ impl PeerRoute {
 
         *self.service_impl.interface.lock().await = None;
     }
+
+    pub(crate) fn with_peer_info<R>(
+        &self,
+        peer_id: PeerId,
+        f: impl FnOnce(&RoutePeerInfo) -> R,
+    ) -> Option<R> {
+        self.service_impl
+            .route_table
+            .peer_infos
+            .get(&peer_id)
+            .map(|entry| f(entry.value()))
+    }
 }
 
 impl Drop for PeerRoute {
