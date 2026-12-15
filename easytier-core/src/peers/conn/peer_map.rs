@@ -523,6 +523,69 @@ impl PeerMap {
         None
     }
 
+    pub async fn list_relay_ecmp_candidates(
+        &self,
+        dst_peer_id: PeerId,
+        policy: NextHopPolicy,
+    ) -> Vec<crate::peers::path::ecmp::RelayEcmpCandidate> {
+        if dst_peer_id == self.my_peer_id {
+            return Vec::new();
+        }
+        for route in self.routes.read().await.iter() {
+            let candidates = route
+                .list_relay_ecmp_candidates(dst_peer_id, policy.clone())
+                .await;
+            if !candidates.is_empty() {
+                return candidates;
+            }
+        }
+        Vec::new()
+    }
+
+    pub async fn get_gateway_peer_id_for_flow(
+        &self,
+        dst_peer_id: PeerId,
+        policy: NextHopPolicy,
+        flow_key: Option<crate::packet::FlowKey>,
+    ) -> Option<PeerId> {
+        if dst_peer_id == self.my_peer_id {
+            return Some(dst_peer_id);
+        }
+
+        if matches!(policy, NextHopPolicy::LeastHop)
+            && self
+                .get_peer_by_id(dst_peer_id)
+                .is_some_and(|peer| peer.has_live_conns())
+        {
+            return Some(dst_peer_id);
+        }
+
+        if flow_key.is_some() {
+            let mut candidates = self
+                .list_relay_ecmp_candidates(dst_peer_id, policy.clone())
+                .await;
+            if candidates.len() > 1 {
+                for cand in &mut candidates {
+                    if self
+                        .get_peer_by_id(cand.peer_id)
+                        .is_some_and(|peer| !peer.has_live_conns())
+                    {
+                        cand.unusable = true;
+                    }
+                }
+                if let Some(selected) = crate::peers::path::ecmp::select_ecmp_relay_for_flow(
+                    &candidates,
+                    flow_key,
+                    &crate::peers::path::ecmp::RelayEcmpPolicy::default(),
+                ) {
+                    return Some(selected);
+                }
+            }
+        }
+
+        self.get_gateway_peer_id(dst_peer_id, policy).await
+    }
+
     pub async fn list_peers_own_foreign_network(
         &self,
         network_identity: &NetworkIdentity,

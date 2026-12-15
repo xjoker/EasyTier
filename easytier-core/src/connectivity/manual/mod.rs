@@ -127,8 +127,8 @@ fn strip_vless_reality_params(url: &mut Url) {
 }
 
 /// Returns candidate lookup URLs for matching a configured manual connector URL
-/// against live tunnel `remote_addr` entries, including credential-sanitized
-/// forms stored by proxy connectors (`ProxyConnector::sanitize_url_for_info`).
+/// against live tunnel `remote_addr` entries, including IDN/lowercase-normalized
+/// and credential-sanitized forms stored by connectors.
 fn client_url_lookup_candidates(url: &Url) -> Vec<Url> {
     let mut candidates = vec![url.clone()];
     let mut push_unique = |candidate: Url| {
@@ -137,34 +137,41 @@ fn client_url_lookup_candidates(url: &Url) -> Vec<Url> {
         }
     };
 
-    if !url.username().is_empty() || url.password().is_some() || url.scheme() == "vless" {
-        let mut sanitized = url.clone();
-        if !sanitized.username().is_empty() {
-            let _ = sanitized.set_username("redacted");
-        }
-        if sanitized.password().is_some() {
-            let _ = sanitized.set_password(None);
-        }
-        strip_vless_reality_params(&mut sanitized);
-        push_unique(sanitized);
+    let normalized = convert_idn_to_ascii(url.clone()).ok();
+    if let Some(ref norm) = normalized {
+        push_unique(norm.clone());
+    }
 
-        let mut redacted_userinfo = crate::config::redact_url_userinfo(url);
-        strip_vless_reality_params(&mut redacted_userinfo);
-        push_unique(redacted_userinfo);
+    for base in std::iter::once(url).chain(normalized.as_ref()) {
+        if !base.username().is_empty() || base.password().is_some() || base.scheme() == "vless" {
+            let mut sanitized = base.clone();
+            if !sanitized.username().is_empty() {
+                let _ = sanitized.set_username("redacted");
+            }
+            if sanitized.password().is_some() {
+                let _ = sanitized.set_password(None);
+            }
+            strip_vless_reality_params(&mut sanitized);
+            push_unique(sanitized);
 
-        let mut stripped = url.clone();
-        let _ = stripped.set_username("");
-        let _ = stripped.set_password(None);
-        strip_vless_reality_params(&mut stripped);
-        push_unique(stripped);
+            let mut redacted_userinfo = crate::config::redact_url_userinfo(base);
+            strip_vless_reality_params(&mut redacted_userinfo);
+            push_unique(redacted_userinfo);
 
-        let mut angle_redacted = url.clone();
-        if !angle_redacted.username().is_empty() || angle_redacted.password().is_some() {
-            let _ = angle_redacted.set_username("<redacted>");
-            let _ = angle_redacted.set_password(None);
+            let mut stripped = base.clone();
+            let _ = stripped.set_username("");
+            let _ = stripped.set_password(None);
+            strip_vless_reality_params(&mut stripped);
+            push_unique(stripped);
+
+            let mut angle_redacted = base.clone();
+            if !angle_redacted.username().is_empty() || angle_redacted.password().is_some() {
+                let _ = angle_redacted.set_username("<redacted>");
+                let _ = angle_redacted.set_password(None);
+            }
+            strip_vless_reality_params(&mut angle_redacted);
+            push_unique(angle_redacted);
         }
-        strip_vless_reality_params(&mut angle_redacted);
-        push_unique(angle_redacted);
     }
 
     candidates
@@ -901,20 +908,29 @@ where
 
     pub fn add_connector(&self, url: Url) -> anyhow::Result<()> {
         validate_manual_url(&url)?;
-        self.data.state.add_configured(url);
+        let normalized = convert_idn_to_ascii(url)?;
+        self.data.state.add_configured(normalized);
         Ok(())
     }
 
     pub fn replace_discovered_connectors(&self, urls: Vec<Url>) -> anyhow::Result<()> {
-        for url in &urls {
-            validate_manual_url(url)?;
+        let mut normalized_urls = BTreeSet::new();
+        for url in urls {
+            validate_manual_url(&url)?;
+            normalized_urls.insert(convert_idn_to_ascii(url)?);
         }
-        self.data.state.replace_discovered(urls.into_iter().collect());
+        self.data.state.replace_discovered(normalized_urls);
         Ok(())
     }
 
     pub fn remove_connector(&self, url: &Url) -> bool {
-        self.data.state.remove_configured(url)
+        let mut removed = self.data.state.remove_configured(url);
+        if let Ok(normalized) = convert_idn_to_ascii(url.clone())
+            && normalized != *url
+        {
+            removed |= self.data.state.remove_configured(&normalized);
+        }
+        removed
     }
 
     pub fn clear_connectors(&self) {
@@ -2976,5 +2992,120 @@ mod tests {
         assert_eq!(client_pm.direct_tcp_conn_count(server_peer_id), 2);
         assert!(client_url_is_alive(&client_pm, &host, &udp_url));
         assert!(client_url_is_alive(&client_pm, &host, &tcp_url));
+    }
+
+    #[tokio::test]
+    async fn uppercase_manual_url_matches_normalized_peer_map_without_reconnect_storm() {
+        use crate::config::peers::PeerRuntimeSnapshot;
+        use crate::host::packet::host_packet_channel;
+        use crate::peers::peer_manager::{PeerManagerCore, PortablePeerManagerConfig};
+        use crate::tunnel::ring::create_ring_tunnel_pair;
+
+        struct SingleTargetHost;
+
+        #[async_trait]
+        impl VirtualTcpSocketFactory for SingleTargetHost {
+            type Socket = crate::host::testkit::TestTcpSocket;
+
+            async fn connect_tcp(
+                &self,
+                _options: crate::socket::tcp::TcpConnectOptions,
+            ) -> anyhow::Result<Self::Socket> {
+                unreachable!()
+            }
+        }
+
+        #[async_trait]
+        impl VirtualUdpSocketFactory for SingleTargetHost {
+            type Socket = crate::host::testkit::TestUdpSocket;
+
+            async fn bind_udp(&self, _options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
+                unreachable!()
+            }
+        }
+
+        #[async_trait]
+        impl ManualConnectorHost for SingleTargetHost {
+            async fn local_addr_for_remote(
+                &self,
+                _remote_addr: SocketAddr,
+                _context: SocketContext,
+            ) -> anyhow::Result<SocketAddr> {
+                unreachable!()
+            }
+
+            async fn interface_addrs(&self) -> anyhow::Result<ManualInterfaceAddrs> {
+                unreachable!()
+            }
+        }
+
+        let uppercase_url: Url = "udp://MyHost.Example.com:14010".parse().unwrap();
+        let normalized_url: Url = "udp://myhost.example.com:14010".parse().unwrap();
+        assert_ne!(uppercase_url, normalized_url);
+
+        let candidates = client_url_lookup_candidates(&uppercase_url);
+        assert!(
+            candidates.contains(&normalized_url),
+            "lookup candidates must include lowercase normalized URL: {candidates:?}"
+        );
+
+        let (client_tx, _client_rx) = host_packet_channel();
+        let (server_tx, _server_rx) = host_packet_channel();
+        let mut client_cfg = PortablePeerManagerConfig::new(PeerRuntimeSnapshot::default().runtime);
+        client_cfg.snapshot.security.require_pqc_over_proxy = false;
+        let mut server_cfg = PortablePeerManagerConfig::new(PeerRuntimeSnapshot::default().runtime);
+        server_cfg.snapshot.security.require_pqc_over_proxy = false;
+        let client_pm =
+            Arc::new(PeerManagerCore::new_portable_for_test(client_cfg, client_tx).unwrap());
+        let server_pm =
+            Arc::new(PeerManagerCore::new_portable_for_test(server_cfg, server_tx).unwrap());
+        let host = SingleTargetHost;
+
+        let (c_udp, s_udp) = create_ring_tunnel_pair();
+        // Simulate protocol upgrader storing the IDN/lowercase-normalized remote_addr.
+        let udp_tunnel: Box<dyn Tunnel> = Box::new(ResolvedManualTunnel {
+            inner: c_udp,
+            info: TunnelInfo {
+                tunnel_type: "udp".to_owned(),
+                local_addr: None,
+                remote_addr: Some(normalized_url.clone().into()),
+                resolved_remote_addr: None,
+            },
+        });
+        let slots = ManualSlotBudget::new(1);
+        let server_pm_task = server_pm.clone();
+        let server_handle = tokio::spawn(async move {
+            server_pm_task.add_tunnel_as_server(s_udp).await
+        });
+        let admitted = admit_manual_tunnel(
+            &client_pm,
+            &host,
+            &uppercase_url,
+            &normalized_url,
+            udp_tunnel,
+            Instant::now(),
+            Duration::from_secs(2),
+            &slots,
+        )
+        .await
+        .unwrap();
+        assert!(admitted.is_some());
+        server_handle.await.unwrap().unwrap();
+
+        // Lookup with the original uppercase URL must see the live normalized connection.
+        assert!(client_url_is_alive(&client_pm, &host, &uppercase_url));
+        assert_eq!(missing_conns_for_url(&client_pm, &host, &uppercase_url), 0);
+
+        // Even if an uppercase URL sits in ManualConnectorState, reconnect polling must NOT
+        // treat it as dead and trigger a 1s reconnect/FD leak storm.
+        let state = ManualConnectorState::default();
+        state.add_configured(uppercase_url.clone());
+        let dead = take_dead_connectors_for_reconnect(&state, |url| {
+            client_url_is_alive(&client_pm, &host, url)
+        });
+        assert!(
+            dead.is_empty(),
+            "live uppercase manual connector must not be re-queued for reconnect: {dead:?}"
+        );
     }
 }

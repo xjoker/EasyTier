@@ -443,6 +443,12 @@ impl PeerConnAbortHandle {
     }
 }
 
+/// If ordinary (non-heartbeat) sends continuously hit `TunnelError::BufferFull`
+/// for longer than this duration with zero successful ordinary sends, treat the
+/// writer as wedged and close the connection so it recycles instead of silently
+/// blackholing traffic while heartbeats stay green.
+const BUFFER_FULL_WEDGE_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub struct PeerConn {
     conn_id: PeerConnId,
     origin: PeerConnectionOrigin,
@@ -460,6 +466,8 @@ pub struct PeerConn {
     tunnel: Arc<Mutex<Box<dyn Any + Send + 'static>>>,
     sink: MpscTunnelSender,
     send_queue_full: Option<CounterHandle>,
+    buffer_full_active: AtomicBool,
+    buffer_full_since: parking_lot::Mutex<Option<crate::foundation::time::Instant>>,
     recv: Mutex<Option<Pin<Box<dyn ZCPacketStream>>>>,
     tunnel_info: Option<TunnelInfo>,
 
@@ -584,6 +592,8 @@ impl PeerConn {
             tunnel: Arc::new(Mutex::new(tunnel_owner)),
             sink,
             send_queue_full: None,
+            buffer_full_active: AtomicBool::new(false),
+            buffer_full_since: parking_lot::Mutex::new(None),
             recv: Mutex::new(Some(recv)),
             tunnel_info,
 
@@ -2324,6 +2334,22 @@ impl PeerConn {
         self.send_queue_full = Some(counter);
     }
 
+    fn record_buffer_full_and_check_wedged(&self) -> bool {
+        let now = crate::foundation::time::Instant::now();
+        let mut since = self.buffer_full_since.lock();
+        let first = *since.get_or_insert(now);
+        self.buffer_full_active.store(true, Ordering::Release);
+        now.saturating_duration_since(first) > BUFFER_FULL_WEDGE_TIMEOUT
+    }
+
+    fn clear_buffer_full_wedge(&self) {
+        if self.buffer_full_active.load(Ordering::Acquire) {
+            let mut since = self.buffer_full_since.lock();
+            *since = None;
+            self.buffer_full_active.store(false, Ordering::Release);
+        }
+    }
+
     pub async fn send_msg(&self, msg: ZCPacket) -> Result<(), Error> {
         if self.session_retired() {
             self.close_event_notifier.notify_close();
@@ -2331,7 +2357,8 @@ impl PeerConn {
         }
         // A slow ordinary queue must not stall a shared packet dispatcher.
         // Drop the current item (including its whole RPC batch) on overflow.
-        let result = if is_heartbeat(&msg) {
+        let is_hb = is_heartbeat(&msg);
+        let result = if is_hb {
             self.sink.send(msg).await
         } else {
             let result = self.sink.try_send(msg);
@@ -2347,10 +2374,22 @@ impl PeerConn {
                 if let Some(counter) = &self.send_queue_full {
                     counter.inc();
                 }
+                if !is_hb && self.record_buffer_full_and_check_wedged() {
+                    tracing::warn!(
+                        conn_id = ?self.conn_id,
+                        my_peer_id = self.my_peer_id,
+                        "peer_conn writer wedged with continuous BufferFull for > {:?}; closing connection",
+                        BUFFER_FULL_WEDGE_TIMEOUT
+                    );
+                    self.close_event_notifier.notify_close();
+                }
             } else {
                 self.close_event_notifier.notify_close();
             }
             return Err(error.into());
+        }
+        if !is_hb {
+            self.clear_buffer_full_wedge();
         }
         Ok(())
     }
@@ -3488,5 +3527,150 @@ require_pqc_over_proxy = false
         );
         c_res2.expect("TOML require_pqc_over_proxy = false must allow legacy handshake");
         s_res2.expect("server handshake must succeed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sustained_buffer_full_wedge_closes_conn_while_brief_burst_and_recovery_do_not() {
+        use crate::tunnel::ring::{RingTunnel, create_ring_socket_pair};
+        use futures::FutureExt;
+
+        let packet = |kind| {
+            let mut pkt = ZCPacket::new_with_payload(b"wedged");
+            pkt.fill_peer_manager_hdr(1, 2, kind as u8);
+            pkt
+        };
+
+        // 1. Brief BufferFull burst (< 10s) must NOT close the connection; heartbeats
+        //    succeeding in between must NOT reset the data-plane wedge timer; once
+        //    BufferFull persists > 10s with zero successful ordinary sends, close fires.
+        let (local, remote) = create_ring_socket_pair(1);
+        let (mut remote_rx, _remote_tx) = remote.split();
+        let conn = PeerConn::new(
+            1,
+            Arc::new(NoopPeerContext::default()),
+            Box::new(RingTunnel::new(
+                local,
+                Some(TunnelInfo {
+                    tunnel_type: "udp".to_owned(),
+                    ..Default::default()
+                }),
+            )),
+            Arc::new(PeerSessionStore::new()),
+        );
+        // Wedge the writer on the unread 1-slot ring socket and completely fill the
+        // ordinary queue so every subsequent non-heartbeat send hits BufferFull even
+        // across tokio::time::advance() yields, while heartbeats still pass.
+        while conn.sink.try_send(packet(PacketType::Data)).is_ok() {}
+        tokio::task::yield_now().await;
+        while conn.sink.try_send(packet(PacketType::Data)).is_ok() {}
+        // t = 0s: first BufferFull starts the wedge timer.
+        assert!(matches!(
+            conn.send_msg(packet(PacketType::Data)).now_or_never(),
+            Some(Err(Error::Tunnel(TunnelError::BufferFull)))
+        ));
+        assert!(!conn.is_closed());
+
+        // t = 5s: brief burst still does not close, and a green heartbeat does not reset the timer.
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert!(matches!(
+            conn.send_msg(packet(PacketType::Data)).now_or_never(),
+            Some(Err(Error::Tunnel(TunnelError::BufferFull)))
+        ));
+        assert!(!conn.is_closed());
+        conn.send_msg(packet(PacketType::Ping))
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        assert!(!conn.is_closed());
+
+        // Drain 1 frame from the ring socket at t = 5s so MpscTunnel's 7s write
+        // timeout resets to t = 12s while the ordinary queue remains full (zero
+        // successful PeerConn::send_msg ordinary sends).
+        assert!(remote_rx.next().await.is_some());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        while conn.sink.try_send(packet(PacketType::Data)).is_ok() {}
+
+        // t = 9s: still within the 10s grace window.
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert!(matches!(
+            conn.send_msg(packet(PacketType::Data)).now_or_never(),
+            Some(Err(Error::Tunnel(TunnelError::BufferFull)))
+        ));
+        assert!(!conn.is_closed());
+
+        // t = 11s (> 10s continuous BufferFull with zero ordinary sends): must close!
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(matches!(
+            conn.send_msg(packet(PacketType::Data)).now_or_never(),
+            Some(Err(Error::Tunnel(TunnelError::BufferFull)))
+        ));
+        assert!(
+            conn.is_closed(),
+            "sustained >10s BufferFull wedge must trigger notify_close()"
+        );
+
+        // 2. A successful ordinary send resets the wedge timer so intermittent congestion
+        //    never falsely closes the connection.
+        let (local2, remote2) = create_ring_socket_pair(1);
+        let (mut remote2_rx, _remote2_tx) = remote2.split();
+        let mut conn2 = PeerConn::new(
+            1,
+            Arc::new(NoopPeerContext::default()),
+            Box::new(RingTunnel::new(
+                local2,
+                Some(TunnelInfo {
+                    tunnel_type: "udp".to_owned(),
+                    ..Default::default()
+                }),
+            )),
+            Arc::new(PeerSessionStore::new()),
+        );
+        // Use a 1-permit network semaphore + wedged writer so we can toggle BufferFull on/off deterministically.
+        let net_slots = Arc::new(tokio::sync::Semaphore::new(1));
+        conn2.set_network_queue_slots(net_slots.clone());
+        let held_permit = net_slots.clone().acquire_owned().await.unwrap();
+        while conn2.sink.try_send(packet(PacketType::Data)).is_ok() {}
+        tokio::task::yield_now().await;
+        while conn2.sink.try_send(packet(PacketType::Data)).is_ok() {}
+
+        // t = 0s: BufferFull starts timer.
+        assert!(matches!(
+            conn2.send_msg(packet(PacketType::Data)).now_or_never(),
+            Some(Err(Error::Tunnel(TunnelError::BufferFull)))
+        ));
+        assert!(!conn2.is_closed());
+
+        // t = 6s: drain 1 frame to keep MpscTunnel alive past t = 12s, and release permit
+        // so an ordinary send succeeds and resets the wedge timer.
+        tokio::time::advance(Duration::from_secs(6)).await;
+        assert!(remote2_rx.next().await.is_some());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        while conn2.sink.try_send(packet(PacketType::Data)).is_ok() {}
+        drop(held_permit);
+        conn2
+            .send_msg(packet(PacketType::Data))
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        assert!(!conn2.is_closed());
+
+        // Now queue has 0 remaining permits because the successful send holds the 1 permit;
+        // t = 6s starts a brand new BufferFull streak.
+        assert!(matches!(
+            conn2.send_msg(packet(PacketType::Data)).now_or_never(),
+            Some(Err(Error::Tunnel(TunnelError::BufferFull)))
+        ));
+        assert!(!conn2.is_closed());
+
+        // t = 12s (6s into the new streak, 12s since the old one): must still be open!
+        tokio::time::advance(Duration::from_secs(6)).await;
+        assert!(matches!(
+            conn2.send_msg(packet(PacketType::Data)).now_or_never(),
+            Some(Err(Error::Tunnel(TunnelError::BufferFull)))
+        ));
+        assert!(
+            !conn2.is_closed(),
+            "successful ordinary send must have reset the BufferFull wedge timer"
+        );
     }
 }

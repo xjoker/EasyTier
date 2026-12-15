@@ -4492,7 +4492,7 @@ pub(crate) async fn send_msg_internal(
     };
     let latency_first_gateway = if is_latency_first || direct_path_degraded {
         peers
-            .get_gateway_peer_id(dst_peer_id, effective_policy.clone())
+            .get_gateway_peer_id_for_flow(dst_peer_id, effective_policy.clone(), msg.flow_key)
             .await
             .filter(|gateway| *gateway != dst_peer_id)
     } else {
@@ -4542,7 +4542,10 @@ pub(crate) async fn send_msg_internal(
             peers.send_msg_directly(msg, dst_peer_id).await
         } else if foreign_network_client.has_next_hop(dst_peer_id) {
             foreign_network_client.send_msg(msg, dst_peer_id).await
-        } else if let Some(gateway) = peers.get_gateway_peer_id(dst_peer_id, policy.clone()).await {
+        } else if let Some(gateway) = peers
+            .get_gateway_peer_id_for_flow(dst_peer_id, policy.clone(), msg.flow_key)
+            .await
+        {
             if peers.has_peer(gateway) || foreign_network_client.has_next_hop(gateway) {
                 relay_peer_map.send_msg(msg, dst_peer_id, policy).await
             } else {
@@ -6771,5 +6774,323 @@ rules:
             PeerOutboundPacketRouter::select_priority_exit_peer(&all_unusable),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn relay_ecmp_stripes_tcp_flows_pins_icmp_and_fails_over_unusable_relay() {
+        use std::collections::{BTreeSet, HashMap};
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        use crate::packet::FlowKey;
+        use crate::peers::conn::peer_conn::{PeerConn, PeerConnId};
+        use crate::peers::conn::peer_session::PeerSessionStore;
+        use crate::peers::create_packet_recv_chan;
+        use crate::peers::path::ecmp::RelayEcmpCandidate;
+        use crate::peers::path::{PathQualityRegistry, cost::TransportKind};
+        use crate::peers::relay_peer_map::new_relay_peer_map;
+        use crate::peers::route::{
+            NextHopPolicy, Route, RouteCostCalculatorInterface, RouteInterfaceBox,
+            peer_ospf_route::{OspfPeerConnInfo, OspfPeerInfo, OspfRouteSnapshot, OspfRouteTable},
+        };
+        use crate::peers::test_support::NoopPeerContext;
+        use crate::proto::core_peer::peer::Route as CoreRoute;
+        use crate::proto::peer_rpc::RoutePeerInfo;
+        use crate::tunnel::ring::create_ring_tunnel_pair;
+
+        const ME: PeerId = 900_001;
+        const RELAY_A: PeerId = 900_002;
+        const RELAY_B: PeerId = 900_003;
+        const DST: PeerId = 900_004;
+
+        struct FixedCostCalc(HashMap<(PeerId, PeerId), i32>);
+        impl RouteCostCalculatorInterface for FixedCostCalc {
+            fn calculate_cost(&self, src: PeerId, dst: PeerId) -> i32 {
+                self.0
+                    .get(&(src, dst))
+                    .or_else(|| self.0.get(&(dst, src)))
+                    .copied()
+                    .unwrap_or(500)
+            }
+        }
+
+        struct OspfBackedRoute {
+            my_peer_id: PeerId,
+            least_hop: OspfRouteTable,
+            least_cost: OspfRouteTable,
+        }
+
+        #[async_trait::async_trait]
+        impl Route for OspfBackedRoute {
+            async fn open(&self, _interface: RouteInterfaceBox) -> Result<u8, ()> {
+                Ok(1)
+            }
+            async fn close(&self) {}
+            async fn get_next_hop(&self, peer_id: PeerId) -> Option<PeerId> {
+                self.least_hop
+                    .get_next_hop(peer_id)
+                    .map(|x| x.next_hop_peer_id)
+            }
+            async fn get_next_hop_with_policy(
+                &self,
+                peer_id: PeerId,
+                policy: NextHopPolicy,
+            ) -> Option<PeerId> {
+                let table = if matches!(policy, NextHopPolicy::LeastCost) {
+                    &self.least_cost
+                } else {
+                    &self.least_hop
+                };
+                table.get_next_hop(peer_id).map(|x| x.next_hop_peer_id)
+            }
+            async fn list_relay_ecmp_candidates(
+                &self,
+                dst_peer_id: PeerId,
+                policy: NextHopPolicy,
+            ) -> Vec<RelayEcmpCandidate> {
+                let table = if matches!(policy, NextHopPolicy::LeastCost) {
+                    &self.least_cost
+                } else {
+                    &self.least_hop
+                };
+                table.list_relay_ecmp_candidates(self.my_peer_id, dst_peer_id)
+            }
+            async fn list_routes(&self) -> Vec<CoreRoute> {
+                Vec::new()
+            }
+            async fn list_proxy_cidrs(&self) -> BTreeSet<cidr::Ipv4Cidr> {
+                BTreeSet::new()
+            }
+            async fn list_proxy_cidrs_v6(&self) -> BTreeSet<cidr::Ipv6Cidr> {
+                BTreeSet::new()
+            }
+            async fn get_peer_info(&self, _peer_id: PeerId) -> Option<RoutePeerInfo> {
+                None
+            }
+            async fn get_peer_info_last_update_time(&self) -> quanta::Instant {
+                quanta::Instant::now()
+            }
+            fn get_peer_groups(&self, _peer_id: PeerId) -> Arc<Vec<String>> {
+                Arc::new(Vec::new())
+            }
+        }
+
+        let mk_peer_info = |peer_id: PeerId| OspfPeerInfo {
+            peer_id,
+            info: RoutePeerInfo {
+                peer_id,
+                version: 1,
+                ..Default::default()
+            },
+        };
+        let snapshot = OspfRouteSnapshot {
+            peer_infos: vec![
+                mk_peer_info(ME),
+                mk_peer_info(RELAY_A),
+                mk_peer_info(RELAY_B),
+                mk_peer_info(DST),
+            ],
+            conn_map: vec![
+                OspfPeerConnInfo {
+                    peer_id: ME,
+                    connected_peers: BTreeSet::from([RELAY_A, RELAY_B]),
+                },
+                OspfPeerConnInfo {
+                    peer_id: RELAY_A,
+                    connected_peers: BTreeSet::from([ME, DST]),
+                },
+                OspfPeerConnInfo {
+                    peer_id: RELAY_B,
+                    connected_peers: BTreeSet::from([ME, DST]),
+                },
+                OspfPeerConnInfo {
+                    peer_id: DST,
+                    connected_peers: BTreeSet::from([RELAY_A, RELAY_B]),
+                },
+            ],
+            suppressed_peer_ids: BTreeSet::new(),
+            version: 1,
+        };
+        let cost_calc = FixedCostCalc(HashMap::from([
+            ((ME, RELAY_A), 25),
+            ((RELAY_A, DST), 25),
+            ((ME, RELAY_B), 25),
+            ((RELAY_B, DST), 25),
+        ]));
+
+        let route = Arc::new(OspfBackedRoute {
+            my_peer_id: ME,
+            least_hop: OspfRouteTable::new(),
+            least_cost: OspfRouteTable::new(),
+        });
+        route
+            .least_hop
+            .build_from_snapshot(ME, &snapshot, NextHopPolicy::LeastHop, &cost_calc);
+        route
+            .least_cost
+            .build_from_snapshot(ME, &snapshot, NextHopPolicy::LeastCost, &cost_calc);
+
+        let context: ArcPeerContext = Arc::new(NoopPeerContext::default());
+        let (local_tx, _local_rx) = create_packet_recv_chan();
+        let peers = Arc::new(PeerMap::new(local_tx.clone(), context.clone(), ME));
+        let foreign = Arc::new(ForeignNetworkClient::new(context.clone(), local_tx, ME));
+        let sessions = Arc::new(PeerSessionStore::new());
+        let relay = new_relay_peer_map(
+            peers.clone(),
+            Some(foreign.clone()),
+            context.clone(),
+            ME,
+            sessions.clone(),
+        );
+        peers.add_route(route).await;
+
+        let (relay_a_tx, mut relay_a_rx) = create_packet_recv_chan();
+        let (relay_b_tx, mut relay_b_rx) = create_packet_recv_chan();
+        let mut remote_conns = Vec::new();
+        let mut relay_a_conn_id: Option<PeerConnId> = None;
+        for (relay_id, rx_chan) in [(RELAY_A, relay_a_tx), (RELAY_B, relay_b_tx)] {
+            let (left, right) = create_ring_tunnel_pair();
+            let mut client = PeerConn::new(ME, context.clone(), left, sessions.clone());
+            let conn_id = client.get_conn_id();
+            if relay_id == RELAY_A {
+                relay_a_conn_id = Some(conn_id);
+            }
+            let mut server = PeerConn::new(relay_id, context.clone(), right, sessions.clone());
+            let (l, r) = tokio::join!(
+                client.do_handshake_as_client(),
+                server.do_handshake_as_server_ext(|_, _| Ok(()))
+            );
+            l.unwrap();
+            r.unwrap();
+            server.start_recv_loop(rx_chan).await;
+            peers.add_new_peer_conn(client).await.unwrap();
+            remote_conns.push(server);
+        }
+
+        let mk_flow = |src_port: u16| FlowKey {
+            src: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 126, 126, 1)), src_port),
+            dst: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 126, 126, 2)), 443),
+            protocol: 6,
+        };
+        let mk_pkt = |payload: &[u8], flow_key: Option<FlowKey>| {
+            let mut pkt = ZCPacket::new_with_payload(payload);
+            pkt.fill_peer_manager_hdr(ME, DST, PacketType::Data as u8);
+            pkt.flow_key = flow_key;
+            pkt
+        };
+
+        // 1. Distinct TCP flows stripe across both equal-latency relays via HRW FlowKey.
+        let mut relay_a_flows = Vec::new();
+        let mut relay_b_flows = Vec::new();
+        for port in 40_000u16..40_040u16 {
+            let fk = mk_flow(port);
+            send_msg_internal(
+                &peers,
+                &foreign,
+                &relay,
+                None,
+                mk_pkt(&port.to_be_bytes(), Some(fk)),
+                DST,
+                false,
+            )
+            .await
+            .unwrap();
+            tokio::select! {
+                Some(pkt) = relay_a_rx.recv() => {
+                    assert_eq!(pkt.payload(), &port.to_be_bytes());
+                    relay_a_flows.push(port);
+                }
+                Some(pkt) = relay_b_rx.recv() => {
+                    assert_eq!(pkt.payload(), &port.to_be_bytes());
+                    relay_b_flows.push(port);
+                }
+            }
+        }
+        assert!(
+            !relay_a_flows.is_empty() && !relay_b_flows.is_empty(),
+            "expected TCP flows to stripe across both relays: a={}, b={}",
+            relay_a_flows.len(),
+            relay_b_flows.len()
+        );
+
+        // 2. Unkeyed packets (flow_key = None, e.g. ICMP) deterministically use the single
+        //    OSPF lowest-cost relay (0 packets on the other relay).
+        let expected_icmp_relay = peers
+            .get_gateway_peer_id(DST, NextHopPolicy::LeastHop)
+            .await
+            .unwrap();
+        assert!(matches!(expected_icmp_relay, RELAY_A | RELAY_B));
+        for i in 0u8..8 {
+            send_msg_internal(
+                &peers,
+                &foreign,
+                &relay,
+                None,
+                mk_pkt(&[0xEE, i], None),
+                DST,
+                false,
+            )
+            .await
+            .unwrap();
+            let received_on = tokio::select! {
+                Some(pkt) = relay_a_rx.recv() => {
+                    assert_eq!(pkt.payload(), &[0xEE, i]);
+                    RELAY_A
+                }
+                Some(pkt) = relay_b_rx.recv() => {
+                    assert_eq!(pkt.payload(), &[0xEE, i]);
+                    RELAY_B
+                }
+            };
+            assert_eq!(
+                received_on, expected_icmp_relay,
+                "unkeyed ICMP traffic must deterministically use the single lowest-cost relay"
+            );
+        }
+
+        // 3. Marking RELAY_A unusable in PathQualityRegistry immediately shifts its flows to RELAY_B.
+        let reg = PathQualityRegistry::global();
+        let relay_a_conn = relay_a_conn_id.unwrap();
+        let now = std::time::Instant::now();
+        reg.register_conn_for_link(relay_a_conn, ME, RELAY_A, TransportKind::Udp);
+        for step in 0..8u64 {
+            reg.record_conn_missed_pong(
+                relay_a_conn,
+                ME,
+                RELAY_A,
+                now + std::time::Duration::from_millis(500 * (step + 1)),
+                false,
+            );
+        }
+        assert!(
+            reg.evaluate_link(ME, RELAY_A)
+                .is_some_and(|eval| eval.state.is_unusable()),
+            "RELAY_A should be marked unusable in PathQualityRegistry"
+        );
+
+        for &port in &relay_a_flows {
+            let fk = mk_flow(port);
+            send_msg_internal(
+                &peers,
+                &foreign,
+                &relay,
+                None,
+                mk_pkt(&port.to_be_bytes(), Some(fk)),
+                DST,
+                false,
+            )
+            .await
+            .unwrap();
+            tokio::select! {
+                Some(_) = relay_a_rx.recv() => {
+                    panic!("unusable RELAY_A must not receive flows after failing");
+                }
+                Some(pkt) = relay_b_rx.recv() => {
+                    assert_eq!(pkt.payload(), &port.to_be_bytes());
+                }
+            }
+        }
+
+        reg.remove_conn(&relay_a_conn);
+        drop(remote_conns);
     }
 }

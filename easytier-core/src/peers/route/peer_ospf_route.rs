@@ -20,7 +20,7 @@ use petgraph::{
     Directed,
     algo::dijkstra,
     graph::{Graph, NodeIndex},
-    visit::{EdgeRef, IntoNodeReferences},
+    visit::{EdgeRef, IntoNodeReferences, NodeFiltered},
 };
 use prefix_trie::PrefixMap;
 use prost::Message;
@@ -219,6 +219,7 @@ type NextHopMap = DashMap<PeerId, OspfNextHopInfo>;
 pub struct OspfRouteTable {
     peer_infos: DashMap<PeerId, RoutePeerInfo>,
     next_hop_map: NextHopMap,
+    relay_ecmp_map: DashMap<PeerId, Vec<(PeerId, u32)>>,
     suppressed_peer_ids: DashMap<PeerId, ()>,
     ipv4_peer_id_map: DashMap<Ipv4Addr, PeerIdVersion>,
     ipv6_peer_id_map: DashMap<Ipv6Addr, PeerIdVersion>,
@@ -232,6 +233,7 @@ impl OspfRouteTable {
         OspfRouteTable {
             peer_infos: DashMap::with_shard_amount(small_map_shard_amount()),
             next_hop_map: DashMap::with_shard_amount(small_map_shard_amount()),
+            relay_ecmp_map: DashMap::with_shard_amount(small_map_shard_amount()),
             suppressed_peer_ids: DashMap::with_shard_amount(small_map_shard_amount()),
             ipv4_peer_id_map: DashMap::with_shard_amount(small_map_shard_amount()),
             ipv6_peer_id_map: DashMap::with_shard_amount(small_map_shard_amount()),
@@ -239,6 +241,34 @@ impl OspfRouteTable {
             cidr_v6_peer_id_map: ArcSwap::new(Arc::new(PrefixMap::new())),
             next_hop_map_version: AtomicVersion::new(),
         }
+    }
+
+    pub fn list_relay_ecmp_candidates(
+        &self,
+        my_peer_id: PeerId,
+        dst_peer_id: PeerId,
+    ) -> Vec<crate::peers::path::ecmp::RelayEcmpCandidate> {
+        if self.suppressed_peer_ids.contains_key(&dst_peer_id) {
+            return Vec::new();
+        }
+        let Some(entries) = self.relay_ecmp_map.get(&dst_peer_id) else {
+            return Vec::new();
+        };
+        let registry = crate::peers::path::PathQualityRegistry::global();
+        entries
+            .iter()
+            .map(|&(peer_id, effective_cost_ms)| {
+                let unusable = registry
+                    .evaluate_link(my_peer_id, peer_id)
+                    .is_some_and(|eval| eval.state.is_unusable());
+                crate::peers::path::ecmp::RelayEcmpCandidate {
+                    peer_id,
+                    effective_cost_ms,
+                    allow_relay: true,
+                    unusable,
+                }
+            })
+            .collect()
     }
 
     pub fn get_next_hop(&self, dst_peer_id: PeerId) -> Option<OspfNextHopInfo> {
@@ -371,16 +401,80 @@ impl OspfRouteTable {
 
         shrink_dashmap(&self.peer_infos, None);
         shrink_dashmap(&self.next_hop_map, None);
+        shrink_dashmap(&self.relay_ecmp_map, None);
         shrink_dashmap(&self.suppressed_peer_ids, None);
         shrink_dashmap(&self.ipv4_peer_id_map, None);
         shrink_dashmap(&self.ipv6_peer_id_map, None);
     }
 
+    fn gen_relay_ecmp_map(
+        &self,
+        my_peer_id: PeerId,
+        graph: &PeerGraph,
+        start_node: NodeIndex,
+        lookup: &OspfRouteSnapshotLookup<'_>,
+    ) {
+        let mut new_map: HashMap<PeerId, Vec<(PeerId, u32)>> = HashMap::new();
+        if graph.node_weight(start_node).is_some() {
+            let filtered = NodeFiltered::from_fn(graph, |n| n != start_node);
+            for edge in graph.edges(start_node) {
+                let neighbor_idx = edge.target();
+                let direct_cost = *edge.weight();
+                let neighbor_peer_id = *graph.node_weight(neighbor_idx).unwrap();
+                if neighbor_peer_id == my_peer_id
+                    || direct_cost >= AVOID_RELAY_COST
+                    || lookup.get_avoid_relay_data(neighbor_peer_id)
+                {
+                    continue;
+                }
+                if !graph
+                    .edges(neighbor_idx)
+                    .any(|e| e.target() != start_node && *e.weight() < AVOID_RELAY_COST)
+                {
+                    continue;
+                }
+
+                let dist_map = dijkstra(&filtered, neighbor_idx, None, |e| *e.weight());
+                for (dst_idx, neighbor_to_dst_cost) in dist_map {
+                    if dst_idx == neighbor_idx
+                        || dst_idx == start_node
+                        || neighbor_to_dst_cost >= AVOID_RELAY_COST
+                    {
+                        continue;
+                    }
+                    let dst_peer_id = *graph.node_weight(dst_idx).unwrap();
+                    let total_cost_ms = direct_cost
+                        .saturating_add(neighbor_to_dst_cost)
+                        .min(u32::MAX as u64) as u32;
+                    new_map
+                        .entry(dst_peer_id)
+                        .or_default()
+                        .push((neighbor_peer_id, total_cost_ms));
+                }
+            }
+        }
+
+        self.relay_ecmp_map
+            .retain(|dst_peer_id, _| new_map.contains_key(dst_peer_id));
+        for (dst_peer_id, mut candidates) in new_map {
+            candidates.sort_by_key(|&(peer_id, cost_ms)| (cost_ms, peer_id));
+            let mut deduped: Vec<(PeerId, u32)> = Vec::with_capacity(candidates.len());
+            for (peer_id, cost_ms) in candidates {
+                if !deduped.iter().any(|(existing, _)| *existing == peer_id) {
+                    deduped.push((peer_id, cost_ms));
+                }
+            }
+            self.relay_ecmp_map.insert(dst_peer_id, deduped);
+        }
+    }
+
     fn gen_next_hop_map_with_least_hop(
         &self,
+        my_peer_id: PeerId,
         graph: &PeerGraph,
         start_node: &NodeIndex,
         version: Version,
+        lookup: &OspfRouteSnapshotLookup<'_>,
     ) {
         if graph.node_weight(*start_node).is_none() {
             tracing::warn!(
@@ -424,7 +518,9 @@ impl OspfRouteTable {
         }
 
         // Step 3: second Dijkstra on subgraph, choose least-cost among shortest-hop paths.
-        self.gen_next_hop_map_with_least_cost(&subgraph, &start_node_idx.unwrap(), version);
+        let sub_start = start_node_idx.unwrap();
+        self.gen_next_hop_map_with_least_cost(&subgraph, &sub_start, version);
+        self.gen_relay_ecmp_map(my_peer_id, &subgraph, sub_start, lookup);
     }
 
     fn gen_next_hop_map_with_least_cost(
@@ -518,6 +614,7 @@ impl OspfRouteTable {
 
         if graph.node_count() == 0 {
             tracing::warn!("no peer in graph, cannot build next hop map");
+            self.relay_ecmp_map.clear();
             self.next_hop_map_version.set_if_larger(version);
             self.clean_expired_route_info();
             return;
@@ -528,15 +625,23 @@ impl OspfRouteTable {
                 version,
                 "my peer id is missing in graph, skip next-hop rebuild this round"
             );
+            self.relay_ecmp_map.clear();
             self.next_hop_map_version.set_if_larger(version);
             self.clean_expired_route_info();
             return;
         }
 
         if matches!(policy, NextHopPolicy::LeastHop) {
-            self.gen_next_hop_map_with_least_hop(&graph, &start_node, version);
+            self.gen_next_hop_map_with_least_hop(
+                my_peer_id,
+                &graph,
+                &start_node,
+                version,
+                &lookup,
+            );
         } else {
             self.gen_next_hop_map_with_least_cost(&graph, &start_node, version);
+            self.gen_relay_ecmp_map(my_peer_id, &graph, start_node, &lookup);
         };
 
         let mut new_cidr_prefix_trie = PrefixMap::new();
@@ -4960,6 +5065,19 @@ impl Route for PeerRoute {
         route_table
             .get_next_hop(dst_peer_id)
             .map(|x| x.next_hop_peer_id)
+    }
+
+    async fn list_relay_ecmp_candidates(
+        &self,
+        dst_peer_id: PeerId,
+        policy: NextHopPolicy,
+    ) -> Vec<crate::peers::path::ecmp::RelayEcmpCandidate> {
+        let route_table = if matches!(policy, NextHopPolicy::LeastCost) {
+            &self.service_impl.route_table_with_cost
+        } else {
+            &self.service_impl.route_table
+        };
+        route_table.list_relay_ecmp_candidates(self.my_peer_id, dst_peer_id)
     }
 
     async fn list_routes(&self) -> Vec<CoreRouteInfo> {

@@ -98,6 +98,14 @@ pub trait Route {
         self.get_next_hop(peer_id).await
     }
 
+    async fn list_relay_ecmp_candidates(
+        &self,
+        _dst_peer_id: PeerId,
+        _policy: NextHopPolicy,
+    ) -> Vec<crate::peers::path::ecmp::RelayEcmpCandidate> {
+        Vec::new()
+    }
+
     async fn list_routes(&self) -> Vec<CoreRoute>;
 
     // TODO: rewrite route management, remove this
