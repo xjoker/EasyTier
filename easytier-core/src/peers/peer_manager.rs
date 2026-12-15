@@ -3048,41 +3048,21 @@ impl PeerOutboundPacketRouter {
     }
 
     pub async fn check_allow_kcp_to_dst(&self, dst_ip: &IpAddr) -> bool {
-        if self
-            .check_allow_wrapped_proxy_to_dst(
-                dst_ip,
-                |feature_flag| feature_flag.kcp_input,
-                |feature_flag| feature_flag.no_relay_kcp,
-            )
-            .await
-        {
-            return true;
-        }
-        if let IpAddr::V4(v4) = dst_ip
-            && let Some(bridge) = self.in_process_bridge.load_full()
-        {
-            return bridge.check_allow_kcp_to_dst(&self.context.network_name(), *v4);
-        }
-        false
+        self.check_allow_wrapped_proxy_to_dst(
+            dst_ip,
+            |feature_flag| feature_flag.kcp_input,
+            |feature_flag| feature_flag.no_relay_kcp,
+        )
+        .await
     }
 
     pub async fn check_allow_quic_to_dst(&self, dst_ip: &IpAddr) -> bool {
-        if self
-            .check_allow_wrapped_proxy_to_dst(
-                dst_ip,
-                |feature_flag| feature_flag.quic_input,
-                |feature_flag| feature_flag.no_relay_quic,
-            )
-            .await
-        {
-            return true;
-        }
-        if let IpAddr::V4(v4) = dst_ip
-            && let Some(bridge) = self.in_process_bridge.load_full()
-        {
-            return bridge.check_allow_quic_to_dst(&self.context.network_name(), *v4);
-        }
-        false
+        self.check_allow_wrapped_proxy_to_dst(
+            dst_ip,
+            |feature_flag| feature_flag.quic_input,
+            |feature_flag| feature_flag.no_relay_quic,
+        )
+        .await
     }
 
     pub async fn send_msg_for_proxy(

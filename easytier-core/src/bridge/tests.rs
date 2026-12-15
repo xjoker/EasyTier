@@ -9,9 +9,9 @@ use tokio::sync::mpsc;
 use crate::{
     bridge::{
         BridgeAcl, BridgeAclRuleConfig, BridgeAction, BridgeConfig, BridgeEndpoint, BridgeOutcome,
-        BridgePacketMeta, BridgeProto, IP_PROTO_TCP, IP_PROTO_UDP, InProcessBridge, PortRange,
-        TCP_FLAG_ACK, TCP_FLAG_SYN, compute_ipv4_header_checksum,
-        decrement_ipv4_ttl_and_update_checksum,
+        BridgePacketMeta, BridgeProto, IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP, InProcessBridge,
+        PortRange, TCP_FLAG_ACK, TCP_FLAG_SYN, cidrs_overlap, compute_ipv4_header_checksum,
+        decrement_ipv4_ttl_and_update_checksum, parse_ipv4_meta,
     },
     config::toml::{ConfigLoader, TomlConfig},
     packet::ZCPacket,
@@ -561,4 +561,338 @@ fn toml_bridge_and_bridge_acl_parsing_is_backward_compatible() {
     );
     assert_eq!(rules[0].action, BridgeAction::Allow);
     assert!(rules[0].stateful);
+}
+
+fn build_ipv4_fragment_packet(
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    ttl: u8,
+    proto: u8,
+    mf: bool,
+    frag_offset: u16,
+    l4_payload: &[u8],
+) -> ZCPacket {
+    let total_len = (20 + l4_payload.len()) as u16;
+    let mut buf = vec![0u8; usize::from(total_len)];
+    buf[0] = 0x45;
+    buf[2..4].copy_from_slice(&total_len.to_be_bytes());
+    let frag_field = ((u16::from(mf)) << 13) | (frag_offset & 0x1fff);
+    buf[6..8].copy_from_slice(&frag_field.to_be_bytes());
+    buf[8] = ttl;
+    buf[9] = proto;
+    buf[12..16].copy_from_slice(&src_ip.octets());
+    buf[16..20].copy_from_slice(&dst_ip.octets());
+    let csum = compute_ipv4_header_checksum(&buf[..20]);
+    buf[10..12].copy_from_slice(&csum.to_be_bytes());
+    buf[20..].copy_from_slice(l4_payload);
+    ZCPacket::new_with_payload(&buf)
+}
+
+#[test]
+fn ipv4_non_first_and_tiny_first_fragments_are_rejected_without_poisoning_flow_table() {
+    let acl = BridgeAcl::new(vec![BridgeAclRuleConfig {
+        src_network: Some("cn".to_owned()),
+        dst_network: Some("overseas".to_owned()),
+        src_cidr: Some("10.0.5.0/24".parse().unwrap()),
+        dst_cidr: Some("10.0.4.0/24".parse().unwrap()),
+        proto: BridgeProto::Any,
+        dst_ports: vec![],
+        action: BridgeAction::Allow,
+        stateful: true,
+    }]);
+    let (bridge, _cn_rx, mut overseas_rx) = setup_two_network_bridge(acl, 16);
+
+    // 1. Non-first fragment (offset = 1) whose payload starts with [0x00, 0x16, 0x11, 0x5c] (ports 22, 4444).
+    let non_first = build_ipv4_fragment_packet(
+        Ipv4Addr::new(10, 0, 5, 10),
+        Ipv4Addr::new(10, 0, 4, 20),
+        64,
+        IP_PROTO_UDP,
+        false,
+        1,
+        &[0x00, 0x16, 0x11, 0x5c, 0x00, 0x08, 0x00, 0x00],
+    );
+    assert!(parse_ipv4_meta(non_first.payload()).is_none());
+    assert_eq!(
+        bridge.try_forward_ipv4("cn", non_first).unwrap(),
+        BridgeOutcome::DroppedFragment {
+            dst_network: "overseas".to_owned()
+        }
+    );
+    assert_eq!(
+        bridge.acl().active_flow_count(),
+        0,
+        "non-first fragment must never insert into FlowTable"
+    );
+
+    // 2. Tiny first TCP fragment (offset = 0, MF = 1, l4 len = 8 < 20).
+    let tiny_tcp = build_ipv4_fragment_packet(
+        Ipv4Addr::new(10, 0, 5, 10),
+        Ipv4Addr::new(10, 0, 4, 20),
+        64,
+        IP_PROTO_TCP,
+        true,
+        0,
+        &[0xc3, 0x50, 0x01, 0xbb, 0, 0, 0, 0],
+    );
+    assert!(parse_ipv4_meta(tiny_tcp.payload()).is_none());
+    assert_eq!(
+        bridge.try_forward_ipv4("cn", tiny_tcp).unwrap(),
+        BridgeOutcome::DroppedFragment {
+            dst_network: "overseas".to_owned()
+        }
+    );
+
+    // 3. Tiny first UDP fragment (offset = 0, MF = 1, l4 len = 4 < 8).
+    let tiny_udp = build_ipv4_fragment_packet(
+        Ipv4Addr::new(10, 0, 5, 10),
+        Ipv4Addr::new(10, 0, 4, 20),
+        64,
+        IP_PROTO_UDP,
+        true,
+        0,
+        &[0xc3, 0x50, 0x00, 0x35],
+    );
+    assert!(parse_ipv4_meta(tiny_udp.payload()).is_none());
+    assert_eq!(
+        bridge.try_forward_ipv4("cn", tiny_udp).unwrap(),
+        BridgeOutcome::DroppedFragment {
+            dst_network: "overseas".to_owned()
+        }
+    );
+
+    // 4. Tiny first ICMP fragment (offset = 0, MF = 1, l4 len = 4 < 8).
+    let tiny_icmp = build_ipv4_fragment_packet(
+        Ipv4Addr::new(10, 0, 5, 10),
+        Ipv4Addr::new(10, 0, 4, 20),
+        64,
+        IP_PROTO_ICMP,
+        true,
+        0,
+        &[8, 0, 0, 0],
+    );
+    assert!(parse_ipv4_meta(tiny_icmp.payload()).is_none());
+    assert_eq!(
+        bridge.try_forward_ipv4("cn", tiny_icmp).unwrap(),
+        BridgeOutcome::DroppedFragment {
+            dst_network: "overseas".to_owned()
+        }
+    );
+
+    // 5. Full-header first TCP fragment (offset = 0, MF = 1, l4 len = 20) parses cleanly.
+    let mut full_tcp_hdr = [0u8; 20];
+    full_tcp_hdr[0..2].copy_from_slice(&51234u16.to_be_bytes());
+    full_tcp_hdr[2..4].copy_from_slice(&443u16.to_be_bytes());
+    full_tcp_hdr[12] = 0x50;
+    full_tcp_hdr[13] = TCP_FLAG_SYN;
+    let valid_first_frag = build_ipv4_fragment_packet(
+        Ipv4Addr::new(10, 0, 5, 10),
+        Ipv4Addr::new(10, 0, 4, 20),
+        64,
+        IP_PROTO_TCP,
+        true,
+        0,
+        &full_tcp_hdr,
+    );
+    let parsed = parse_ipv4_meta(valid_first_frag.payload()).expect("valid first fragment should parse");
+    assert_eq!(parsed.src_port, 51234);
+    assert_eq!(parsed.dst_port, 443);
+    assert_eq!(parsed.tcp_flags, TCP_FLAG_SYN);
+
+    // Reverse spoofed UDP packet to port 22 from overseas -> cn must still be denied.
+    let reverse_attack = build_ipv4_udp_packet(
+        Ipv4Addr::new(10, 0, 4, 20),
+        Ipv4Addr::new(10, 0, 5, 10),
+        64,
+        4444,
+        22,
+    );
+    assert_eq!(
+        bridge.try_forward_ipv4("overseas", reverse_attack).unwrap(),
+        BridgeOutcome::DroppedAcl {
+            dst_network: "cn".to_owned()
+        }
+    );
+    assert!(overseas_rx.try_recv().is_err());
+}
+
+#[test]
+fn urpf_rejects_spoofed_and_special_src_ips_even_under_allow_all() {
+    let (bridge, _cn_rx, mut overseas_rx) = setup_two_network_bridge(BridgeAcl::allow_all(), 16);
+
+    let bad_sources = [
+        Ipv4Addr::new(10, 0, 4, 99),     // belongs to dst_ep.local_cidr (overseas)
+        Ipv4Addr::new(10, 0, 99, 1),     // outside src_ep.local_cidr (cn)
+        Ipv4Addr::UNSPECIFIED,           // 0.0.0.0
+        Ipv4Addr::new(169, 254, 1, 1),   // link-local
+        Ipv4Addr::new(224, 0, 0, 1),     // multicast
+        Ipv4Addr::BROADCAST,             // 255.255.255.255
+        Ipv4Addr::LOCALHOST,             // 127.0.0.1
+    ];
+
+    for bad_src in bad_sources {
+        let pkt = build_ipv4_tcp_packet(
+            bad_src,
+            Ipv4Addr::new(10, 0, 4, 20),
+            64,
+            51234,
+            443,
+            TCP_FLAG_SYN,
+        );
+        assert_eq!(
+            bridge.try_forward_ipv4("cn", pkt).unwrap(),
+            BridgeOutcome::DroppedAcl {
+                dst_network: "overseas".to_owned()
+            },
+            "spoofed/special src_ip {bad_src} must be rejected by uRPF"
+        );
+    }
+    assert!(overseas_rx.try_recv().is_err());
+
+    // Valid src_ip inside cn's local_cidr is forwarded.
+    let valid = build_ipv4_tcp_packet(
+        Ipv4Addr::new(10, 0, 5, 10),
+        Ipv4Addr::new(10, 0, 4, 20),
+        64,
+        51234,
+        443,
+        TCP_FLAG_SYN,
+    );
+    assert_eq!(
+        bridge.try_forward_ipv4("cn", valid).unwrap(),
+        BridgeOutcome::Forwarded {
+            dst_network: "overseas".to_owned()
+        }
+    );
+    assert!(overseas_rx.try_recv().is_ok());
+}
+
+#[test]
+fn bridge_config_enabled_false_is_sticky_and_rules_dedup_by_source() {
+    let bridge = InProcessBridge::new();
+    let rule_cn = BridgeAclRuleConfig {
+        src_network: Some("cn".to_owned()),
+        dst_network: Some("overseas".to_owned()),
+        src_cidr: None,
+        dst_cidr: None,
+        proto: BridgeProto::Tcp,
+        dst_ports: vec![PortRange::single(443)],
+        action: BridgeAction::Allow,
+        stateful: true,
+    };
+    let rule_overseas = BridgeAclRuleConfig {
+        src_network: Some("overseas".to_owned()),
+        dst_network: Some("dmz".to_owned()),
+        src_cidr: None,
+        dst_cidr: None,
+        proto: BridgeProto::Udp,
+        dst_ports: vec![PortRange::single(53)],
+        action: BridgeAction::Allow,
+        stateful: true,
+    };
+
+    // First config disables bridge and installs rule_cn.
+    let cfg_disabled = BridgeConfig {
+        enabled: false,
+        default_action: None,
+        max_flows: 4096,
+        flow_ttl_secs: 60,
+    };
+    bridge.apply_config_for_source("cn.toml", Some(&cfg_disabled), std::slice::from_ref(&rule_cn));
+    assert!(!bridge.is_enabled());
+    assert_eq!(bridge.acl().rules().len(), 1);
+
+    // Second config leaves enabled = true (default) and sets max_flows = 8192;
+    // sticky enabled = false MUST NOT be clobbered!
+    let cfg_enabled = BridgeConfig {
+        enabled: true,
+        default_action: None,
+        max_flows: 8192,
+        flow_ttl_secs: 120,
+    };
+    bridge.apply_config_for_source(
+        "overseas.toml",
+        Some(&cfg_enabled),
+        std::slice::from_ref(&rule_overseas),
+    );
+    assert!(
+        !bridge.is_enabled(),
+        "[bridge] enabled = false must remain sticky across subsequent configs"
+    );
+    assert_eq!(bridge.acl().rules().len(), 2);
+
+    // Reloading cn.toml and overseas.toml repeatedly must replace rules, never append duplicates.
+    for _ in 0..3 {
+        bridge.apply_config_for_source(
+            "cn.toml",
+            Some(&cfg_disabled),
+            std::slice::from_ref(&rule_cn),
+        );
+        bridge.apply_config_for_source(
+            "overseas.toml",
+            Some(&cfg_enabled),
+            std::slice::from_ref(&rule_overseas),
+        );
+    }
+    assert_eq!(bridge.acl().rules().len(), 2);
+    assert!(!bridge.is_enabled());
+}
+
+#[test]
+fn overlapping_exposed_proxy_cidrs_are_rejected_on_register_and_update() {
+    assert!(cidrs_overlap(
+        "10.0.5.0/24".parse().unwrap(),
+        "10.0.5.0/24".parse().unwrap()
+    ));
+    assert!(cidrs_overlap(
+        "10.0.5.0/24".parse().unwrap(),
+        "10.0.5.128/25".parse().unwrap()
+    ));
+    assert!(cidrs_overlap(
+        "10.0.5.0/24".parse().unwrap(),
+        "10.0.0.0/16".parse().unwrap()
+    ));
+    assert!(!cidrs_overlap(
+        "10.0.5.0/24".parse().unwrap(),
+        "10.0.4.0/24".parse().unwrap()
+    ));
+
+    let bridge = InProcessBridge::new();
+    let (tx, _rx) = mpsc::channel(8);
+    let inst_id = uuid::Uuid::new_v4();
+    bridge.register_endpoint(BridgeEndpoint {
+        network_name: "cn".to_owned(),
+        instance_id: inst_id,
+        local_cidr: Some("10.0.5.0/24".parse().unwrap()),
+        exposed_proxy_cidrs: vec![
+            "10.0.5.0/24".parse().unwrap(),
+            "10.0.5.0/25".parse().unwrap(),
+            "10.0.0.0/16".parse().unwrap(),
+            "10.0.4.0/24".parse().unwrap(),
+        ],
+        inject_tx: tx,
+        kcp_enabled: false,
+        quic_enabled: false,
+    });
+
+    let valid_only: Vec<Ipv4Cidr> = vec!["10.0.4.0/24".parse().unwrap()];
+    assert_eq!(
+        bridge.table.load().endpoints()[0].exposed_proxy_cidrs,
+        valid_only
+    );
+
+    bridge.update_endpoint_routes(
+        inst_id,
+        Some("10.0.5.0/24".parse().unwrap()),
+        vec![
+            "10.0.5.128/25".parse().unwrap(),
+            "10.0.6.0/24".parse().unwrap(),
+        ],
+        false,
+        false,
+    );
+    assert_eq!(
+        bridge.table.load().endpoints()[0].exposed_proxy_cidrs,
+        vec!["10.0.6.0/24".parse::<Ipv4Cidr>().unwrap()]
+    );
 }

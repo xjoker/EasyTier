@@ -14,11 +14,12 @@ use std::{
     net::Ipv4Addr,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
 };
 
 use arc_swap::{ArcSwap, ArcSwapOption};
+use atomic_shim::AtomicU64;
 use cidr::Ipv4Cidr;
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
@@ -62,7 +63,11 @@ impl BridgeTable {
             .find(|ep| ep.network_name == network_name)
     }
 
-    fn find_target(&self, src_network: &str, dst_ip: Ipv4Addr) -> Option<&BridgeEndpoint> {
+    fn find_route(
+        &self,
+        src_network: &str,
+        dst_ip: Ipv4Addr,
+    ) -> Option<(&BridgeEndpoint, &BridgeEndpoint)> {
         let src_ep = self.find_by_network(src_network)?;
         if !src_ep
             .exposed_proxy_cidrs
@@ -71,11 +76,55 @@ impl BridgeTable {
         {
             return None;
         }
-        self.endpoints.iter().find(|ep| {
+        let dst_ep = self.endpoints.iter().find(|ep| {
             ep.network_name != src_network
                 && ep.local_cidr.is_some_and(|cidr| cidr.contains(&dst_ip))
-        })
+        })?;
+        Some((src_ep, dst_ep))
     }
+
+    fn find_target(&self, src_network: &str, dst_ip: Ipv4Addr) -> Option<&BridgeEndpoint> {
+        self.find_route(src_network, dst_ip).map(|(_, dst)| dst)
+    }
+}
+
+/// Returns `true` if two IPv4 CIDRs overlap.
+pub fn cidrs_overlap(a: Ipv4Cidr, b: Ipv4Cidr) -> bool {
+    a.contains(&b.first_address()) || b.contains(&a.first_address())
+}
+
+fn filter_non_overlapping_proxy_cidrs(
+    network_name: &str,
+    local_cidr: Option<Ipv4Cidr>,
+    exposed_proxy_cidrs: Vec<Ipv4Cidr>,
+) -> Vec<Ipv4Cidr> {
+    let Some(local) = local_cidr else {
+        return exposed_proxy_cidrs;
+    };
+    exposed_proxy_cidrs
+        .into_iter()
+        .filter(|proxy_cidr| {
+            if cidrs_overlap(local, *proxy_cidr) {
+                tracing::warn!(
+                    network = network_name,
+                    local_cidr = %local,
+                    proxy_cidr = %proxy_cidr,
+                    "rejecting bridge exposed_proxy_cidr that overlaps local_cidr"
+                );
+                false
+            } else {
+                true
+            }
+        })
+        .collect()
+}
+
+fn is_invalid_bridge_src_ip(src_ip: Ipv4Addr) -> bool {
+    src_ip.is_unspecified()
+        || src_ip.is_multicast()
+        || src_ip.is_link_local()
+        || src_ip.is_broadcast()
+        || src_ip.is_loopback()
 }
 
 /// Result of attempting to bridge an IPv4 packet in-process.
@@ -83,6 +132,7 @@ impl BridgeTable {
 pub enum BridgeOutcome {
     Forwarded { dst_network: String },
     DroppedAcl { dst_network: String },
+    DroppedFragment { dst_network: String },
     DroppedTtlExpired { dst_network: String },
     DroppedQueueFull { dst_network: String },
 }
@@ -106,8 +156,8 @@ struct BridgeCounters {
 
 #[derive(Default)]
 struct MergedAclState {
-    config: Option<BridgeConfig>,
-    rules: Vec<BridgeAclRuleConfig>,
+    sources: Vec<(String, Option<BridgeConfig>, Vec<BridgeAclRuleConfig>)>,
+    sticky_disabled: bool,
 }
 
 /// Lock-free in-process multi-network IPv4 bridge.
@@ -165,25 +215,93 @@ impl InProcessBridge {
     ///
     /// Multiple `-c` configs in the same process can each contribute `[[bridge_acl]]`
     /// rules; they are accumulated in load order and compiled into a single
-    /// fail-closed [`BridgeAcl`].
+    /// fail-closed [`BridgeAcl`]. `[bridge] enabled = false` is sticky (logical AND).
     pub fn apply_config(&self, config: Option<&BridgeConfig>, rules: &[BridgeAclRuleConfig]) {
+        self.apply_config_for_source("", config, rules);
+    }
+
+    /// Merges `[bridge]` settings and `[[bridge_acl]]` rules keyed by `source_key`.
+    ///
+    /// Reloading the same `source_key` replaces its rules in-place instead of appending
+    /// duplicates, and `[bridge] enabled = false` is sticky (logical AND across configs).
+    pub fn apply_config_for_source(
+        &self,
+        source_key: &str,
+        config: Option<&BridgeConfig>,
+        rules: &[BridgeAclRuleConfig],
+    ) {
         if config.is_none() && rules.is_empty() {
             return;
         }
         let mut state = self.acl_merge_state.lock();
-        if let Some(cfg) = config {
-            self.enabled.store(cfg.enabled, Ordering::Relaxed);
-            state.config = Some(cfg.clone());
+        if let Some(cfg) = config
+            && !cfg.enabled
+        {
+            state.sticky_disabled = true;
         }
-        if !rules.is_empty() {
-            state.rules.extend(rules.iter().cloned());
+
+        let entry_cfg = config.cloned();
+        let entry_rules = rules.to_vec();
+        if let Some(existing) = state.sources.iter_mut().find(|(k, _, _)| k == source_key) {
+            if entry_cfg.is_some() {
+                existing.1 = entry_cfg;
+            }
+            existing.2 = entry_rules;
+        } else {
+            state
+                .sources
+                .push((source_key.to_owned(), entry_cfg, entry_rules));
         }
-        let compiled = BridgeAcl::from_config(state.config.as_ref(), state.rules.clone());
+
+        let effective_enabled = !state.sticky_disabled
+            && state
+                .sources
+                .iter()
+                .all(|(_, cfg, _)| cfg.as_ref().is_none_or(|c| c.enabled));
+        self.enabled.store(effective_enabled, Ordering::Relaxed);
+
+        let mut merged_cfg: Option<BridgeConfig> = None;
+        let mut merged_rules = Vec::new();
+        for (_, cfg, src_rules) in &state.sources {
+            if let Some(c) = cfg {
+                match &mut merged_cfg {
+                    Some(acc) => {
+                        acc.enabled = acc.enabled && c.enabled;
+                        if c.default_action.is_some() {
+                            acc.default_action = c.default_action;
+                        }
+                        acc.max_flows = c.max_flows;
+                        acc.flow_ttl_secs = c.flow_ttl_secs;
+                    }
+                    None => {
+                        merged_cfg = Some(c.clone());
+                    }
+                }
+            }
+            for rule in src_rules {
+                if !merged_rules.contains(rule) {
+                    merged_rules.push(rule.clone());
+                }
+            }
+        }
+        if let Some(acc) = &mut merged_cfg {
+            acc.enabled = effective_enabled;
+        }
+
+        let compiled = BridgeAcl::from_config(merged_cfg.as_ref(), merged_rules);
         self.acl.store(Arc::new(compiled));
     }
 
     /// Registers or updates a network instance endpoint in the lock-free bridge table.
-    pub fn register_endpoint(&self, endpoint: BridgeEndpoint) {
+    ///
+    /// Any `exposed_proxy_cidrs` overlapping `local_cidr` are rejected to prevent
+    /// cross-bridge routing loops.
+    pub fn register_endpoint(&self, mut endpoint: BridgeEndpoint) {
+        endpoint.exposed_proxy_cidrs = filter_non_overlapping_proxy_cidrs(
+            &endpoint.network_name,
+            endpoint.local_cidr,
+            endpoint.exposed_proxy_cidrs,
+        );
         self.table.rcu(|current| {
             let mut next = Vec::with_capacity(current.endpoints.len() + 1);
             for existing in &current.endpoints {
@@ -199,6 +317,8 @@ impl InProcessBridge {
     }
 
     /// Updates the CIDR metadata of an already-registered instance without replacing its channel.
+    ///
+    /// Any `exposed_proxy_cidrs` overlapping `local_cidr` are rejected.
     pub fn update_endpoint_routes(
         &self,
         instance_id: uuid::Uuid,
@@ -212,7 +332,11 @@ impl InProcessBridge {
             for ep in &mut next {
                 if ep.instance_id == instance_id {
                     ep.local_cidr = local_cidr;
-                    ep.exposed_proxy_cidrs = exposed_proxy_cidrs.clone();
+                    ep.exposed_proxy_cidrs = filter_non_overlapping_proxy_cidrs(
+                        &ep.network_name,
+                        local_cidr,
+                        exposed_proxy_cidrs.clone(),
+                    );
                     ep.kcp_enabled = kcp_enabled;
                     ep.quic_enabled = quic_enabled;
                 }
@@ -273,6 +397,21 @@ impl InProcessBridge {
             .is_some_and(|dst_ep| dst_ep.quic_enabled)
     }
 
+    /// Returns the target network name if `dst_ip` belongs to another registered
+    /// network endpoint in the bridge table.
+    pub fn find_target_network(&self, src_network: &str, dst_ip: Ipv4Addr) -> Option<String> {
+        let table = self.table.load();
+        table
+            .find_target(src_network, dst_ip)
+            .or_else(|| {
+                table.endpoints.iter().find(|ep| {
+                    ep.network_name != src_network
+                        && ep.local_cidr.is_some_and(|cidr| cidr.contains(&dst_ip))
+                })
+            })
+            .map(|ep| ep.network_name.clone())
+    }
+
     /// Attempts to forward an IPv4 packet from `src_network` directly to a registered
     /// target network in memory.
     ///
@@ -280,7 +419,8 @@ impl InProcessBridge {
     /// - `Err(packet)` if bridging is disabled, the payload is not IPv4, or no registered
     ///   target network matches `dst_ip` (caller should continue normal processing).
     /// - `Ok(BridgeOutcome::Forwarded { dst_network })` when forwarded into target's channel.
-    /// - `Ok(BridgeOutcome::DroppedAcl { dst_network })` when denied by directional Bridge ACL.
+    /// - `Ok(BridgeOutcome::DroppedAcl { dst_network })` when denied by uRPF or directional Bridge ACL.
+    /// - `Ok(BridgeOutcome::DroppedFragment { dst_network })` when dropped as a non-first or tiny first IPv4 fragment.
     /// - `Ok(BridgeOutcome::DroppedTtlExpired { dst_network })` when IPv4 `ttl <= 1`.
     /// - `Ok(BridgeOutcome::DroppedQueueFull { dst_network })` when target's channel is full/closed.
     pub fn try_forward_ipv4(
@@ -292,15 +432,40 @@ impl InProcessBridge {
             return Err(packet);
         }
 
-        let Some(meta) = parse_ipv4_meta(packet.payload()) else {
+        let payload = packet.payload();
+        let table = self.table.load();
+
+        let Some(meta) = parse_ipv4_meta(payload) else {
+            // If this is a fragmented IPv4 packet destined for a bridged target,
+            // actively drop it at the bridge so it cannot fall through or poison FlowTable.
+            if let Some(dst_ip) = parse_ipv4_dst_if_fragment(payload)
+                && let Some((_, dst_ep)) = table.find_route(src_network, dst_ip)
+            {
+                self.counters.acl_drops.fetch_add(1, Ordering::Relaxed);
+                return Ok(BridgeOutcome::DroppedFragment {
+                    dst_network: dst_ep.network_name.clone(),
+                });
+            }
             return Err(packet);
         };
 
-        let table = self.table.load();
-        let Some(dst_ep) = table.find_target(src_network, meta.dst_ip) else {
+        let Some((src_ep, dst_ep)) = table.find_route(src_network, meta.dst_ip) else {
             return Err(packet);
         };
         let dst_network = dst_ep.network_name.clone();
+
+        // Enforce ingress/egress uRPF anti-spoofing before ACL evaluation.
+        let src_ip_valid = !is_invalid_bridge_src_ip(meta.src_ip)
+            && src_ep
+                .local_cidr
+                .is_some_and(|cidr| cidr.contains(&meta.src_ip))
+            && !dst_ep
+                .local_cidr
+                .is_some_and(|cidr| cidr.contains(&meta.src_ip));
+        if !src_ip_valid {
+            self.counters.acl_drops.fetch_add(1, Ordering::Relaxed);
+            return Ok(BridgeOutcome::DroppedAcl { dst_network });
+        }
 
         // Enforce directional stateful Bridge ACL before modifying or forwarding.
         if !self.acl.load().check(src_network, &dst_network, &meta) {
@@ -335,7 +500,36 @@ impl InProcessBridge {
     }
 }
 
+/// Extracts the IPv4 destination address if `payload` is a valid IPv4 header carrying
+/// a non-first fragment or tiny first fragment rejected by [`parse_ipv4_meta`].
+fn parse_ipv4_dst_if_fragment(payload: &[u8]) -> Option<Ipv4Addr> {
+    if payload.len() < 20 || (payload[0] >> 4) != 4 {
+        return None;
+    }
+    let ihl = usize::from(payload[0] & 0x0f) * 4;
+    if ihl < 20 || payload.len() < ihl {
+        return None;
+    }
+    let frag_field = u16::from_be_bytes([payload[6], payload[7]]);
+    let mf = (frag_field & 0x2000) != 0;
+    let frag_offset = frag_field & 0x1fff;
+    if frag_offset != 0 || mf {
+        Some(Ipv4Addr::new(
+            payload[16],
+            payload[17],
+            payload[18],
+            payload[19],
+        ))
+    } else {
+        None
+    }
+}
+
 /// Parses IPv4 + L4 (TCP/UDP/ICMP) metadata from a raw IPv4 packet slice.
+///
+/// Rejects non-first fragments (`frag_offset != 0`) and tiny first fragments
+/// (`frag_offset == 0 && MF` with truncated TCP/UDP/ICMP headers) so payload bytes
+/// can never poison `FlowTable` ports.
 pub fn parse_ipv4_meta(payload: &[u8]) -> Option<BridgePacketMeta> {
     if payload.len() < 20 {
         return None;
@@ -348,12 +542,27 @@ pub fn parse_ipv4_meta(payload: &[u8]) -> Option<BridgePacketMeta> {
         return None;
     }
 
+    let frag_field = u16::from_be_bytes([payload[6], payload[7]]);
+    let mf = (frag_field & 0x2000) != 0;
+    let frag_offset = frag_field & 0x1fff;
+    if frag_offset != 0 {
+        return None;
+    }
+
     let ttl = payload[8];
     let proto = payload[9];
     let src_ip = Ipv4Addr::new(payload[12], payload[13], payload[14], payload[15]);
     let dst_ip = Ipv4Addr::new(payload[16], payload[17], payload[18], payload[19]);
 
     let l4 = &payload[ihl..];
+    if mf {
+        match proto {
+            IP_PROTO_TCP if l4.len() < 20 => return None,
+            IP_PROTO_UDP | IP_PROTO_ICMP if l4.len() < 8 => return None,
+            _ => {}
+        }
+    }
+
     let (src_port, dst_port, tcp_flags) = match proto {
         IP_PROTO_TCP if l4.len() >= 14 => (
             u16::from_be_bytes([l4[0], l4[1]]),
@@ -462,5 +671,16 @@ pub fn global_bridge() -> Option<Arc<InProcessBridge>> {
 pub fn apply_global_bridge_config(config: Option<&BridgeConfig>, rules: &[BridgeAclRuleConfig]) {
     if let Some(bridge) = global_bridge() {
         bridge.apply_config(config, rules);
+    }
+}
+
+/// Applies TOML `[bridge]` / `[[bridge_acl]]` configuration keyed by `source_key` to the active global bridge.
+pub fn apply_global_bridge_config_for_source(
+    source_key: &str,
+    config: Option<&BridgeConfig>,
+    rules: &[BridgeAclRuleConfig],
+) {
+    if let Some(bridge) = global_bridge() {
+        bridge.apply_config_for_source(source_key, config, rules);
     }
 }

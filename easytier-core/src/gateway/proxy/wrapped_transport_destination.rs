@@ -1,5 +1,5 @@
 use std::{
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU8, Ordering},
@@ -9,8 +9,59 @@ use std::{
 
 use dashmap::DashMap;
 use guarden::defer;
-use tokio::{sync::Mutex, task::JoinSet};
+use tokio::{
+    sync::{Mutex, OwnedSemaphorePermit, Semaphore},
+    task::JoinSet,
+};
 use tokio_util::sync::CancellationToken;
+
+/// Maximum concurrent destination sessions handled by [`WrappedTransportDestinationModule`].
+pub(crate) const MAX_WRAPPED_DST_SESSIONS: usize = 2048;
+
+fn try_acquire_wrapped_dst_session(
+    semaphore: &Arc<Semaphore>,
+) -> Option<OwnedSemaphorePermit> {
+    semaphore.clone().try_acquire_owned().ok()
+}
+
+fn check_bridge_acl_for_destination(
+    bridge: &crate::bridge::InProcessBridge,
+    src_network: &str,
+    src: SocketAddr,
+    dst: SocketAddr,
+) -> anyhow::Result<()> {
+    let IpAddr::V4(dst_v4) = dst.ip() else {
+        return Ok(());
+    };
+    let Some(dst_network) = bridge.find_target_network(src_network, dst_v4) else {
+        return Ok(());
+    };
+    let src_v4 = match src.ip() {
+        IpAddr::V4(v4) => v4,
+        IpAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
+    };
+    let meta = crate::bridge::BridgePacketMeta {
+        src_ip: src_v4,
+        dst_ip: dst_v4,
+        ttl: 64,
+        proto: crate::bridge::IP_PROTO_TCP,
+        src_port: src.port(),
+        dst_port: dst.port(),
+        tcp_flags: crate::bridge::TCP_FLAG_SYN,
+    };
+    if !bridge.acl().check(src_network, &dst_network, &meta) {
+        anyhow::bail!(
+            "wrapped transport destination denied by bridge ACL: {} -> {} ({}:{} -> {}:{})",
+            src_network,
+            dst_network,
+            src_v4,
+            src.port(),
+            dst_v4,
+            dst.port()
+        );
+    }
+    Ok(())
+}
 
 use crate::{
     config::runtime::CoreRuntimeConfigStore,
@@ -140,6 +191,7 @@ where
     cidr_table: Arc<ProxyCidrTable>,
     peer_manager: Arc<PeerManagerCore>,
     entries: DashMap<uuid::Uuid, Arc<DestinationEntry>>,
+    session_semaphore: Arc<Semaphore>,
     run: Mutex<Option<DestinationRun>>,
     active: AtomicBool,
     enabled: AtomicU8,
@@ -185,6 +237,7 @@ where
             cidr_table,
             peer_manager,
             entries: DashMap::new(),
+            session_semaphore: Arc::new(Semaphore::new(MAX_WRAPPED_DST_SESSIONS)),
             run: Mutex::new(None),
             active: AtomicBool::new(false),
             enabled: AtomicU8::new(0),
@@ -201,7 +254,8 @@ where
             anyhow::bail!("wrapped transport destination is already started");
         }
 
-        let (accepted, mut receiver) = tokio::sync::mpsc::channel(Self::INGRESS_CAPACITY);
+        let (accepted, mut receiver) =
+            tokio::sync::mpsc::channel::<AcceptedDestination>(Self::INGRESS_CAPACITY);
         let cancel = CancellationToken::new();
         let task_cancel = cancel.clone();
         let owner = Arc::downgrade(self);
@@ -214,7 +268,17 @@ where
                     accepted = receiver.recv() => {
                         let Some(accepted) = accepted else { break };
                         let Some(owner) = owner.upgrade() else { break };
+                        let Some(permit) = try_acquire_wrapped_dst_session(&owner.session_semaphore) else {
+                            tracing::warn!(
+                                max_sessions = MAX_WRAPPED_DST_SESSIONS,
+                                src = ?accepted.stream.src,
+                                dst = ?accepted.stream.dst,
+                                "wrapped destination session limit reached; dropping connection"
+                            );
+                            continue;
+                        };
                         sessions.spawn(async move {
+                            let _permit = permit;
                             if let Err(error) = owner.handle_destination(accepted).await {
                                 tracing::debug!(?error, "wrapped destination session failed");
                             }
@@ -296,6 +360,15 @@ where
         )
         .await?;
         entry.set_mapped_dst(plan.socket_dst);
+
+        if let Some(bridge) = crate::bridge::global_bridge() {
+            check_bridge_acl_for_destination(
+                bridge.as_ref(),
+                self.peer_manager.network_name(),
+                accepted.stream.src,
+                plan.socket_dst,
+            )?;
+        }
 
         tracing::debug!(dst = ?plan.socket_dst, "wrapped transport connect to destination");
         let destination = self
@@ -397,5 +470,110 @@ mod tests {
         release_stop.notify_one();
         stop_destination_run(run.as_ref()).await;
         assert!(run.lock().await.is_none());
+    }
+
+    #[test]
+    fn wrapped_destination_session_semaphore_caps_concurrent_sessions() {
+        assert_eq!(MAX_WRAPPED_DST_SESSIONS, 2048);
+
+        let sem = Arc::new(Semaphore::new(2));
+        let p1 = try_acquire_wrapped_dst_session(&sem).expect("first permit should succeed");
+        let p2 = try_acquire_wrapped_dst_session(&sem).expect("second permit should succeed");
+        assert!(
+            try_acquire_wrapped_dst_session(&sem).is_none(),
+            "third permit must be rejected when session cap is reached"
+        );
+
+        drop(p1);
+        let p3 =
+            try_acquire_wrapped_dst_session(&sem).expect("permit should succeed after release");
+        drop(p2);
+        drop(p3);
+        assert_eq!(sem.available_permits(), 2);
+    }
+
+    #[test]
+    fn wrapped_destination_enforces_bridge_acl_for_bridged_targets() {
+        use crate::bridge::{
+            BridgeAcl, BridgeAclRuleConfig, BridgeAction, BridgeEndpoint, BridgeProto,
+            InProcessBridge, PortRange,
+        };
+        use cidr::Ipv4Cidr;
+
+        let acl = BridgeAcl::new(vec![BridgeAclRuleConfig {
+            src_network: Some("cn".to_owned()),
+            dst_network: Some("overseas".to_owned()),
+            src_cidr: Some("10.0.5.0/24".parse().unwrap()),
+            dst_cidr: Some("10.0.4.0/24".parse().unwrap()),
+            proto: BridgeProto::Tcp,
+            dst_ports: vec![PortRange::single(443)],
+            action: BridgeAction::Allow,
+            stateful: true,
+        }]);
+        let bridge = InProcessBridge::with_acl(acl);
+        let (cn_tx, _cn_rx) = tokio::sync::mpsc::channel(8);
+        let (overseas_tx, _overseas_rx) = tokio::sync::mpsc::channel(8);
+        bridge.register_endpoint(BridgeEndpoint {
+            network_name: "cn".to_owned(),
+            instance_id: uuid::Uuid::new_v4(),
+            local_cidr: Some("10.0.5.0/24".parse::<Ipv4Cidr>().unwrap()),
+            exposed_proxy_cidrs: vec!["10.0.4.0/24".parse::<Ipv4Cidr>().unwrap()],
+            inject_tx: cn_tx,
+            kcp_enabled: true,
+            quic_enabled: true,
+        });
+        bridge.register_endpoint(BridgeEndpoint {
+            network_name: "overseas".to_owned(),
+            instance_id: uuid::Uuid::new_v4(),
+            local_cidr: Some("10.0.4.0/24".parse::<Ipv4Cidr>().unwrap()),
+            exposed_proxy_cidrs: vec!["10.0.5.0/24".parse::<Ipv4Cidr>().unwrap()],
+            inject_tx: overseas_tx,
+            kcp_enabled: true,
+            quic_enabled: true,
+        });
+
+        // overseas -> cn MUST be blocked by BridgeAcl (blocks KcpSrc/QuicSrc ACL bypass).
+        assert!(
+            check_bridge_acl_for_destination(
+                &bridge,
+                "overseas",
+                "10.0.4.20:50000".parse().unwrap(),
+                "10.0.5.10:443".parse().unwrap(),
+            )
+            .is_err()
+        );
+
+        // cn -> overseas port 443 is allowed.
+        assert!(
+            check_bridge_acl_for_destination(
+                &bridge,
+                "cn",
+                "10.0.5.10:50000".parse().unwrap(),
+                "10.0.4.20:443".parse().unwrap(),
+            )
+            .is_ok()
+        );
+
+        // cn -> overseas port 22 is denied.
+        assert!(
+            check_bridge_acl_for_destination(
+                &bridge,
+                "cn",
+                "10.0.5.10:50000".parse().unwrap(),
+                "10.0.4.20:22".parse().unwrap(),
+            )
+            .is_err()
+        );
+
+        // Non-bridged destination is unaffected.
+        assert!(
+            check_bridge_acl_for_destination(
+                &bridge,
+                "overseas",
+                "10.0.4.20:50000".parse().unwrap(),
+                "192.168.1.10:443".parse().unwrap(),
+            )
+            .is_ok()
+        );
     }
 }

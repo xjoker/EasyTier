@@ -1073,13 +1073,13 @@ impl TomlConfig {
 
         Self::normalize_config_source(&mut config);
 
-        Self::new_from_config(config).map_err(|err| {
+        Self::new_from_config(source_name, config).map_err(|err| {
             let message = format!("failed to load config from {source_name}: {err}");
             err.context(message)
         })
     }
 
-    fn new_from_config(mut config: Config) -> Result<Self, anyhow::Error> {
+    fn new_from_config(source_name: &str, mut config: Config) -> Result<Self, anyhow::Error> {
         if let Some(dns) = &config.dns {
             super::dns::compile_dns(dns)?;
         }
@@ -1091,7 +1091,25 @@ impl TomlConfig {
             .context("failed to normalize [secure_mode] config")?;
         let has_network_identity = config.network_identity.is_some();
 
-        crate::bridge::apply_global_bridge_config(config.bridge.as_ref(), &config.bridge_acl);
+        let bridge_source_key = if source_name != "inline config" {
+            source_name.to_owned()
+        } else if let Some(net) = config
+            .network_identity
+            .as_ref()
+            .map(|id| id.network_name.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            format!("network:{net}")
+        } else if let Some(inst) = config.instance_name.as_deref().filter(|s| !s.is_empty()) {
+            format!("instance:{inst}")
+        } else {
+            source_name.to_owned()
+        };
+        crate::bridge::apply_global_bridge_config_for_source(
+            &bridge_source_key,
+            config.bridge.as_ref(),
+            &config.bridge_acl,
+        );
 
         let config = TomlConfig {
             config: Arc::new(Mutex::new(config)),
