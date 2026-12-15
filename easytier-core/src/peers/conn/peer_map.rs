@@ -560,25 +560,29 @@ impl PeerMap {
             return Some(dst_peer_id);
         }
 
-        let primary_gateway = self.get_gateway_peer_id(dst_peer_id, policy.clone()).await;
+        let mut primary_gateway = self.get_gateway_peer_id(dst_peer_id, policy.clone()).await;
+
+        let direct_peer_live = self
+            .get_peer_by_id(dst_peer_id)
+            .is_some_and(|peer| peer.has_live_conns());
 
         // If the optimal route for this policy is a direct route with a live direct peer,
         // never override it with ECMP relay candidates (e.g. a 10ms direct route in
-        // LeastCost mode must beat a 56ms LFA relay). If the destination peer is missing
-        // (e.g. evicted while OSPF state is still converging) or has no live connections,
-        // fall through so healthy ECMP relays can carry the flow.
-        if primary_gateway == Some(dst_peer_id)
-            && self
-                .get_peer_by_id(dst_peer_id)
-                .is_some_and(|peer| peer.has_live_conns())
-        {
+        // LeastCost mode must beat a 56ms LFA relay).
+        if primary_gateway == Some(dst_peer_id) && direct_peer_live {
             return Some(dst_peer_id);
         }
 
         let mut candidates = self
             .list_relay_ecmp_candidates(dst_peer_id, policy.clone())
             .await;
-        if candidates.len() > 1 {
+        if !candidates.is_empty() {
+            // If `primary_gateway` is a stale/evicted direct route while relay candidates
+            // exist, invalidate it so fallback never routes to the missing direct peer.
+            if primary_gateway == Some(dst_peer_id) && !direct_peer_live {
+                primary_gateway = None;
+            }
+
             for cand in &mut candidates {
                 if self
                     .get_peer_by_id(cand.peer_id)
@@ -611,12 +615,14 @@ impl PeerMap {
                     return Some(first_eligible.peer_id);
                 }
             }
-            // All ECMP relay candidates are unhealthy/ineligible: fail closed instead of
-            // falling back to a topology gateway that is itself one of the failed relays.
-            if let Some(gw) = primary_gateway
-                && candidates
-                    .iter()
-                    .any(|cand| cand.peer_id == gw && !cand.is_eligible())
+            // All relay candidates are unhealthy/ineligible: fail closed instead of
+            // falling back to a failed relay or an invalidated direct peer.
+            if primary_gateway.is_none()
+                || primary_gateway.is_some_and(|gw| {
+                    candidates
+                        .iter()
+                        .any(|cand| cand.peer_id == gw && !cand.is_eligible())
+                })
             {
                 return None;
             }
@@ -1933,6 +1939,91 @@ mod tests {
             matches!(fallback, Some(RELAY_A) | Some(RELAY_B)),
             "evicted direct peer must fall through to a healthy ECMP relay, got {fallback:?}"
         );
+
+        let unkeyed_fallback = peers
+            .get_gateway_peer_id_for_flow(DST, NextHopPolicy::LeastCost, None)
+            .await;
+        assert!(
+            matches!(unkeyed_fallback, Some(RELAY_A) | Some(RELAY_B)),
+            "evicted direct peer with unkeyed packet must fall through to a healthy relay, got {unkeyed_fallback:?}"
+        );
         drop(server);
+    }
+
+    #[tokio::test]
+    async fn evicted_direct_peer_handles_singleton_relay_and_all_unusable_fail_closed() {
+        const ME: PeerId = 1;
+        const RELAY_A: PeerId = 2;
+        const RELAY_B: PeerId = 3;
+        const DST: PeerId = 5;
+
+        let flow_key = FlowKey {
+            src: std::net::SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 40000),
+            dst: std::net::SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 443),
+            protocol: 6,
+        };
+
+        // Case 1: evicted direct peer + singleton healthy relay -> picks singleton relay (keyed & unkeyed)
+        let context: ArcPeerContext = Arc::new(NoopPeerContext::default());
+        let (local_tx, _local_rx) = create_packet_recv_chan();
+        let peers_single = PeerMap::new(local_tx, context.clone(), ME);
+        peers_single
+            .add_route(Arc::new(StaticEcmpTestRoute {
+                next_hop: Some(DST),
+                candidates: vec![crate::peers::path::ecmp::RelayEcmpCandidate {
+                    peer_id: RELAY_A,
+                    effective_cost_ms: 40,
+                    allow_relay: true,
+                    unusable: false,
+                }],
+            }))
+            .await;
+        assert_eq!(
+            peers_single
+                .get_gateway_peer_id_for_flow(DST, NextHopPolicy::LeastCost, Some(flow_key))
+                .await,
+            Some(RELAY_A)
+        );
+        assert_eq!(
+            peers_single
+                .get_gateway_peer_id_for_flow(DST, NextHopPolicy::LeastCost, None)
+                .await,
+            Some(RELAY_A)
+        );
+
+        // Case 2: evicted direct peer + all relays unusable -> fail closed (None) for keyed & unkeyed
+        let (local_tx2, _local_rx2) = create_packet_recv_chan();
+        let peers_dead = PeerMap::new(local_tx2, context, ME);
+        peers_dead
+            .add_route(Arc::new(StaticEcmpTestRoute {
+                next_hop: Some(DST),
+                candidates: vec![
+                    crate::peers::path::ecmp::RelayEcmpCandidate {
+                        peer_id: RELAY_A,
+                        effective_cost_ms: 40,
+                        allow_relay: true,
+                        unusable: true,
+                    },
+                    crate::peers::path::ecmp::RelayEcmpCandidate {
+                        peer_id: RELAY_B,
+                        effective_cost_ms: 42,
+                        allow_relay: true,
+                        unusable: true,
+                    },
+                ],
+            }))
+            .await;
+        assert_eq!(
+            peers_dead
+                .get_gateway_peer_id_for_flow(DST, NextHopPolicy::LeastCost, Some(flow_key))
+                .await,
+            None
+        );
+        assert_eq!(
+            peers_dead
+                .get_gateway_peer_id_for_flow(DST, NextHopPolicy::LeastCost, None)
+                .await,
+            None
+        );
     }
 }
