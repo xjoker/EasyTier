@@ -1,7 +1,7 @@
 use std::{
     net::{IpAddr, SocketAddr},
     sync::{
-        Arc, Weak,
+        Arc, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -9,12 +9,13 @@ use std::{
 
 use bytes::Bytes;
 use dashmap::{DashMap, mapref::entry::Entry};
+use parking_lot::Mutex as ParkingMutex;
 use tokio::sync::Notify;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::{
     foundation::time,
-    socket::udp::{UdpBindOptions, VirtualUdpSocket, VirtualUdpSocketFactory},
+    socket::udp::{MAX_UDP_DATAGRAM_SIZE, UdpBindOptions, VirtualUdpSocket, VirtualUdpSocketFactory},
 };
 
 use super::{
@@ -25,8 +26,102 @@ use super::{
     udp_proxy_engine::UdpNatEntryId,
 };
 
-const UDP_PROXY_INITIAL_RECEIVE_BUFFER_SIZE: usize = 2048;
-const UDP_PROXY_MAX_RECEIVE_BUFFER_SIZE: usize = 64 * 1024;
+/// Maximum IPv4/IPv6 UDP payload size (65,535 bytes) so no datagram is ever truncated,
+/// including on the very first response packet.
+const UDP_PROXY_RECEIVE_BUFFER_SIZE: usize = MAX_UDP_DATAGRAM_SIZE;
+
+/// Maximum number of 65,535-byte receive buffers retained in the shared pool
+/// (`64 * 65,535 = 4,194,240 bytes <= 4 MiB` total even with thousands of idle sockets).
+const UDP_PROXY_RECV_BUFFER_POOL_CAPACITY: usize = 64;
+
+struct UdpRecvBufferPool {
+    buffers: ParkingMutex<Vec<Vec<u8>>>,
+}
+
+impl UdpRecvBufferPool {
+    fn new() -> Self {
+        Self {
+            buffers: ParkingMutex::new(Vec::new()),
+        }
+    }
+
+    fn rent(&self) -> PooledUdpRecvBuffer<'_> {
+        let buf = self
+            .buffers
+            .lock()
+            .pop()
+            .unwrap_or_else(|| vec![0u8; UDP_PROXY_RECEIVE_BUFFER_SIZE]);
+        PooledUdpRecvBuffer { pool: self, buf }
+    }
+
+    fn release(&self, buf: Vec<u8>) {
+        if buf.len() != UDP_PROXY_RECEIVE_BUFFER_SIZE {
+            return;
+        }
+        let mut guard = self.buffers.lock();
+        if guard.len() < UDP_PROXY_RECV_BUFFER_POOL_CAPACITY {
+            guard.push(buf);
+        }
+        // Otherwise drop `buf` immediately so retained pool memory never exceeds 4 MiB.
+    }
+
+    #[cfg(test)]
+    fn pooled_len(&self) -> usize {
+        self.buffers.lock().len()
+    }
+}
+
+struct PooledUdpRecvBuffer<'a> {
+    pool: &'a UdpRecvBufferPool,
+    buf: Vec<u8>,
+}
+
+impl Drop for PooledUdpRecvBuffer<'_> {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.buf);
+        if !buf.is_empty() {
+            self.pool.release(buf);
+        }
+    }
+}
+
+fn shared_udp_recv_buffer_pool() -> &'static UdpRecvBufferPool {
+    static POOL: OnceLock<UdpRecvBufferPool> = OnceLock::new();
+    POOL.get_or_init(UdpRecvBufferPool::new)
+}
+
+async fn recv_udp_datagram<S: VirtualUdpSocket>(
+    socket: &S,
+    pool: &UdpRecvBufferPool,
+) -> std::io::Result<(Bytes, SocketAddr)> {
+    loop {
+        if socket.wait_readable().await? {
+            let mut rented = pool.rent();
+            match socket.try_recv_from(&mut rented.buf) {
+                Ok((length, source)) => {
+                    let payload = Bytes::copy_from_slice(&rented.buf[..length]);
+                    drop(rented);
+                    return Ok((payload, source));
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            let mut rented = pool.rent();
+            let (length, source) = socket.recv_from(&mut rented.buf).await?;
+            let payload = Bytes::copy_from_slice(&rented.buf[..length]);
+            drop(rented);
+            return Ok((payload, source));
+        }
+    }
+}
 
 struct UdpSocketNatEntry<S>
 where
@@ -196,10 +291,12 @@ where
 
         let socket = self.socket.clone();
         let task = AbortOnDropHandle::new(tokio::spawn(async move {
-            let mut buffer = vec![0u8; UDP_PROXY_INITIAL_RECEIVE_BUFFER_SIZE];
+            let pool = shared_udp_recv_buffer_pool();
             loop {
-                let (length, source) =
-                    match time::timeout(receive_timeout, socket.recv_from(&mut buffer)).await {
+                let (payload, source) =
+                    match time::timeout(receive_timeout, recv_udp_datagram(socket.as_ref(), pool))
+                        .await
+                    {
                         Ok(Ok(received)) => received,
                         Ok(Err(error)) => {
                             tracing::error!(?error, ?entry_id, "UDP proxy receive failed");
@@ -215,17 +312,8 @@ where
                     break;
                 };
                 response_sink
-                    .handle_socket_response(
-                        entry_id,
-                        source,
-                        Bytes::copy_from_slice(&buffer[..length]),
-                    )
+                    .handle_socket_response(entry_id, source, payload)
                     .await;
-
-                if length == buffer.len() && buffer.len() < UDP_PROXY_MAX_RECEIVE_BUFFER_SIZE {
-                    let next_len = (buffer.len() * 2).min(UDP_PROXY_MAX_RECEIVE_BUFFER_SIZE);
-                    buffer.resize(next_len, 0);
-                }
             }
 
             if let Some(slot) = slot.upgrade() {
@@ -700,6 +788,154 @@ mod tests {
         assert!(
             runtime.entries.is_empty(),
             "timed-out UDP NAT receive task must remove its entry slot"
+        );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    struct TokioLoopbackUdpSocket {
+        socket: tokio::net::UdpSocket,
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[async_trait::async_trait]
+    impl VirtualUdpSocket for TokioLoopbackUdpSocket {
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            self.socket.local_addr()
+        }
+
+        async fn send_to(&self, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
+            self.socket.send_to(data, addr).await
+        }
+
+        async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+            self.socket.recv_from(buf).await
+        }
+
+        async fn wait_readable(&self) -> io::Result<bool> {
+            self.socket.readable().await?;
+            Ok(true)
+        }
+
+        fn try_recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+            self.socket.try_recv_from(buf)
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    struct TokioLoopbackUdpFactory;
+
+    #[cfg(not(target_family = "wasm"))]
+    #[async_trait::async_trait]
+    impl VirtualUdpSocketFactory for TokioLoopbackUdpFactory {
+        type Socket = TokioLoopbackUdpSocket;
+
+        async fn bind_udp(&self, _options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
+            let socket = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+            Ok(Arc::new(TokioLoopbackUdpSocket { socket }))
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    struct ChannelResponseSink {
+        tx: tokio::sync::mpsc::UnboundedSender<(UdpNatEntryId, SocketAddr, Bytes)>,
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[async_trait::async_trait]
+    impl UdpProxyResponseSink for ChannelResponseSink {
+        async fn handle_socket_response(
+            &self,
+            entry_id: UdpNatEntryId,
+            src: SocketAddr,
+            payload: Bytes,
+        ) {
+            let _ = self.tx.send((entry_id, src, payload));
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn first_4096_byte_udp_response_arrives_intact_without_truncation() {
+        let server = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let server_addr = server.local_addr().unwrap();
+
+        let expected_first: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+        let expected_second: Vec<u8> = (0..8192).map(|i| ((i * 7) % 251) as u8).collect();
+        let first_reply = expected_first.clone();
+        let second_reply = expected_second.clone();
+
+        let server_task = tokio::spawn(async move {
+            let mut req_buf = [0u8; 64];
+            let (_n, client_addr) = server.recv_from(&mut req_buf).await.unwrap();
+            server.send_to(&first_reply, client_addr).await.unwrap();
+            server.send_to(&second_reply, client_addr).await.unwrap();
+        });
+
+        let runtime = UdpSocketProxyRuntime::new(
+            Arc::new(TokioLoopbackUdpFactory),
+            Arc::new(TestPolicy),
+            UdpBindOptions::proxy_nat(),
+            Duration::from_secs(5),
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sink: Arc<dyn UdpProxyResponseSink> = Arc::new(ChannelResponseSink { tx });
+        let entry_id = UdpNatEntryId::new();
+
+        runtime
+            .send_udp_to_socket(
+                entry_id,
+                server_addr,
+                Bytes::from_static(b"hello"),
+                Arc::downgrade(&sink),
+            )
+            .await
+            .unwrap();
+
+        let (got_id1, got_src1, got_payload1) = time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .expect("first 4096-byte UDP response must arrive");
+        assert_eq!(got_id1, entry_id);
+        assert_eq!(got_src1, server_addr);
+        assert_eq!(
+            got_payload1.len(),
+            4096,
+            "first 4096-byte UDP response must not be truncated"
+        );
+        assert_eq!(got_payload1.as_ref(), expected_first.as_slice());
+
+        let (got_id2, got_src2, got_payload2) = time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .expect("second 8192-byte UDP response must arrive");
+        assert_eq!(got_id2, entry_id);
+        assert_eq!(got_src2, server_addr);
+        assert_eq!(got_payload2.len(), 8192);
+        assert_eq!(got_payload2.as_ref(), expected_second.as_slice());
+
+        server_task.await.unwrap();
+        runtime.close_all();
+    }
+
+    #[test]
+    fn recv_buffer_pool_is_bounded_to_4_mib() {
+        let pool = UdpRecvBufferPool::new();
+        assert_eq!(pool.pooled_len(), 0);
+
+        let rented: Vec<_> = (0..(UDP_PROXY_RECV_BUFFER_POOL_CAPACITY + 16))
+            .map(|_| pool.rent())
+            .collect();
+        for buf in &rented {
+            assert_eq!(buf.buf.len(), UDP_PROXY_RECEIVE_BUFFER_SIZE);
+        }
+        drop(rented);
+
+        assert_eq!(pool.pooled_len(), UDP_PROXY_RECV_BUFFER_POOL_CAPACITY);
+        assert!(
+            pool.pooled_len() * UDP_PROXY_RECEIVE_BUFFER_SIZE <= 4 * 1024 * 1024,
+            "retained receive buffer pool must stay <= 4 MiB"
         );
     }
 }

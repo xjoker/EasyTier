@@ -234,35 +234,41 @@ impl InProcessBridge {
 
     /// Merges `[bridge]` settings and `[[bridge_acl]]` rules keyed by `source_key`.
     ///
-    /// Reloading the same `source_key` replaces its rules in-place instead of appending
-    /// duplicates, and `[bridge] enabled = false` is sticky (logical AND across configs).
+    /// Reloading the same `source_key` replaces its config and rules in-place instead
+    /// of appending duplicates. Reloading a previously registered `source_key` with no
+    /// `[bridge]` config and no `[[bridge_acl]]` rules removes that source's previously
+    /// registered config and rules. `[bridge] enabled = false` is sticky (logical AND
+    /// across configs).
     pub fn apply_config_for_source(
         &self,
         source_key: &str,
         config: Option<&BridgeConfig>,
         rules: &[BridgeAclRuleConfig],
     ) {
-        if config.is_none() && rules.is_empty() {
-            return;
-        }
         let mut state = self.acl_merge_state.lock();
-        if let Some(cfg) = config
-            && !cfg.enabled
-        {
-            state.sticky_disabled = true;
-        }
-
-        let entry_cfg = config.cloned();
-        let entry_rules = rules.to_vec();
-        if let Some(existing) = state.sources.iter_mut().find(|(k, _, _)| k == source_key) {
-            if entry_cfg.is_some() {
-                existing.1 = entry_cfg;
+        if config.is_none() && rules.is_empty() {
+            let prev_len = state.sources.len();
+            state.sources.retain(|(k, _, _)| k != source_key);
+            if state.sources.len() == prev_len {
+                return;
             }
-            existing.2 = entry_rules;
         } else {
-            state
-                .sources
-                .push((source_key.to_owned(), entry_cfg, entry_rules));
+            if let Some(cfg) = config
+                && !cfg.enabled
+            {
+                state.sticky_disabled = true;
+            }
+
+            let entry_cfg = config.cloned();
+            let entry_rules = rules.to_vec();
+            if let Some(existing) = state.sources.iter_mut().find(|(k, _, _)| k == source_key) {
+                existing.1 = entry_cfg;
+                existing.2 = entry_rules;
+            } else {
+                state
+                    .sources
+                    .push((source_key.to_owned(), entry_cfg, entry_rules));
+            }
         }
 
         let effective_enabled = !state.sticky_disabled
@@ -425,8 +431,42 @@ impl InProcessBridge {
             .map(|ep| ep.network_name.clone())
     }
 
+    /// Clamps TCP MSS downward for IPv4 (`version == 4`) and IPv6 (`version == 6`)
+    /// SYN / SYN-ACK packets when MSS clamping is enabled, incrementing
+    /// `mss_clamped_packets` on modification.
+    pub fn clamp_tcp_mss_in_place(&self, packet: &mut ZCPacket) -> bool {
+        if !self.is_mss_clamp_enabled() {
+            return false;
+        }
+        let payload = packet.mut_payload();
+        let Some(&first) = payload.first() else {
+            return false;
+        };
+        let clamped = match first >> 4 {
+            4 => crate::packet::mss::clamp_ipv4_tcp_mss(
+                payload,
+                crate::packet::mss::DEFAULT_IPV4_MAX_MSS,
+            ),
+            6 => crate::packet::mss::clamp_ipv6_tcp_mss(
+                payload,
+                crate::packet::mss::DEFAULT_IPV6_MAX_MSS,
+            ),
+            _ => false,
+        };
+        if clamped {
+            self.counters
+                .mss_clamped_packets
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        clamped
+    }
+
     /// Attempts to forward an IPv4 packet from `src_network` directly to a registered
     /// target network in memory.
+    ///
+    /// For IPv6 (`version == 6`) TCP SYN / SYN-ACK packets, applies TCP MSS clamping
+    /// in-place before returning `Err(packet)` so normal forwarding continues with the
+    /// clamped MSS.
     ///
     /// Returns:
     /// - `Err(packet)` if bridging is disabled, the payload is not IPv4, or no registered
@@ -449,6 +489,10 @@ impl InProcessBridge {
         let table = self.table.load();
 
         let Some(meta) = parse_ipv4_meta(payload) else {
+            if payload.first().is_some_and(|b| (b >> 4) == 6) {
+                self.clamp_tcp_mss_in_place(&mut packet);
+                return Err(packet);
+            }
             // If this is a fragmented IPv4 packet destined for a bridged target,
             // actively drop it at the bridge so it cannot fall through or poison FlowTable.
             if let Some(dst_ip) = parse_ipv4_dst_if_fragment(payload)
@@ -500,14 +544,8 @@ impl InProcessBridge {
         if self.is_mss_clamp_enabled()
             && meta.proto == IP_PROTO_TCP
             && (meta.tcp_flags & TCP_FLAG_SYN) != 0
-            && crate::packet::mss::clamp_ipv4_tcp_mss(
-                packet.mut_payload(),
-                crate::packet::mss::DEFAULT_IPV4_MAX_MSS,
-            )
         {
-            self.counters
-                .mss_clamped_packets
-                .fetch_add(1, Ordering::Relaxed);
+            self.clamp_tcp_mss_in_place(&mut packet);
         }
 
         // Non-blocking send into target network instance's injection queue.

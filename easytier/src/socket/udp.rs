@@ -85,6 +85,15 @@ impl VirtualUdpSocket for RuntimeUdpSocket {
         self.socket.recv_from(buf).await
     }
 
+    async fn wait_readable(&self) -> std::io::Result<bool> {
+        self.socket.readable().await?;
+        Ok(true)
+    }
+
+    fn try_recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+        self.socket.try_recv_from(buf)
+    }
+
     async fn send_to_with_meta(
         &self,
         data: &[u8],

@@ -1,5 +1,5 @@
 use std::{
-    net::Ipv4Addr,
+    net::{Ipv4Addr, Ipv6Addr},
     time::{Duration, Instant},
 };
 
@@ -1021,6 +1021,176 @@ fn bridge_clamps_tcp_mss_bidirectionally_on_syn_and_syn_ack() {
     assert_eq!(
         u16::from_be_bytes([fwd_unclamped.payload()[42], fwd_unclamped.payload()[43]]),
         1460
+    );
+    assert_eq!(bridge.stats().mss_clamped_packets, 2);
+}
+
+#[test]
+fn removing_bridge_config_from_source_clears_its_old_acl_rules() {
+    let bridge = InProcessBridge::new();
+    let rule_a = BridgeAclRuleConfig {
+        src_network: Some("cn".to_owned()),
+        dst_network: Some("overseas".to_owned()),
+        src_cidr: None,
+        dst_cidr: None,
+        proto: BridgeProto::Tcp,
+        dst_ports: vec![PortRange::single(443)],
+        action: BridgeAction::Allow,
+        stateful: true,
+    };
+    let rule_b = BridgeAclRuleConfig {
+        src_network: Some("overseas".to_owned()),
+        dst_network: Some("dmz".to_owned()),
+        src_cidr: None,
+        dst_cidr: None,
+        proto: BridgeProto::Udp,
+        dst_ports: vec![PortRange::single(53)],
+        action: BridgeAction::Allow,
+        stateful: true,
+    };
+    let cfg_enabled = BridgeConfig {
+        enabled: true,
+        default_action: None,
+        max_flows: 4096,
+        flow_ttl_secs: 60,
+    };
+
+    // Load source A + source B -> 2 rules present.
+    bridge.apply_config_for_source("source_a.toml", Some(&cfg_enabled), std::slice::from_ref(&rule_a));
+    bridge.apply_config_for_source("source_b.toml", Some(&cfg_enabled), std::slice::from_ref(&rule_b));
+    assert_eq!(bridge.acl().rules().len(), 2);
+
+    // Updating an unrelated unknown source with empty config is a no-op.
+    bridge.apply_config_for_source("unknown.toml", None, &[]);
+    assert_eq!(bridge.acl().rules().len(), 2);
+
+    // Update source A with empty bridge config -> source A's rule is cleanly removed,
+    // leaving only source B's rule.
+    bridge.apply_config_for_source("source_a.toml", None, &[]);
+    assert_eq!(bridge.acl().rules(), std::slice::from_ref(&rule_b));
+    assert!(bridge.is_enabled());
+
+    // Update source B with enabled=false and empty rules -> source B's rule is removed
+    // and bridge becomes disabled.
+    let cfg_disabled = BridgeConfig {
+        enabled: false,
+        default_action: None,
+        max_flows: 4096,
+        flow_ttl_secs: 60,
+    };
+    bridge.apply_config_for_source("source_b.toml", Some(&cfg_disabled), &[]);
+    assert!(bridge.acl().rules().is_empty());
+    assert!(!bridge.is_enabled());
+}
+
+fn compute_ipv6_tcp_checksum_for_test(src: Ipv6Addr, dst: Ipv6Addr, tcp: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    for chunk in src.octets().chunks_exact(2) {
+        sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+    }
+    for chunk in dst.octets().chunks_exact(2) {
+        sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+    }
+    let tcp_len = (tcp.len() as u32).to_be_bytes();
+    for chunk in tcp_len.chunks_exact(2) {
+        sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+    }
+    sum += u32::from(IP_PROTO_TCP);
+    for (idx, chunk) in tcp.chunks_exact(2).enumerate() {
+        if idx != 8 {
+            sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+        }
+    }
+    if tcp.len() % 2 == 1 {
+        sum += u32::from(*tcp.last().unwrap()) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn build_ipv6_tcp_packet_with_mss(
+    src_ip: Ipv6Addr,
+    dst_ip: Ipv6Addr,
+    src_port: u16,
+    dst_port: u16,
+    tcp_flags: u8,
+    mss: u16,
+) -> ZCPacket {
+    let tcp_len: u16 = 24;
+    let mut buf = vec![0u8; 40 + usize::from(tcp_len)];
+    buf[0] = 0x60; // IPv6
+    buf[4..6].copy_from_slice(&tcp_len.to_be_bytes());
+    buf[6] = IP_PROTO_TCP;
+    buf[7] = 64; // hop limit
+    buf[8..24].copy_from_slice(&src_ip.octets());
+    buf[24..40].copy_from_slice(&dst_ip.octets());
+
+    let tcp = &mut buf[40..];
+    tcp[0..2].copy_from_slice(&src_port.to_be_bytes());
+    tcp[2..4].copy_from_slice(&dst_port.to_be_bytes());
+    tcp[12] = 0x60; // data offset = 6 words (24 bytes)
+    tcp[13] = tcp_flags;
+    tcp[20] = 2; // MSS kind
+    tcp[21] = 4; // MSS len
+    tcp[22..24].copy_from_slice(&mss.to_be_bytes());
+
+    let tcp_csum = compute_ipv6_tcp_checksum_for_test(src_ip, dst_ip, tcp);
+    tcp[16..18].copy_from_slice(&tcp_csum.to_be_bytes());
+
+    ZCPacket::new_with_payload(&buf)
+}
+
+#[test]
+fn bridge_clamps_ipv6_tcp_mss_on_syn_and_syn_ack() {
+    let (bridge, _cn_rx, _overseas_rx) = setup_two_network_bridge(BridgeAcl::allow_all(), 16);
+    let src: Ipv6Addr = "fd00:5::10".parse().unwrap();
+    let dst: Ipv6Addr = "fd00:4::20".parse().unwrap();
+
+    // Forward IPv6 TCP SYN with MSS 1440 -> clamped to DEFAULT_IPV6_MAX_MSS (1220).
+    let syn_v6 = build_ipv6_tcp_packet_with_mss(src, dst, 51234, 443, TCP_FLAG_SYN, 1440);
+    let returned_syn = bridge
+        .try_forward_ipv4("cn", syn_v6)
+        .expect_err("IPv6 packet continues normal forwarding after in-place MSS clamping");
+    let p = returned_syn.payload();
+    assert_eq!(
+        u16::from_be_bytes([p[62], p[63]]),
+        crate::packet::mss::DEFAULT_IPV6_MAX_MSS
+    );
+    assert_eq!(
+        u16::from_be_bytes([p[56], p[57]]),
+        compute_ipv6_tcp_checksum_for_test(src, dst, &p[40..])
+    );
+    assert_eq!(bridge.stats().mss_clamped_packets, 1);
+
+    // Return IPv6 TCP SYN-ACK with MSS 1440 -> clamped to DEFAULT_IPV6_MAX_MSS (1220).
+    let syn_ack_v6 =
+        build_ipv6_tcp_packet_with_mss(dst, src, 443, 51234, TCP_FLAG_SYN | TCP_FLAG_ACK, 1440);
+    let returned_syn_ack = bridge
+        .try_forward_ipv4("overseas", syn_ack_v6)
+        .expect_err("IPv6 packet continues normal forwarding after in-place MSS clamping");
+    let p2 = returned_syn_ack.payload();
+    assert_eq!(
+        u16::from_be_bytes([p2[62], p2[63]]),
+        crate::packet::mss::DEFAULT_IPV6_MAX_MSS
+    );
+    assert_eq!(
+        u16::from_be_bytes([p2[56], p2[57]]),
+        compute_ipv6_tcp_checksum_for_test(dst, src, &p2[40..])
+    );
+    assert_eq!(bridge.stats().mss_clamped_packets, 2);
+
+    // When disabled, IPv6 MSS is preserved untouched.
+    bridge.set_mss_clamp_enabled(false);
+    let unclamped_v6 = build_ipv6_tcp_packet_with_mss(src, dst, 51235, 443, TCP_FLAG_SYN, 1440);
+    let returned_unclamped = bridge.try_forward_ipv4("cn", unclamped_v6).unwrap_err();
+    assert_eq!(
+        u16::from_be_bytes([
+            returned_unclamped.payload()[62],
+            returned_unclamped.payload()[63]
+        ]),
+        1440
     );
     assert_eq!(bridge.stats().mss_clamped_packets, 2);
 }

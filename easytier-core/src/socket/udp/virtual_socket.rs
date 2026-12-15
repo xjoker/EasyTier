@@ -52,6 +52,25 @@ pub trait VirtualUdpSocket: Send + Sync + 'static {
 
     async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)>;
 
+    /// Waits until the socket is readable without requiring a pre-allocated
+    /// receive buffer.
+    ///
+    /// Returns `Ok(true)` if the socket supports non-blocking [`Self::try_recv_from`]
+    /// after readiness notification (e.g., native `tokio::net::UdpSocket`), or
+    /// `Ok(false)` if the caller should fall back to [`Self::recv_from`].
+    async fn wait_readable(&self) -> std::io::Result<bool> {
+        Ok(false)
+    }
+
+    /// Attempts to receive a datagram without blocking, returning
+    /// [`std::io::ErrorKind::WouldBlock`] if no datagram is currently available.
+    fn try_recv_from(&self, _buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "try_recv_from is not supported on this VirtualUdpSocket",
+        ))
+    }
+
     async fn send_to_with_meta(
         &self,
         data: &[u8],
