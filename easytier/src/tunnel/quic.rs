@@ -18,8 +18,8 @@ use easytier_core::{
 };
 use quinn::{
     AsyncUdpSocket, ClientConfig, Connecting, Connection, ConnectionError, Endpoint,
-    EndpointConfig, Incoming, ServerConfig, TransportConfig, congestion::BbrConfig,
-    default_runtime,
+    EndpointConfig, IdleTimeout, Incoming, ServerConfig, TransportConfig, VarInt,
+    congestion::BbrConfig, default_runtime,
 };
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
@@ -394,6 +394,55 @@ pub fn client_config() -> ClientConfig {
 /// dialers that support the fallback (see [`connect_with_etq1`]).
 pub fn etq1_client_config() -> ClientConfig {
     let mut config = client_config();
+    config.version(QUIC_VERSION_ETQ1);
+    config
+}
+
+/// Proxy-only QUIC flow-control windows sized for high-BDP cross-border WANs
+/// without altering ordinary `quic://` tunnel defaults.
+pub const PROXY_QUIC_STREAM_RECEIVE_WINDOW: u32 = 16 * 1024 * 1024;
+pub const PROXY_QUIC_RECEIVE_WINDOW: u32 = 32 * 1024 * 1024;
+pub const PROXY_QUIC_SEND_WINDOW: u64 = 32 * 1024 * 1024;
+pub const PROXY_QUIC_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+pub fn proxy_transport_config() -> Arc<TransportConfig> {
+    let mut config = TransportConfig::default();
+
+    config
+        .max_concurrent_bidi_streams(u8::MAX.into())
+        .max_concurrent_uni_streams(0u8.into())
+        .keep_alive_interval(Some(Duration::from_secs(5)))
+        .max_idle_timeout(Some(
+            IdleTimeout::try_from(PROXY_QUIC_MAX_IDLE_TIMEOUT)
+                .expect("proxy max idle timeout must fit in VarInt"),
+        ))
+        .stream_receive_window(VarInt::from_u32(PROXY_QUIC_STREAM_RECEIVE_WINDOW))
+        .receive_window(VarInt::from_u32(PROXY_QUIC_RECEIVE_WINDOW))
+        .send_window(PROXY_QUIC_SEND_WINDOW)
+        .initial_mtu(1200)
+        .min_mtu(1200)
+        .enable_segmentation_offload(true)
+        .congestion_controller_factory(Arc::new(BbrConfig::default()));
+
+    Arc::new(config)
+}
+
+pub fn proxy_server_config() -> ServerConfig {
+    let mut config = ServerConfig::with_crypto(Arc::new(crypto::CryptoConfig));
+    config.transport_config(proxy_transport_config());
+    config
+}
+
+pub fn proxy_client_config() -> ClientConfig {
+    let mut config = ClientConfig::new(Arc::new(crypto::CryptoConfig));
+    config.transport_config(proxy_transport_config());
+    config
+}
+
+/// Proxy client config negotiating [`QUIC_VERSION_ETQ1`], falling back to
+/// [`proxy_client_config`] on `VersionMismatch`.
+pub fn proxy_etq1_client_config() -> ClientConfig {
+    let mut config = proxy_client_config();
     config.version(QUIC_VERSION_ETQ1);
     config
 }

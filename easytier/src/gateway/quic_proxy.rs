@@ -1,7 +1,8 @@
 use super::hedge::{ErrorCollection, HedgeExt};
 use crate::proto::peer_rpc::KcpConnData as QuicConnData;
 use crate::tunnel::quic::{
-    QUIC_VERSION_ETQ1, client_config, endpoint_config, etq1_client_config, server_config,
+    QUIC_VERSION_ETQ1, endpoint_config, proxy_client_config, proxy_etq1_client_config,
+    proxy_server_config,
 };
 use crate::utils::buf::{BufMargins, BufPool};
 use anyhow::{Context, Error, anyhow, ensure};
@@ -79,6 +80,8 @@ impl UdpPoller for QuicSocketPoller {
     }
 }
 
+const QUIC_SOCKET_MAX_TRANSMIT_SEGMENTS: usize = 10;
+
 #[derive(Debug)]
 pub struct QuicSocket {
     addr: SocketAddr,
@@ -98,6 +101,9 @@ impl AsyncUdpSocket for QuicSocket {
         match transmit.destination {
             SocketAddr::V4(addr) => {
                 let len = transmit.contents.len();
+                if len == 0 {
+                    return Ok(());
+                }
                 trace!("{:?} sending {:?} bytes to {:?}", self.addr, len, addr);
 
                 let permit = self.tx.try_reserve().map_err(|e| match e {
@@ -188,6 +194,10 @@ impl AsyncUdpSocket for QuicSocket {
     fn local_addr(&self) -> std::io::Result<SocketAddr> {
         Ok(self.addr)
     }
+
+    fn max_transmit_segments(&self) -> usize {
+        QUIC_SOCKET_MAX_TRANSMIT_SEGMENTS
+    }
 }
 //endregion
 
@@ -250,6 +260,11 @@ impl From<(SendStream, RecvStream)> for QuicStream {
 /// rejected `QUIC_VERSION_ETQ1`, before probing ETQ1 again. Bounds the set
 /// and lets peers that upgrade mid-flight pick up the fix.
 const LEGACY_VERSION_TTL: Duration = Duration::from_secs(3600);
+/// Bounded peer connection cache capacity and idle eviction TTL so recently
+/// used peer QUIC connections stay warm for 0-RTT stream reuse without
+/// unbounded memory growth.
+const QUIC_PROXY_CONN_CACHE_CAPACITY: u64 = u8::MAX as u64;
+const QUIC_PROXY_CONN_IDLE_TTL: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone)]
 pub struct NatDstQuicConnector {
@@ -275,9 +290,9 @@ impl NatDstQuicConnector {
                 let legacy_version_peers = legacy_version_peers.clone();
                 async move {
                     let config = if version == QUIC_VERSION_ETQ1 {
-                        etq1_client_config()
+                        proxy_etq1_client_config()
                     } else {
-                        client_config()
+                        proxy_client_config()
                     };
                     let ret = endpoint
                         .connect_with(
@@ -440,6 +455,20 @@ struct QuicPacketSender {
 }
 
 impl QuicPacketSender {
+    #[inline]
+    fn split_outgoing_segment(
+        payload: &mut BytesMut,
+        segment: usize,
+        header: &Bytes,
+        margins: PacketMargins,
+    ) -> BytesMut {
+        let len = min(payload.len(), segment);
+        let mut chunk = payload.split_to(len);
+        chunk[..margins.header].copy_from_slice(header);
+        chunk.truncate(len - margins.trailer);
+        chunk
+    }
+
     #[instrument]
     pub async fn run(mut self) {
         while let Some(packet) = self.rx.recv().await {
@@ -454,10 +483,8 @@ impl QuicPacketSender {
                 .expect("segment size must be set for outgoing quic packet");
 
             while !payload.is_empty() {
-                let len = min(payload.len(), segment);
-                let mut payload = payload.split_to(len);
-                payload[..self.margins.header].copy_from_slice(&self.header);
-                payload.truncate(len - self.margins.trailer);
+                let payload =
+                    Self::split_outgoing_segment(&mut payload, segment, &self.header, self.margins);
                 let role = match addr.packet_type {
                     PacketType::QuicSrc => WrappedTransportRole::Source,
                     PacketType::QuicDst => WrappedTransportRole::Destination,
@@ -723,15 +750,15 @@ impl QuicProxy {
 
         let mut endpoint = Endpoint::new_with_abstract_socket(
             endpoint_config(),
-            Some(server_config()),
+            Some(proxy_server_config()),
             Arc::new(socket),
             default_runtime().unwrap(),
         )
-        .unwrap(); // TODO: maybe a different transport config
+        .unwrap();
         // Default stays on legacy version 1; ETQ1 is negotiated per attempt in
         // NatDstQuicConnector so that peers which only speak version 1 keep
         // working.
-        endpoint.set_default_client_config(client_config());
+        endpoint.set_default_client_config(proxy_client_config());
         self.endpoint = Some(endpoint.clone());
 
         self.tasks.spawn(
@@ -754,8 +781,8 @@ impl QuicProxy {
             self.source_connector = Some(NatDstQuicConnector {
                 endpoint: endpoint.clone(),
                 conn_map: Cache::builder()
-                    .max_capacity(u8::MAX.into()) // cf. quinn transport config (max_concurrent_bidi_streams)
-                    .time_to_idle(Duration::from_secs(600)) // cf. quinn transport config (max_idle_timeout)
+                    .max_capacity(QUIC_PROXY_CONN_CACHE_CAPACITY)
+                    .time_to_idle(QUIC_PROXY_CONN_IDLE_TTL)
                     .build(),
                 legacy_version_peers: Arc::new(ExpiringSet::default()),
             });
@@ -915,7 +942,15 @@ mod tests {
     use quanta::Instant;
     use quinn::EndpointConfig;
 
-    use crate::tunnel::quic::{connect_with_etq1, endpoint_config_with_versions};
+    use crate::tunnel::quic::{
+        PROXY_QUIC_MAX_IDLE_TIMEOUT, PROXY_QUIC_RECEIVE_WINDOW, PROXY_QUIC_SEND_WINDOW,
+        PROXY_QUIC_STREAM_RECEIVE_WINDOW, client_config, connect_with_etq1,
+        endpoint_config_with_versions, etq1_client_config, proxy_transport_config, server_config,
+        transport_config,
+    };
+    use quinn_proto::transport_parameters::TransportParameters;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncWriteExt;
 
     /// Helper function: Create a pair of interconnected QuicSockets.
     /// Data sent by socket_a will enter socket_b's rx, and vice versa.
@@ -1000,19 +1035,21 @@ mod tests {
             // recv_many wakes up when data is available, taking up to 100 packets at a time
             // This reduces context switch overhead by 99 times compared to taking 1 packet at a time
             while rx.recv_many(&mut buffer, BATCH_SIZE).await > 0 {
-                for packet in buffer.iter_mut() {
-                    // [Filter Logic]: Modify address here
-                    packet.addr = addr;
-                    packet.payload.advance(margins.header);
-                    packet
-                        .payload
-                        .truncate(packet.payload.len() - margins.trailer);
-                }
-                // Batch forward
                 for packet in buffer.drain(..) {
-                    if let Err(e) = tx.send(packet).await {
-                        info!("{:?}", e);
-                        return; // Channel closed
+                    let mut payload = packet.payload;
+                    let segment = packet.segment.unwrap_or(payload.len());
+                    while !payload.is_empty() {
+                        let len = min(payload.len(), segment);
+                        let mut seg = payload.split_to(len);
+                        seg.advance(margins.header);
+                        seg.truncate(seg.len() - margins.trailer);
+                        if let Err(e) = tx
+                            .send(QuicPacket::new(addr, seg, None, packet.ecn))
+                            .await
+                        {
+                            info!("{:?}", e);
+                            return; // Channel closed
+                        }
                     }
                 }
             }
@@ -1510,6 +1547,345 @@ mod tests {
 
         connection.close(0u32.into(), b"done");
         let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn proxy_transport_config_raises_windows_without_touching_tunnel_config()
+    -> anyhow::Result<()> {
+        // Verify local-only send_window differs between proxy and ordinary tunnel configs.
+        let proxy_cfg_debug = format!("{:?}", proxy_transport_config());
+        let tunnel_cfg_debug = format!("{:?}", transport_config());
+        assert!(
+            proxy_cfg_debug.contains(&format!("send_window: {PROXY_QUIC_SEND_WINDOW}")),
+            "expected proxy send_window {PROXY_QUIC_SEND_WINDOW}, got: {proxy_cfg_debug}"
+        );
+        assert!(
+            !tunnel_cfg_debug.contains(&format!("send_window: {PROXY_QUIC_SEND_WINDOW}")),
+            "ordinary tunnel send_window should remain untouched: {tunnel_cfg_debug}"
+        );
+
+        // Negotiate a real in-memory proxy connection and inspect wire TransportParameters.
+        let (socket_client, socket_server) = make_socket_pair();
+        let client_endpoint = Endpoint::new_with_abstract_socket(
+            endpoint_config(),
+            Some(proxy_server_config()),
+            Arc::new(socket_client),
+            default_runtime().unwrap(),
+        )?;
+        let server_endpoint = Endpoint::new_with_abstract_socket(
+            endpoint_config(),
+            Some(proxy_server_config()),
+            Arc::new(socket_server),
+            default_runtime().unwrap(),
+        )?;
+        let server_addr = server_endpoint.local_addr()?;
+
+        let server = tokio::spawn(async move {
+            let incoming = server_endpoint.accept().await.expect("incoming proxy conn");
+            let conn = incoming.await.unwrap();
+            let params = *conn
+                .handshake_data()
+                .expect("server handshake_data")
+                .downcast::<TransportParameters>()
+                .expect("TransportParameters");
+            let _ = conn.closed().await;
+            params
+        });
+
+        let proxy_conn = client_endpoint
+            .connect_with(proxy_etq1_client_config(), server_addr, "localhost")?
+            .await?;
+        let server_params = *proxy_conn
+            .handshake_data()
+            .expect("client handshake_data")
+            .downcast::<TransportParameters>()
+            .expect("TransportParameters");
+        proxy_conn.close(0u32.into(), b"done");
+        let client_params = tokio::time::timeout(Duration::from_secs(2), server).await??;
+
+        for (label, params) in [("server", server_params), ("client", client_params)] {
+            let debug = format!("{params:?}");
+            assert!(
+                debug.contains(&format!(
+                    "initial_max_stream_data_bidi_local: {PROXY_QUIC_STREAM_RECEIVE_WINDOW}"
+                )),
+                "{label} bidi_local stream window mismatch: {debug}"
+            );
+            assert!(
+                debug.contains(&format!(
+                    "initial_max_stream_data_bidi_remote: {PROXY_QUIC_STREAM_RECEIVE_WINDOW}"
+                )),
+                "{label} bidi_remote stream window mismatch: {debug}"
+            );
+            assert!(
+                debug.contains(&format!("initial_max_data: {PROXY_QUIC_RECEIVE_WINDOW}")),
+                "{label} connection receive window mismatch: {debug}"
+            );
+            assert!(
+                debug.contains(&format!(
+                    "max_idle_timeout: {}",
+                    PROXY_QUIC_MAX_IDLE_TIMEOUT.as_millis()
+                )),
+                "{label} max_idle_timeout mismatch: {debug}"
+            );
+            assert!(
+                debug.contains("max_udp_payload_size: 1200"),
+                "{label} max_udp_payload_size must stay 1200: {debug}"
+            );
+        }
+
+        // Negotiate an ordinary tunnel connection and verify its windows remain untouched.
+        let (tunnel_client_ep, tunnel_server_ep) = endpoint();
+        let tunnel_server_addr = tunnel_server_ep.local_addr()?;
+        let tunnel_server = tokio::spawn(async move {
+            let incoming = tunnel_server_ep.accept().await.expect("incoming tunnel conn");
+            let conn = incoming.await.unwrap();
+            let _ = conn.closed().await;
+        });
+
+        let tunnel_conn = tunnel_client_ep
+            .connect(tunnel_server_addr, "localhost")?
+            .await?;
+        let tunnel_params = *tunnel_conn
+            .handshake_data()
+            .expect("tunnel handshake_data")
+            .downcast::<TransportParameters>()
+            .expect("TransportParameters");
+        tunnel_conn.close(0u32.into(), b"done");
+        let _ = tokio::time::timeout(Duration::from_secs(2), tunnel_server).await;
+
+        let tunnel_debug = format!("{tunnel_params:?}");
+        assert!(
+            !tunnel_debug.contains(&format!(
+                "initial_max_stream_data_bidi_local: {PROXY_QUIC_STREAM_RECEIVE_WINDOW}"
+            )),
+            "ordinary tunnel stream receive window must remain untouched: {tunnel_debug}"
+        );
+        assert!(
+            !tunnel_debug.contains(&format!("initial_max_data: {PROXY_QUIC_RECEIVE_WINDOW}")),
+            "ordinary tunnel receive window must remain untouched: {tunnel_debug}"
+        );
+        assert!(
+            tunnel_debug.contains("max_idle_timeout: 30000"),
+            "ordinary tunnel max_idle_timeout must remain Quinn default (30s): {tunnel_debug}"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn multi_segment_packet_sender_preserves_margins_and_partial_tail() {
+        let (header, zc_packet_type) = {
+            let pkt = ZCPacket::new_with_payload(&[]);
+            let ty = pkt.packet_type();
+            let off = pkt.payload_offset();
+            (pkt.inner().split_to(off).freeze(), ty)
+        };
+        let margins: PacketMargins = (header.len(), TAIL_RESERVED_SIZE).into();
+
+        let (out_tx, mut out_rx) = channel(16);
+        let (_in_tx, in_rx) = channel(16);
+        let socket = QuicSocket {
+            addr: "127.0.0.1:0".parse().unwrap(),
+            rx: AtomicRefCell::new(in_rx),
+            tx: out_tx,
+            margins,
+        };
+        assert_eq!(
+            socket.max_transmit_segments(),
+            QUIC_SOCKET_MAX_TRANSMIT_SEGMENTS
+        );
+
+        let segment_size = 1000usize;
+        let partial_len = 337usize;
+        let expected_segments: Vec<Vec<u8>> = vec![
+            vec![1u8; segment_size],
+            vec![2u8; segment_size],
+            vec![3u8; segment_size],
+            vec![4u8; partial_len],
+        ];
+        let mut contents = Vec::with_capacity(segment_size * 3 + partial_len);
+        for seg in &expected_segments {
+            contents.extend_from_slice(seg);
+        }
+
+        let dst_peer_id: PeerId = 42;
+        let dst_addr: SocketAddr = QuicAddr::new(dst_peer_id, PacketType::QuicSrc).into();
+        let transmit = Transmit {
+            destination: dst_addr,
+            ecn: None,
+            contents: &contents,
+            segment_size: Some(segment_size),
+            src_ip: None,
+        };
+        socket.try_send(&transmit).unwrap();
+
+        let packet = out_rx.recv().await.unwrap();
+        let segment = packet.segment.unwrap();
+        assert_eq!(segment, segment_size + margins.size());
+
+        // 1. Byte-level verification of every split segment, header, payload, and tail capacity.
+        let mut raw = packet.payload.clone();
+        for (idx, expected) in expected_segments.iter().enumerate() {
+            assert!(!raw.is_empty(), "missing segment {idx}");
+            let chunk = QuicPacketSender::split_outgoing_segment(&mut raw, segment, &header, margins);
+            assert_eq!(&chunk[..margins.header], &header[..], "header mismatch on seg {idx}");
+            assert_eq!(&chunk[margins.header..], expected.as_slice(), "payload mismatch on seg {idx}");
+            assert!(
+                chunk.capacity() - chunk.len() >= margins.trailer,
+                "insufficient tail margin capacity on seg {idx}"
+            );
+        }
+        assert!(raw.is_empty(), "unexpected leftover bytes after splitting");
+
+        // 2. End-to-end verification through QuicPacketSender::run.
+        let (sender_in_tx, sender_in_rx) = channel(4);
+        let (dg_tx, mut dg_rx) = channel(16);
+        let sender_task = tokio::spawn(
+            QuicPacketSender {
+                datagrams: dg_tx,
+                rx: sender_in_rx,
+                header,
+                zc_packet_type,
+                margins,
+            }
+            .run(),
+        );
+        sender_in_tx.send(packet).await.unwrap();
+        drop(sender_in_tx);
+
+        let mut received = Vec::new();
+        while let Some(dg) = dg_rx.recv().await {
+            assert_eq!(dg.transport, WrappedTransportKind::Quic);
+            assert_eq!(dg.role, WrappedTransportRole::Source);
+            assert_eq!(dg.peer_id, dst_peer_id);
+            received.push(dg);
+        }
+        sender_task.await.unwrap();
+        assert_eq!(received.len(), expected_segments.len());
+    }
+
+    #[tokio::test]
+    async fn warm_connection_reused_across_sequential_flows() -> anyhow::Result<()> {
+        let dst_peer: PeerId = 0x0A00_0002;
+        let client_addr: SocketAddr = QuicAddr::new(0x0A00_0001, PacketType::QuicDst).into();
+        let server_addr: SocketAddr = QuicAddr::new(dst_peer, PacketType::QuicSrc).into();
+
+        let (tx_a_out, rx_a_out) = channel::<QuicPacket>(1024);
+        let (tx_b_in, rx_b_in) = channel::<QuicPacket>(1024);
+        let (tx_b_out, rx_b_out) = channel::<QuicPacket>(1024);
+        let (tx_a_in, rx_a_in) = channel::<QuicPacket>(1024);
+        let margins: PacketMargins = (20, 25).into();
+
+        forward(rx_a_out, tx_b_in, client_addr, margins);
+        forward(rx_b_out, tx_a_in, server_addr, margins);
+
+        let client_socket = Arc::new(QuicSocket {
+            addr: client_addr,
+            rx: AtomicRefCell::new(rx_a_in),
+            tx: tx_a_out,
+            margins,
+        });
+        let server_socket = Arc::new(QuicSocket {
+            addr: server_addr,
+            rx: AtomicRefCell::new(rx_b_in),
+            tx: tx_b_out,
+            margins,
+        });
+
+        let mut client_endpoint = Endpoint::new_with_abstract_socket(
+            endpoint_config(),
+            Some(proxy_server_config()),
+            client_socket,
+            default_runtime().unwrap(),
+        )?;
+        client_endpoint.set_default_client_config(proxy_client_config());
+
+        let server_endpoint = Endpoint::new_with_abstract_socket(
+            endpoint_config(),
+            Some(proxy_server_config()),
+            server_socket,
+            default_runtime().unwrap(),
+        )?;
+
+        let accepted_conns = Arc::new(AtomicUsize::new(0));
+        let accepted_conns_server = accepted_conns.clone();
+        let server_task = tokio::spawn(async move {
+            while let Some(incoming) = server_endpoint.accept().await {
+                accepted_conns_server.fetch_add(1, Ordering::SeqCst);
+                let conn = incoming.await.unwrap();
+                tokio::spawn(async move {
+                    while let Ok(stream) = conn.accept_bi().await {
+                        let mut stream: QuicStream = stream.into();
+                        let _header = QuicStreamReceiver::read_stream_header(&mut stream)
+                            .await
+                            .unwrap();
+                        let mut buf = [0u8; 4];
+                        stream.read_exact(&mut buf).await.unwrap();
+                        stream.write_all(&buf).await.unwrap();
+                        stream.shutdown().await.unwrap();
+                    }
+                });
+            }
+        });
+
+        let connector = NatDstQuicConnector {
+            endpoint: client_endpoint.clone(),
+            conn_map: Cache::builder()
+                .max_capacity(QUIC_PROXY_CONN_CACHE_CAPACITY)
+                .time_to_idle(QUIC_PROXY_CONN_IDLE_TTL)
+                .build(),
+            legacy_version_peers: Arc::new(ExpiringSet::default()),
+        };
+
+        // Flow 1: cold start handshake, caches warm QUIC connection.
+        let mut s1 = connector
+            .connect_to_peer(
+                dst_peer,
+                "10.0.0.1:40001".parse().unwrap(),
+                "10.0.0.2:80".parse().unwrap(),
+            )
+            .await?;
+        s1.write_all(b"one!").await?;
+        let mut reply1 = [0u8; 4];
+        s1.read_exact(&mut reply1).await?;
+        assert_eq!(&reply1, b"one!");
+        let conn_id_1 = connector
+            .conn_map
+            .get(&dst_peer)
+            .await
+            .expect("cached warm connection after flow 1")
+            .stable_id();
+
+        // Flow 2: must reuse the exact same warm QUIC connection without a second handshake.
+        let mut s2 = connector
+            .connect_to_peer(
+                dst_peer,
+                "10.0.0.1:40002".parse().unwrap(),
+                "10.0.0.2:443".parse().unwrap(),
+            )
+            .await?;
+        s2.write_all(b"two!").await?;
+        let mut reply2 = [0u8; 4];
+        s2.read_exact(&mut reply2).await?;
+        assert_eq!(&reply2, b"two!");
+        let conn_id_2 = connector
+            .conn_map
+            .get(&dst_peer)
+            .await
+            .expect("cached warm connection after flow 2")
+            .stable_id();
+
+        assert_eq!(conn_id_1, conn_id_2, "second flow must reuse warm QUIC connection");
+        assert_eq!(
+            accepted_conns.load(Ordering::SeqCst),
+            1,
+            "server must only accept a single QUIC handshake across sequential flows"
+        );
+
+        client_endpoint.close(0u32.into(), b"done");
+        server_task.abort();
         Ok(())
     }
 }
