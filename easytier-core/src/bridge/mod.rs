@@ -144,6 +144,7 @@ pub struct BridgeStats {
     pub acl_drops: u64,
     pub ttl_expired_drops: u64,
     pub queue_full_drops: u64,
+    pub mss_clamped_packets: u64,
 }
 
 #[derive(Default)]
@@ -152,6 +153,7 @@ struct BridgeCounters {
     acl_drops: AtomicU64,
     ttl_expired_drops: AtomicU64,
     queue_full_drops: AtomicU64,
+    mss_clamped_packets: AtomicU64,
 }
 
 #[derive(Default)]
@@ -163,6 +165,7 @@ struct MergedAclState {
 /// Lock-free in-process multi-network IPv4 bridge.
 pub struct InProcessBridge {
     enabled: AtomicBool,
+    mss_clamp: AtomicBool,
     table: ArcSwap<BridgeTable>,
     acl: ArcSwap<BridgeAcl>,
     acl_merge_state: Mutex<MergedAclState>,
@@ -186,6 +189,7 @@ impl InProcessBridge {
     pub fn with_acl(acl: BridgeAcl) -> Self {
         Self {
             enabled: AtomicBool::new(true),
+            mss_clamp: AtomicBool::new(true),
             table: ArcSwap::from_pointee(BridgeTable::default()),
             acl: ArcSwap::from_pointee(acl),
             acl_merge_state: Mutex::new(MergedAclState::default()),
@@ -199,6 +203,14 @@ impl InProcessBridge {
 
     pub fn set_enabled(&self, enabled: bool) {
         self.enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn is_mss_clamp_enabled(&self) -> bool {
+        self.mss_clamp.load(Ordering::Relaxed)
+    }
+
+    pub fn set_mss_clamp_enabled(&self, enabled: bool) {
+        self.mss_clamp.store(enabled, Ordering::Relaxed);
     }
 
     /// Replaces the active [`BridgeAcl`].
@@ -370,6 +382,7 @@ impl InProcessBridge {
             acl_drops: self.counters.acl_drops.load(Ordering::Relaxed),
             ttl_expired_drops: self.counters.ttl_expired_drops.load(Ordering::Relaxed),
             queue_full_drops: self.counters.queue_full_drops.load(Ordering::Relaxed),
+            mss_clamped_packets: self.counters.mss_clamped_packets.load(Ordering::Relaxed),
         }
     }
 
@@ -480,6 +493,21 @@ impl InProcessBridge {
                 .ttl_expired_drops
                 .fetch_add(1, Ordering::Relaxed);
             return Ok(BridgeOutcome::DroppedTtlExpired { dst_network });
+        }
+
+        // Bidirectional TCP MSS clamping on SYN / SYN-ACK to prevent PMTUD blackholes
+        // across encapsulated paths (SS2022 / PQC / obfs / OpenWrt).
+        if self.is_mss_clamp_enabled()
+            && meta.proto == IP_PROTO_TCP
+            && (meta.tcp_flags & TCP_FLAG_SYN) != 0
+            && crate::packet::mss::clamp_ipv4_tcp_mss(
+                packet.mut_payload(),
+                crate::packet::mss::DEFAULT_IPV4_MAX_MSS,
+            )
+        {
+            self.counters
+                .mss_clamped_packets
+                .fetch_add(1, Ordering::Relaxed);
         }
 
         // Non-blocking send into target network instance's injection queue.

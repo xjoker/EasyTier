@@ -896,3 +896,131 @@ fn overlapping_exposed_proxy_cidrs_are_rejected_on_register_and_update() {
         vec!["10.0.6.0/24".parse::<Ipv4Cidr>().unwrap()]
     );
 }
+
+fn build_ipv4_tcp_packet_with_mss(
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    ttl: u8,
+    src_port: u16,
+    dst_port: u16,
+    tcp_flags: u8,
+    mss: u16,
+) -> ZCPacket {
+    let total_len: u16 = 20 + 24;
+    let mut buf = vec![0u8; usize::from(total_len)];
+    buf[0] = 0x45;
+    buf[2..4].copy_from_slice(&total_len.to_be_bytes());
+    buf[8] = ttl;
+    buf[9] = IP_PROTO_TCP;
+    buf[12..16].copy_from_slice(&src_ip.octets());
+    buf[16..20].copy_from_slice(&dst_ip.octets());
+    let ip_csum = compute_ipv4_header_checksum(&buf[..20]);
+    buf[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+
+    let tcp = &mut buf[20..];
+    tcp[0..2].copy_from_slice(&src_port.to_be_bytes());
+    tcp[2..4].copy_from_slice(&dst_port.to_be_bytes());
+    tcp[12] = 0x60; // data offset = 6 words (24 bytes)
+    tcp[13] = tcp_flags;
+    tcp[20] = 2; // MSS kind
+    tcp[21] = 4; // MSS len
+    tcp[22..24].copy_from_slice(&mss.to_be_bytes());
+
+    // Compute TCP checksum with IPv4 pseudo-header
+    let mut sum: u32 = 0;
+    for chunk in src_ip.octets().chunks_exact(2) {
+        sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+    }
+    for chunk in dst_ip.octets().chunks_exact(2) {
+        sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+    }
+    sum += u32::from(IP_PROTO_TCP);
+    sum += tcp.len() as u32;
+    for (idx, chunk) in tcp.chunks_exact(2).enumerate() {
+        if idx != 8 {
+            sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+        }
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    let tcp_csum = !(sum as u16);
+    tcp[16..18].copy_from_slice(&tcp_csum.to_be_bytes());
+
+    ZCPacket::new_with_payload(&buf)
+}
+
+#[test]
+fn bridge_clamps_tcp_mss_bidirectionally_on_syn_and_syn_ack() {
+    let (bridge, mut cn_rx, mut overseas_rx) = setup_two_network_bridge(BridgeAcl::allow_all(), 16);
+    assert!(bridge.is_mss_clamp_enabled());
+
+    // Forward SYN cn -> overseas with MSS 1460 -> clamped to 1240.
+    let syn = build_ipv4_tcp_packet_with_mss(
+        Ipv4Addr::new(10, 0, 5, 10),
+        Ipv4Addr::new(10, 0, 4, 20),
+        64,
+        51234,
+        443,
+        TCP_FLAG_SYN,
+        1460,
+    );
+    assert_eq!(
+        bridge.try_forward_ipv4("cn", syn).unwrap(),
+        BridgeOutcome::Forwarded {
+            dst_network: "overseas".to_owned()
+        }
+    );
+    let fwd_syn = overseas_rx.try_recv().unwrap();
+    assert_eq!(
+        u16::from_be_bytes([fwd_syn.payload()[42], fwd_syn.payload()[43]]),
+        crate::packet::mss::DEFAULT_IPV4_MAX_MSS
+    );
+
+    // Return SYN-ACK overseas -> cn with MSS 1460 -> clamped to 1240.
+    let syn_ack = build_ipv4_tcp_packet_with_mss(
+        Ipv4Addr::new(10, 0, 4, 20),
+        Ipv4Addr::new(10, 0, 5, 10),
+        64,
+        443,
+        51234,
+        TCP_FLAG_SYN | TCP_FLAG_ACK,
+        1460,
+    );
+    assert_eq!(
+        bridge.try_forward_ipv4("overseas", syn_ack).unwrap(),
+        BridgeOutcome::Forwarded {
+            dst_network: "cn".to_owned()
+        }
+    );
+    let ret_syn_ack = cn_rx.try_recv().unwrap();
+    assert_eq!(
+        u16::from_be_bytes([ret_syn_ack.payload()[42], ret_syn_ack.payload()[43]]),
+        crate::packet::mss::DEFAULT_IPV4_MAX_MSS
+    );
+    assert_eq!(bridge.stats().mss_clamped_packets, 2);
+
+    // When disabled, MSS is preserved untouched.
+    bridge.set_mss_clamp_enabled(false);
+    let syn_unclamped = build_ipv4_tcp_packet_with_mss(
+        Ipv4Addr::new(10, 0, 5, 10),
+        Ipv4Addr::new(10, 0, 4, 20),
+        64,
+        51235,
+        443,
+        TCP_FLAG_SYN,
+        1460,
+    );
+    assert_eq!(
+        bridge.try_forward_ipv4("cn", syn_unclamped).unwrap(),
+        BridgeOutcome::Forwarded {
+            dst_network: "overseas".to_owned()
+        }
+    );
+    let fwd_unclamped = overseas_rx.try_recv().unwrap();
+    assert_eq!(
+        u16::from_be_bytes([fwd_unclamped.payload()[42], fwd_unclamped.payload()[43]]),
+        1460
+    );
+    assert_eq!(bridge.stats().mss_clamped_packets, 2);
+}
