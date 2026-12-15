@@ -3499,6 +3499,10 @@ impl PeerOutboundPacketRouter {
             return Ok(());
         }
 
+        if let Some(bridge) = self.in_process_bridge.load_full() {
+            bridge.clamp_tcp_mss_in_place(&mut msg);
+        }
+
         self.counters
             .compress_tx_bytes_before
             .add(msg.buf_len() as u64);

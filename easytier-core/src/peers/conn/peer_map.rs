@@ -562,30 +562,32 @@ impl PeerMap {
 
         let primary_gateway = self.get_gateway_peer_id(dst_peer_id, policy.clone()).await;
 
-        // If the optimal route for this policy is a direct route (and not known-dead),
+        // If the optimal route for this policy is a direct route with a live direct peer,
         // never override it with ECMP relay candidates (e.g. a 10ms direct route in
-        // LeastCost mode must beat a 56ms LFA relay).
+        // LeastCost mode must beat a 56ms LFA relay). If the destination peer is missing
+        // (e.g. evicted while OSPF state is still converging) or has no live connections,
+        // fall through so healthy ECMP relays can carry the flow.
         if primary_gateway == Some(dst_peer_id)
-            && !self
+            && self
                 .get_peer_by_id(dst_peer_id)
-                .is_some_and(|peer| !peer.has_live_conns())
+                .is_some_and(|peer| peer.has_live_conns())
         {
             return Some(dst_peer_id);
         }
 
-        if flow_key.is_some() {
-            let mut candidates = self
-                .list_relay_ecmp_candidates(dst_peer_id, policy.clone())
-                .await;
-            if candidates.len() > 1 {
-                for cand in &mut candidates {
-                    if self
-                        .get_peer_by_id(cand.peer_id)
-                        .is_some_and(|peer| !peer.has_live_conns())
-                    {
-                        cand.unusable = true;
-                    }
+        let mut candidates = self
+            .list_relay_ecmp_candidates(dst_peer_id, policy.clone())
+            .await;
+        if candidates.len() > 1 {
+            for cand in &mut candidates {
+                if self
+                    .get_peer_by_id(cand.peer_id)
+                    .is_some_and(|peer| !peer.has_live_conns())
+                {
+                    cand.unusable = true;
                 }
+            }
+            if flow_key.is_some() {
                 if let Some(selected) = crate::peers::path::ecmp::select_ecmp_relay_for_flow(
                     &candidates,
                     flow_key,
@@ -593,15 +595,30 @@ impl PeerMap {
                 ) {
                     return Some(selected);
                 }
-                // All ECMP relay candidates are unhealthy/ineligible: fail closed instead of
-                // falling back to a topology gateway that is itself one of the failed relays.
-                if let Some(gw) = primary_gateway
-                    && candidates
+            } else {
+                // Unkeyed packets (such as IP fragments) still respect relay usability:
+                // keep `primary_gateway` if it is not marked ineligible, otherwise pick
+                // the first eligible relay candidate, or fail closed if all relays failed.
+                if let Some(gw) = primary_gateway {
+                    if !candidates
                         .iter()
                         .any(|cand| cand.peer_id == gw && !cand.is_eligible())
-                {
-                    return None;
+                    {
+                        return Some(gw);
+                    }
                 }
+                if let Some(first_eligible) = candidates.iter().find(|cand| cand.is_eligible()) {
+                    return Some(first_eligible.peer_id);
+                }
+            }
+            // All ECMP relay candidates are unhealthy/ineligible: fail closed instead of
+            // falling back to a topology gateway that is itself one of the failed relays.
+            if let Some(gw) = primary_gateway
+                && candidates
+                    .iter()
+                    .any(|cand| cand.peer_id == gw && !cand.is_eligible())
+            {
+                return None;
             }
         }
 
@@ -1820,6 +1837,14 @@ mod tests {
             selected, None,
             "when all ECMP relay candidates are unusable, must not fall back to a failed relay"
         );
+
+        let selected_unkeyed = peers
+            .get_gateway_peer_id_for_flow(DST, NextHopPolicy::LeastCost, None)
+            .await;
+        assert_eq!(
+            selected_unkeyed, None,
+            "unkeyed packets (e.g. IP fragments) must also fail closed when all ECMP relays are unusable"
+        );
     }
 
     #[tokio::test]
@@ -1829,9 +1854,25 @@ mod tests {
         const RELAY_B: PeerId = 3;
         const DST: PeerId = 5;
 
-        let context: ArcPeerContext = Arc::new(NoopPeerContext::default());
+        let (client_ctx, _) = OrderedEventPeerContext::new_secure(201);
+        let client_ctx: ArcPeerContext = Arc::new(client_ctx);
+        let (server_ctx, _) = OrderedEventPeerContext::new_secure(202);
+        let server_ctx: ArcPeerContext = Arc::new(server_ctx);
         let (local_tx, _local_rx) = create_packet_recv_chan();
-        let peers = PeerMap::new(local_tx, context, ME);
+        let (remote_tx, _remote_rx) = create_packet_recv_chan();
+        let peers = PeerMap::new(local_tx, client_ctx.clone(), ME);
+
+        let (left, right) = create_ring_tunnel_pair();
+        let mut client = PeerConn::new(ME, client_ctx, left, Arc::new(PeerSessionStore::new()));
+        let mut server = PeerConn::new(DST, server_ctx, right, Arc::new(PeerSessionStore::new()));
+        let (l, r) = tokio::join!(
+            client.do_handshake_as_client(),
+            server.do_handshake_as_server_ext(|_, _| Ok(())),
+        );
+        l.unwrap();
+        r.unwrap();
+        server.start_recv_loop(remote_tx).await;
+        peers.add_new_peer_conn(client).await.unwrap();
 
         // OSPF LeastCost chose the direct route (cost 10 -> next_hop = DST),
         // while LFA relay ECMP candidates exist at higher cost (56ms, 58ms).
@@ -1873,8 +1914,25 @@ mod tests {
             assert_eq!(
                 selected,
                 Some(DST),
-                "direct route (cost 10) must be selected over ECMP relays (cost 56/58) in LeastCost mode"
+                "live direct route (cost 10) must be selected over ECMP relays (cost 56/58) in LeastCost mode"
             );
         }
+
+        // Once the direct peer is evicted (stale OSPF still reports next_hop = DST),
+        // traffic must fall through to healthy ECMP relays instead of returning missing DST.
+        peers.force_evict_peer(DST).await.unwrap();
+        let fallback_key = FlowKey {
+            src: std::net::SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 40000),
+            dst: std::net::SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 443),
+            protocol: 6,
+        };
+        let fallback = peers
+            .get_gateway_peer_id_for_flow(DST, NextHopPolicy::LeastCost, Some(fallback_key))
+            .await;
+        assert!(
+            matches!(fallback, Some(RELAY_A) | Some(RELAY_B)),
+            "evicted direct peer must fall through to a healthy ECMP relay, got {fallback:?}"
+        );
+        drop(server);
     }
 }

@@ -175,6 +175,29 @@ impl VirtualUdpSocket for HostUdpSocket {
         let datagram = self.receive(buffer).await?;
         Ok((datagram.data.len(), datagram.peer_addr, datagram.meta))
     }
+
+    async fn recv_datagram(&self) -> io::Result<crate::socket::udp::UdpSocketDatagram> {
+        let datagram = self
+            .runtime
+            .run_operation(
+                self.io.clone(),
+                |io, operation| {
+                    io.submit_recv(
+                        self.handle,
+                        operation,
+                        crate::socket::udp::MAX_UDP_DATAGRAM_SIZE,
+                    )
+                },
+                |io, operation| io.take_recv(operation),
+                |io, operation| io.cancel_operation(operation),
+            )
+            .await?;
+        Ok(crate::socket::udp::UdpSocketDatagram {
+            payload: bytes::BytesMut::from(datagram.data.as_slice()),
+            remote_addr: datagram.peer_addr,
+            meta: datagram.meta,
+        })
+    }
 }
 
 impl Drop for HostUdpSocket {

@@ -114,11 +114,8 @@ async fn recv_udp_datagram<S: VirtualUdpSocket>(
                 Err(err) => return Err(err),
             }
         } else {
-            let mut rented = pool.rent();
-            let (length, source) = socket.recv_from(&mut rented.buf).await?;
-            let payload = Bytes::copy_from_slice(&rented.buf[..length]);
-            drop(rented);
-            return Ok((payload, source));
+            let datagram = socket.recv_datagram().await?;
+            return Ok((datagram.payload.freeze(), datagram.remote_addr));
         }
     }
 }
