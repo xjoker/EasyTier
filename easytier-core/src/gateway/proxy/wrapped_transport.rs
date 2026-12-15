@@ -1,3 +1,4 @@
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
@@ -10,7 +11,7 @@ use crate::{
     connectivity::hole_punch::tcp::TcpHolePunchHost,
     gateway::proxy::cidr_table::ProxyCidrTable,
     listener::RunningListenerRegistry,
-    packet::{PacketType, ZCPacket, ZCPacketType},
+    packet::{FlowKey, PacketType, ZCPacket, ZCPacketType},
     peers::{
         PeerPacketFilter, PeerPacketFilterResult,
         error::Error,
@@ -85,14 +86,101 @@ impl WrappedTransportDatagramBuffer {
     }
 }
 
+/// Quinn's default connection ID length (used by `EndpointConfig::default()`).
+const QUIC_SHORT_HEADER_DCID_LEN: usize = 8;
+
+/// Protocol namespace mask for synthetic wrapped-transport `FlowKey`s.
+///
+/// Setting the high bit maps `KcpSrc` (11), `KcpDst` (12), `QuicSrc` (16), and
+/// `QuicDst` (17) to `0x8b..=0x91`, keeping them disjoint from IP protocol
+/// numbers (`1` ICMP, `6` TCP, `17` UDP, `58` ICMPv6) so wrapped flows never
+/// collide with raw IP flows or interactive-UDP/DNS classification.
+const WRAPPED_FLOW_KEY_PROTOCOL_MASK: u8 = 0x80;
+
+#[inline]
+fn fnv1a_32(bytes: &[u8]) -> u32 {
+    const OFFSET_BASIS: u32 = 0x811c_9dc5;
+    const PRIME: u32 = 0x0100_0193;
+    let mut hash = OFFSET_BASIS;
+    for &byte in bytes {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
+/// Extracts a stable per-conversation 32-bit identifier from a wrapped KCP or
+/// QUIC datagram payload, or `None` if the payload is truncated/malformed.
+///
+/// - **KCP**: `kcp_sys::packet_def::KcpPacketHeader` begins with a 4-byte
+///   little-endian `conv` ID (`payload[0..4]`) that is invariant for the entire
+///   conversation.
+/// - **QUIC**: RFC 9000 Long Header (`first_byte & 0x80 != 0`) carries
+///   `dcid_len` at byte 5 followed by `DCID` at `payload[6..6 + dcid_len]`;
+///   1-RTT Short Header (`first_byte & 0x80 == 0`) carries the 8-byte `DCID` at
+///   `payload[1..9]`. Hashing the DCID yields the same key across Handshake and
+///   1-RTT packets in each direction while separating distinct connections.
+#[inline]
+fn extract_wrapped_conversation_id(transport: WrappedTransportKind, payload: &[u8]) -> Option<u32> {
+    match transport {
+        WrappedTransportKind::Kcp => {
+            let conv_bytes: [u8; 4] = payload.get(0..4)?.try_into().ok()?;
+            Some(u32::from_le_bytes(conv_bytes))
+        }
+        WrappedTransportKind::Quic => {
+            let first = *payload.first()?;
+            let dcid = if (first & 0x80) != 0 {
+                // QUIC Long Header: flags (1) + version (4) + dcid_len (1) + dcid.
+                let dcid_len = usize::from(*payload.get(5)?);
+                if dcid_len == 0 {
+                    return None;
+                }
+                payload.get(6..6 + dcid_len)?
+            } else {
+                // QUIC 1-RTT Short Header: flags (1) + 8-byte Quinn DCID.
+                payload.get(1..1 + QUIC_SHORT_HEADER_DCID_LEN)?
+            };
+            Some(fnv1a_32(dcid))
+        }
+    }
+}
+
+#[inline]
+fn derive_wrapped_flow_key(
+    transport: WrappedTransportKind,
+    role: WrappedTransportRole,
+    my_peer_id: u32,
+    peer_id: u32,
+    payload: &[u8],
+) -> Option<FlowKey> {
+    let conv_id = extract_wrapped_conversation_id(transport, payload)?;
+    let protocol = WRAPPED_FLOW_KEY_PROTOCOL_MASK | (transport.packet_type(role) as u8);
+    Some(FlowKey {
+        src: SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::from(my_peer_id),
+            (conv_id >> 16) as u16,
+        )),
+        dst: SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::from(peer_id),
+            conv_id as u16,
+        )),
+        protocol,
+    })
+}
+
 impl WrappedTransportDatagram {
     fn into_packet(self, my_peer_id: u32) -> ZCPacket {
         let mut packet = self.buffer.0;
-        packet.fill_peer_manager_hdr(
+        let packet_type = self.transport.packet_type(self.role);
+        packet.fill_peer_manager_hdr(my_peer_id, self.peer_id, packet_type as u8);
+        let flow_key = derive_wrapped_flow_key(
+            self.transport,
+            self.role,
             my_peer_id,
             self.peer_id,
-            self.transport.packet_type(self.role) as u8,
+            packet.payload(),
         );
+        packet.set_flow_key(flow_key);
         packet
     }
 }
@@ -884,6 +972,258 @@ mod tests {
 
         assert_eq!(packet.mut_inner().as_ptr(), allocation);
         assert_eq!(packet.payload(), b"wire");
+    }
+
+    fn make_kcp_payload(conv: u32, flag: u8, body: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(14 + body.len());
+        buf.extend_from_slice(&conv.to_le_bytes());
+        buf.extend_from_slice(&100u32.to_le_bytes()); // src_session_id
+        buf.extend_from_slice(&200u32.to_le_bytes()); // dst_session_id
+        buf.push(flag);
+        buf.push(0); // rsv/version
+        buf.extend_from_slice(body);
+        buf
+    }
+
+    fn make_quic_short_header(flags: u8, dcid: &[u8; 8], body: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(1 + dcid.len() + body.len());
+        buf.push(flags & 0x7f); // header form = 0 (short header)
+        buf.extend_from_slice(dcid);
+        buf.extend_from_slice(body);
+        buf
+    }
+
+    fn make_quic_long_header(flags: u8, version: u32, dcid: &[u8], body: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(6 + dcid.len() + body.len());
+        buf.push(flags | 0x80); // header form = 1 (long header)
+        buf.extend_from_slice(&version.to_be_bytes());
+        buf.push(dcid.len() as u8);
+        buf.extend_from_slice(dcid);
+        buf.extend_from_slice(body);
+        buf
+    }
+
+    #[test]
+    fn kcp_flow_key_is_stable_within_conv_and_distinct_across_convs() {
+        let syn = WrappedTransportDatagram {
+            transport: WrappedTransportKind::Kcp,
+            role: WrappedTransportRole::Source,
+            peer_id: 42,
+            buffer: WrappedTransportDatagramBuffer::copy_from_payload(&make_kcp_payload(
+                0x1234_5678,
+                0x01,
+                b"syn",
+            )),
+        }
+        .into_packet(7);
+        let data = WrappedTransportDatagram {
+            transport: WrappedTransportKind::Kcp,
+            role: WrappedTransportRole::Source,
+            peer_id: 42,
+            buffer: WrappedTransportDatagramBuffer::copy_from_payload(&make_kcp_payload(
+                0x1234_5678,
+                0x08,
+                b"bulk payload data",
+            )),
+        }
+        .into_packet(7);
+        let fin = WrappedTransportDatagram {
+            transport: WrappedTransportKind::Kcp,
+            role: WrappedTransportRole::Source,
+            peer_id: 42,
+            buffer: WrappedTransportDatagramBuffer::copy_from_payload(&make_kcp_payload(
+                0x1234_5678,
+                0x04,
+                b"",
+            )),
+        }
+        .into_packet(7);
+
+        let key = syn.flow_key().expect("KCP packet must have a FlowKey");
+        assert_eq!(data.flow_key(), Some(key));
+        assert_eq!(fin.flow_key(), Some(key));
+        assert!(!matches!(key.protocol, 1 | 6 | 17 | 58));
+
+        // Distinct conversations to the same peer (differing in low bits or high bits).
+        for other_conv in [0x1234_5679, 0x1235_5678, 0x0000_0001, 0xffff_ffff] {
+            let other = WrappedTransportDatagram {
+                transport: WrappedTransportKind::Kcp,
+                role: WrappedTransportRole::Source,
+                peer_id: 42,
+                buffer: WrappedTransportDatagramBuffer::copy_from_payload(&make_kcp_payload(
+                    other_conv, 0x08, b"data",
+                )),
+            }
+            .into_packet(7);
+            assert_ne!(
+                other.flow_key(),
+                Some(key),
+                "conv {other_conv:#x} should produce a distinct FlowKey"
+            );
+        }
+
+        // Same conv in reverse role (KcpDst) or to a different peer is distinct.
+        let dst_role = WrappedTransportDatagram {
+            transport: WrappedTransportKind::Kcp,
+            role: WrappedTransportRole::Destination,
+            peer_id: 42,
+            buffer: WrappedTransportDatagramBuffer::copy_from_payload(&make_kcp_payload(
+                0x1234_5678,
+                0x08,
+                b"ack",
+            )),
+        }
+        .into_packet(7);
+        assert_ne!(dst_role.flow_key(), Some(key));
+
+        let other_peer = WrappedTransportDatagram {
+            transport: WrappedTransportKind::Kcp,
+            role: WrappedTransportRole::Source,
+            peer_id: 43,
+            buffer: WrappedTransportDatagramBuffer::copy_from_payload(&make_kcp_payload(
+                0x1234_5678,
+                0x08,
+                b"data",
+            )),
+        }
+        .into_packet(7);
+        assert_ne!(other_peer.flow_key(), Some(key));
+    }
+
+    #[test]
+    fn quic_flow_key_is_stable_across_handshake_and_short_headers_and_distinct_across_dcids() {
+        let dcid_a = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let dcid_b = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x02];
+
+        let handshake = WrappedTransportDatagram {
+            transport: WrappedTransportKind::Quic,
+            role: WrappedTransportRole::Source,
+            peer_id: 99,
+            buffer: WrappedTransportDatagramBuffer::copy_from_payload(&make_quic_long_header(
+                0xe3,
+                0x0000_0001,
+                &dcid_a,
+                b"handshake-body",
+            )),
+        }
+        .into_packet(7);
+        let one_rtt_1 = WrappedTransportDatagram {
+            transport: WrappedTransportKind::Quic,
+            role: WrappedTransportRole::Source,
+            peer_id: 99,
+            buffer: WrappedTransportDatagramBuffer::copy_from_payload(&make_quic_short_header(
+                0x40,
+                &dcid_a,
+                b"packet-1",
+            )),
+        }
+        .into_packet(7);
+        let one_rtt_2 = WrappedTransportDatagram {
+            transport: WrappedTransportKind::Quic,
+            role: WrappedTransportRole::Source,
+            peer_id: 99,
+            buffer: WrappedTransportDatagramBuffer::copy_from_payload(&make_quic_short_header(
+                0x67, // spin bit + key phase + pn len changed
+                &dcid_a,
+                b"packet-2-different-payload",
+            )),
+        }
+        .into_packet(7);
+
+        let key_a = one_rtt_1
+            .flow_key()
+            .expect("QUIC 1-RTT packet must have a FlowKey");
+        assert_eq!(handshake.flow_key(), Some(key_a));
+        assert_eq!(one_rtt_2.flow_key(), Some(key_a));
+        assert!(!matches!(key_a.protocol, 1 | 6 | 17 | 58));
+
+        let other_conn = WrappedTransportDatagram {
+            transport: WrappedTransportKind::Quic,
+            role: WrappedTransportRole::Source,
+            peer_id: 99,
+            buffer: WrappedTransportDatagramBuffer::copy_from_payload(&make_quic_short_header(
+                0x40,
+                &dcid_b,
+                b"packet-1",
+            )),
+        }
+        .into_packet(7);
+        assert_ne!(other_conn.flow_key(), Some(key_a));
+
+        // QuicDst must be distinct from QuicSrc and never collide with IPPROTO_UDP (17).
+        let dst_role = WrappedTransportDatagram {
+            transport: WrappedTransportKind::Quic,
+            role: WrappedTransportRole::Destination,
+            peer_id: 99,
+            buffer: WrappedTransportDatagramBuffer::copy_from_payload(&make_quic_short_header(
+                0x40,
+                &dcid_a,
+                b"reply",
+            )),
+        }
+        .into_packet(7);
+        let dst_key = dst_role.flow_key().expect("QuicDst must have a FlowKey");
+        assert_ne!(dst_key, key_a);
+        assert!(!matches!(dst_key.protocol, 1 | 6 | 17 | 58));
+    }
+
+    #[test]
+    fn wrapped_flow_key_falls_back_safely_on_short_or_malformed_payloads() {
+        // KCP payloads shorter than 4-byte conv header.
+        for len in 0..4 {
+            let packet = WrappedTransportDatagram {
+                transport: WrappedTransportKind::Kcp,
+                role: WrappedTransportRole::Source,
+                peer_id: 9,
+                buffer: WrappedTransportDatagramBuffer::copy_from_payload(&vec![0xab; len]),
+            }
+            .into_packet(7);
+            assert!(
+                packet.flow_key().is_none(),
+                "KCP payload of len {len} should fall back to None"
+            );
+        }
+
+        // QUIC empty or truncated short-header payloads (< 1 + 8 bytes).
+        for len in 0..=8 {
+            let mut payload = vec![0x40; len];
+            if let Some(first) = payload.first_mut() {
+                *first = 0x40; // short header
+            }
+            let packet = WrappedTransportDatagram {
+                transport: WrappedTransportKind::Quic,
+                role: WrappedTransportRole::Source,
+                peer_id: 9,
+                buffer: WrappedTransportDatagramBuffer::copy_from_payload(&payload),
+            }
+            .into_packet(7);
+            assert!(
+                packet.flow_key().is_none(),
+                "QUIC short header of len {len} should fall back to None"
+            );
+        }
+
+        // QUIC truncated long-header payloads (< 6 bytes, zero dcid_len, or truncated DCID).
+        let malformed_long_headers: &[&[u8]] = &[
+            &[0xc0],
+            &[0xc0, 0, 0, 0, 1],                  // missing dcid_len
+            &[0xc0, 0, 0, 0, 1, 0],               // zero-length DCID
+            &[0xc0, 0, 0, 0, 1, 8, 1, 2, 3, 4],   // declares 8-byte DCID, only 4 bytes present
+            &[0xc0, 0, 0, 0, 1, 255, 1, 2, 3, 4], // max u8 dcid_len without overflow
+        ];
+        for payload in malformed_long_headers {
+            let packet = WrappedTransportDatagram {
+                transport: WrappedTransportKind::Quic,
+                role: WrappedTransportRole::Destination,
+                peer_id: 9,
+                buffer: WrappedTransportDatagramBuffer::copy_from_payload(payload),
+            }
+            .into_packet(7);
+            assert!(
+                packet.flow_key().is_none(),
+                "malformed QUIC long header {payload:x?} should fall back to None"
+            );
+        }
     }
 
     #[tokio::test]

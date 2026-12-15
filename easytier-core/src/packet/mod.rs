@@ -744,6 +744,16 @@ impl ZCPacket {
         self.packet_type
     }
 
+    #[inline]
+    pub fn flow_key(&self) -> Option<FlowKey> {
+        self.flow_key
+    }
+
+    #[inline]
+    pub fn set_flow_key(&mut self, flow_key: Option<FlowKey>) {
+        self.flow_key = flow_key;
+    }
+
     pub fn payload_offset(&self) -> usize {
         self.packet_type.get_packet_offsets().payload_offset
     }
