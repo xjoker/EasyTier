@@ -478,6 +478,7 @@ pub struct PeerConn {
     tunnel: Arc<Mutex<Box<dyn Any + Send + 'static>>>,
     sink: MpscTunnelSender,
     send_queue_full: Option<CounterHandle>,
+    tx_yield_counter: AtomicU32,
     buffer_full_active: AtomicBool,
     buffer_full_since: parking_lot::Mutex<Option<crate::foundation::time::Instant>>,
     buffer_full_wedge_timeout: Duration,
@@ -605,6 +606,7 @@ impl PeerConn {
             tunnel: Arc::new(Mutex::new(tunnel_owner)),
             sink,
             send_queue_full: None,
+            tx_yield_counter: AtomicU32::new(0),
             buffer_full_active: AtomicBool::new(false),
             buffer_full_since: parking_lot::Mutex::new(None),
             buffer_full_wedge_timeout: buffer_full_wedge_timeout_for_conn(conn_id),
@@ -2372,9 +2374,18 @@ impl PeerConn {
             self.sink.send(msg).await
         } else {
             let result = self.sink.try_send(msg);
-            if result.is_ok() && self.sink.should_yield_after_send() {
+            if result.is_ok()
+                && self
+                    .tx_yield_counter
+                    .fetch_add(1, Ordering::Relaxed)
+                    .wrapping_add(1)
+                    & 31
+                    == 0
+                && self.sink.should_yield_after_send()
+            {
                 // Let the writer run before a ready producer fills the next
-                // turn with drops. Do not wait for capacity or retry the item.
+                // turn with drops, without checking/yielding on every packet
+                // while the sink is draining cleanly.
                 tokio::task::yield_now().await;
             }
             result
