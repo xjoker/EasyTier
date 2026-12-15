@@ -5,10 +5,12 @@ use std::time::Duration;
 use atomic_shim::AtomicU64;
 use parking_lot::Mutex;
 use tokio::io::AsyncWriteExt;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 
 use crate::{
     foundation::time::timeout,
+    gateway::relay::{HALF_CLOSE_IDLE_TIMEOUT, RelayPolicy, relay_tcp},
     packet::ZCPacket,
     peers::{
         NicPacketFilter, PeerPacketFilter, PeerPacketFilterResult,
@@ -46,6 +48,9 @@ fn spawn_tcp_proxy_task(
     true
 }
 
+const TCP_PROXY_ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+const MAX_CONCURRENT_TCP_PROXY_SESSIONS: usize = 4096;
+
 pub struct TcpProxyService<
     R: TcpProxyRuntime + 'static,
     F: VirtualTcpListenerFactory,
@@ -63,6 +68,7 @@ pub struct TcpProxyService<
     kernel_listener: Mutex<Option<Arc<F::Listener>>>,
     #[cfg(feature = "proxy-smoltcp-stack")]
     smoltcp_stack: Mutex<Option<Arc<SmolTcpStack>>>,
+    session_permits: Arc<Semaphore>,
     tasks: Mutex<JoinSet<()>>,
     lifecycle: AtomicU64,
 }
@@ -92,6 +98,7 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
             kernel_listener: Mutex::new(None),
             #[cfg(feature = "proxy-smoltcp-stack")]
             smoltcp_stack: Mutex::new(None),
+            session_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_TCP_PROXY_SESSIONS)),
             tasks: Mutex::new(JoinSet::new()),
             lifecycle: AtomicU64::new(0),
         })
@@ -287,8 +294,9 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
                 let Ok((src_stream, socket_addr)) = accept_ret else {
                     tracing::error!(
                         error = ?accept_ret.err(),
-                        "nat tcp listener accept failed"
+                        "nat tcp listener accept failed; backing off"
                     );
+                    crate::foundation::time::sleep(TCP_PROXY_ACCEPT_ERROR_BACKOFF).await;
                     continue;
                 };
                 let Some(service) = service.upgrade() else {
@@ -340,7 +348,11 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
             loop {
                 let accept_ret = accept_stack.accept().await;
                 let Ok((socket_addr, src_stream)) = accept_ret else {
-                    tracing::error!(error = ?accept_ret.err(), "smoltcp accept failed");
+                    tracing::error!(
+                        error = ?accept_ret.err(),
+                        "smoltcp accept failed; backing off"
+                    );
+                    crate::foundation::time::sleep(TCP_PROXY_ACCEPT_ERROR_BACKOFF).await;
                     continue;
                 };
                 let Some(service) = service.upgrade() else {
@@ -379,11 +391,23 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
             entry.real_dst()
         );
 
+        let Ok(session_permit) = self.session_permits.clone().try_acquire_owned() else {
+            tracing::warn!(
+                ?socket_addr,
+                max_sessions = MAX_CONCURRENT_TCP_PROXY_SESSIONS,
+                "tcp proxy max concurrent sessions reached; rejecting connection"
+            );
+            entry.set_state(TcpNatEntryState::Closed);
+            self.engine.remove_entry(entry.id());
+            drop(src_stream);
+            return;
+        };
+
         if !spawn_tcp_proxy_task(
             &self.lifecycle,
             generation,
             &self.tasks,
-            Self::connect_to_nat_dst(self.clone(), src_stream, entry.clone()),
+            Self::connect_to_nat_dst(self.clone(), src_stream, entry.clone(), session_permit),
         ) {
             entry.set_state(TcpNatEntryState::Closed);
             self.engine.remove_entry(entry.id());
@@ -394,6 +418,7 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
         service: Arc<Self>,
         mut src_stream: Box<dyn TcpProxyStream>,
         entry: Arc<TcpNatEntry>,
+        session_permit: OwnedSemaphorePermit,
     ) {
         if service.runtime.should_deny_tcp_proxy(entry.real_dst()) {
             tracing::error!(
@@ -444,6 +469,7 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
 
         drop(src_stream);
         drop(dst_stream);
+        drop(session_permit);
 
         entry.set_state(TcpNatEntryState::Closed);
         crate::foundation::time::sleep(Duration::from_secs(10)).await;
@@ -518,9 +544,13 @@ async fn copy_bidirectional(
     src: &mut dyn TcpProxyStream,
     dst: &mut dyn TcpProxyStream,
 ) -> Result<(), ProxyRuntimeError> {
-    // Forward EOF to the opposite writer while continuing to relay its reply.
-    // Returning on the first EOF would discard responses to half-closed requests.
-    tokio::io::copy_bidirectional(src, dst).await?;
+    // Forward EOF to the opposite writer while continuing to relay its reply,
+    // bounding stalled half-closed flows so FDs cannot leak indefinitely.
+    let policy = RelayPolicy {
+        half_close_idle: Some(HALF_CLOSE_IDLE_TIMEOUT),
+        ..Default::default()
+    };
+    relay_tcp(src, dst, policy).await?;
     Ok(())
 }
 

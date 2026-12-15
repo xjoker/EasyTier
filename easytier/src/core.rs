@@ -1556,10 +1556,62 @@ fn memory_monitor(_force_dump: Arc<AtomicBool>) {
     }
 }
 
+#[cfg(unix)]
+const TARGET_NOFILE_SOFT_LIMIT: u64 = 1_048_576;
+
+#[cfg(unix)]
+fn compute_target_nofile_limit(cur: u64, max: u64, cap: u64) -> Option<u64> {
+    let target = max.min(cap);
+    (target > cur).then_some(target)
+}
+
+#[cfg(unix)]
+fn raise_nofile_rlimit() -> std::io::Result<(u64, u64)> {
+    let mut limit = nix::libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid writable `rlimit` struct.
+    if unsafe { nix::libc::getrlimit(nix::libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let cur = limit.rlim_cur as u64;
+    let max = limit.rlim_max as u64;
+    let Some(initial_target) = compute_target_nofile_limit(cur, max, TARGET_NOFILE_SOFT_LIMIT)
+    else {
+        return Ok((cur, max));
+    };
+
+    // On macOS, `rlim_max` may be `RLIM_INFINITY` while `setrlimit` rejects values
+    // above `kern.maxfilesperproc` with EINVAL; fall back to smaller caps if needed.
+    let candidates = [initial_target, 65_536, 10_240];
+    let mut last_err = None;
+    for candidate in candidates {
+        let target = candidate.min(max);
+        if target <= cur {
+            continue;
+        }
+        let new_limit = nix::libc::rlimit {
+            rlim_cur: target as nix::libc::rlim_t,
+            rlim_max: limit.rlim_max,
+        };
+        // SAFETY: `new_limit` is a valid `rlimit` struct with `rlim_cur <= rlim_max`.
+        if unsafe { nix::libc::setrlimit(nix::libc::RLIMIT_NOFILE, &new_limit) } == 0 {
+            return Ok((target, max));
+        }
+        last_err = Some(std::io::Error::last_os_error());
+    }
+    Err(last_err.unwrap_or_else(std::io::Error::last_os_error))
+}
+
 pub async fn main() -> ExitCode {
     let locale = sys_locale::get_locale().unwrap_or_else(|| String::from("en-US"));
     rust_i18n::set_locale(&locale);
     setup_panic_handler();
+    #[cfg(unix)]
+    if let Err(err) = raise_nofile_rlimit() {
+        eprintln!("Warning: failed to raise RLIMIT_NOFILE soft limit: {err}");
+    }
     crate::utils::init_crypto_provider();
 
     #[cfg(target_os = "windows")]
@@ -2448,5 +2500,49 @@ virtual_ip = "10.144.144.9/24"
         {
             assert!(result.is_ok());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nofile_rlimit_helper_never_lowers_and_raises_soft_within_hard() {
+        // Never lowers when cur >= cap or cur >= hard.
+        assert_eq!(compute_target_nofile_limit(65_535, 65_535, 1_048_576), None);
+        assert_eq!(
+            compute_target_nofile_limit(2_000_000, u64::MAX, 1_048_576),
+            None
+        );
+        // Caps at min(hard, cap).
+        assert_eq!(
+            compute_target_nofile_limit(1024, 65_535, 1_048_576),
+            Some(65_535)
+        );
+        assert_eq!(
+            compute_target_nofile_limit(1024, u64::MAX, 1_048_576),
+            Some(1_048_576)
+        );
+
+        let mut before = nix::libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(
+            unsafe { nix::libc::getrlimit(nix::libc::RLIMIT_NOFILE, &mut before) },
+            0
+        );
+
+        let (new_cur, max) = raise_nofile_rlimit().expect("raise_nofile_rlimit should succeed");
+        assert!(new_cur >= before.rlim_cur as u64);
+        assert!(new_cur <= max);
+
+        let mut after = nix::libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(
+            unsafe { nix::libc::getrlimit(nix::libc::RLIMIT_NOFILE, &mut after) },
+            0
+        );
+        assert_eq!(after.rlim_cur as u64, new_cur);
+        assert_eq!(after.rlim_max, before.rlim_max);
     }
 }

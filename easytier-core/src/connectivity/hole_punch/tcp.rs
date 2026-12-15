@@ -366,6 +366,7 @@ where
             }
             Err(error) => {
                 tracing::error!(?error, "tcp hole punch accept error");
+                crate::foundation::time::sleep(Duration::from_millis(50)).await;
             }
         }
     }

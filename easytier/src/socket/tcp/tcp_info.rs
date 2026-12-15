@@ -6,6 +6,13 @@ use std::{
 use easytier_core::tunnel::{TransportSample, TransportStatsKind, TransportStatsProbe};
 use nix::libc;
 
+/// Builds a `TCP_INFO` stats probe for `socket`.
+///
+/// Note on FD usage: `VirtualTcpSocket::transport_stats_probe(&self)` only borrows the socket and
+/// `RuntimeTcpSocket::into_split(self)` subsequently moves ownership of the `TcpStream` away from
+/// the probe. To avoid raw-FD reuse UB after the stream is closed, we hold an `OwnedFd` via
+/// `try_clone_to_owned()` (which uses `F_DUPFD_CLOEXEC`). Under `EMFILE` pressure, cloning returns
+/// `Err` and this gracefully degrades to `None` without failing the TCP connection.
 pub(super) fn probe(socket: &impl AsFd) -> Option<TransportStatsProbe> {
     let fd = socket.as_fd().try_clone_to_owned().ok()?;
     Some(Arc::new(move || read(fd.as_fd())))

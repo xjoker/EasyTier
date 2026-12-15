@@ -137,6 +137,7 @@ Type=simple
 WorkingDirectory=/etc/easytier
 EnvironmentFile=/etc/easytier/easytier.env
 UMask=0077
+LimitNOFILE=65535
 ExecStartPre=/usr/local/bin/easytier-core --check-config --config-file /etc/easytier/easytier.toml
 ExecStart=/usr/local/bin/easytier-core --config-file /etc/easytier/easytier.toml
 Restart=on-failure

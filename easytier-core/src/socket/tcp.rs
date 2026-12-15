@@ -385,6 +385,13 @@ where
             let listener = self.listener()?;
             match listener.accept().await {
                 Ok((socket, _)) => return Ok(socket),
+                Err(error) if is_fd_exhaustion_io_error(&error) => {
+                    tracing::warn!(
+                        ?error,
+                        "tcp accept failed with fd exhaustion; backing off"
+                    );
+                    crate::foundation::time::sleep(TCP_ACCEPT_FD_EXHAUSTION_BACKOFF).await;
+                }
                 Err(error) if is_retryable_tcp_io_error(&error) => {
                     tracing::warn!(?error, "tcp accept failed with retryable error");
                 }
@@ -401,12 +408,32 @@ where
     }
 }
 
+const TCP_ACCEPT_FD_EXHAUSTION_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
+
+#[cfg(unix)]
+const OS_ENFILE: i32 = 23;
+#[cfg(unix)]
+const OS_EMFILE: i32 = 24;
+#[cfg(windows)]
+const OS_WSAEMFILE: i32 = 10024;
+
+pub(crate) fn is_fd_exhaustion_io_error(error: &io::Error) -> bool {
+    match error.raw_os_error() {
+        #[cfg(unix)]
+        Some(OS_ENFILE | OS_EMFILE) => true,
+        #[cfg(windows)]
+        Some(OS_WSAEMFILE) => true,
+        _ => false,
+    }
+}
+
 pub(crate) fn is_retryable_tcp_io_error(error: &io::Error) -> bool {
     use io::ErrorKind::*;
-    matches!(
-        error.kind(),
-        NotConnected | ConnectionAborted | ConnectionRefused | ConnectionReset
-    )
+    is_fd_exhaustion_io_error(error)
+        || matches!(
+            error.kind(),
+            NotConnected | ConnectionAborted | ConnectionRefused | ConnectionReset
+        )
 }
 
 #[cfg(test)]
@@ -774,5 +801,62 @@ mod tests {
         let binds = factory.binds.lock().unwrap();
         assert_eq!(binds.len(), 2);
         assert_eq!(binds[1].bind.local_addr, Some(bound_addr));
+    }
+
+    #[test]
+    fn is_retryable_tcp_io_error_classifies_emfile_and_enfile() {
+        assert!(is_retryable_tcp_io_error(&io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "aborted"
+        )));
+        assert!(!is_retryable_tcp_io_error(&io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "broken pipe"
+        )));
+
+        #[cfg(unix)]
+        {
+            let emfile = io::Error::from_raw_os_error(OS_EMFILE);
+            let enfile = io::Error::from_raw_os_error(OS_ENFILE);
+            assert!(is_fd_exhaustion_io_error(&emfile));
+            assert!(is_fd_exhaustion_io_error(&enfile));
+            assert!(is_retryable_tcp_io_error(&emfile));
+            assert!(is_retryable_tcp_io_error(&enfile));
+        }
+
+        #[cfg(windows)]
+        {
+            let wsaemfile = io::Error::from_raw_os_error(OS_WSAEMFILE);
+            assert!(is_fd_exhaustion_io_error(&wsaemfile));
+            assert!(is_retryable_tcp_io_error(&wsaemfile));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tcp_socket_listener_retries_emfile_without_tearing_down_listener() {
+        let requested_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+        let bound_addr = SocketAddr::from(([127, 0, 0, 1], 12012));
+        let peer_addr = SocketAddr::from(([127, 0, 0, 1], 12013));
+        let listener = Arc::new(MockTcpListener::new(
+            bound_addr,
+            vec![
+                Err(io::Error::from_raw_os_error(OS_EMFILE)),
+                Err(io::Error::from_raw_os_error(OS_ENFILE)),
+                Ok(MockTcpSocket::new(bound_addr, peer_addr)),
+            ],
+        ));
+        let factory = Arc::new(MockTcpListenerFactory::new(listener));
+        let mut socket_listener = TcpSocketListener::new_with_options(
+            "tcp://127.0.0.1:0".parse().unwrap(),
+            TcpListenOptions::direct_connect(requested_addr),
+            factory.clone(),
+        );
+
+        socket_listener.listen().await.unwrap();
+        let accepted = socket_listener.accept().await.unwrap();
+
+        assert_eq!(accepted.peer_addr().unwrap(), peer_addr);
+        assert_eq!(factory.binds.lock().unwrap().len(), 1);
     }
 }

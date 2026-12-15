@@ -16,7 +16,9 @@ use crate::{
     config::runtime::CoreRuntimeConfigStore,
     connectivity::direct::DirectConnectorHost,
     connectivity::hole_punch::tcp::TcpHolePunchHost,
-    gateway::relay::{REQUEST_SHUTDOWN_IDLE_TIMEOUT, RelayPolicy, ResponseWriteFailure},
+    gateway::relay::{
+        HALF_CLOSE_IDLE_TIMEOUT, REQUEST_SHUTDOWN_IDLE_TIMEOUT, RelayPolicy, ResponseWriteFailure,
+    },
     listener::RunningListenerRegistry,
     peers::peer_manager::PeerManagerCore,
     process_runtime::ProtectedTcpPortRegistry,
@@ -313,11 +315,14 @@ where
             // on RST. Both versions negotiate v1, so the source cannot tell
             // whether the destination drains those bytes after FIN.
             WrappedTransportKind::Kcp => RelayPolicy {
+                half_close_idle: Some(HALF_CLOSE_IDLE_TIMEOUT),
                 request_shutdown_idle: Some(REQUEST_SHUTDOWN_IDLE_TIMEOUT),
                 response_write_failure: ResponseWriteFailure::FinishRequestIf(|_| true),
+            },
+            WrappedTransportKind::Quic => RelayPolicy {
+                half_close_idle: Some(HALF_CLOSE_IDLE_TIMEOUT),
                 ..Default::default()
             },
-            WrappedTransportKind::Quic => RelayPolicy::default(),
         };
         plan.acl_handler
             .copy_bidirection_with_acl(source, destination, policy)

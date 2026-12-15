@@ -480,6 +480,8 @@ mod net_impl {
                 })?;
                 bound_tcp_addrs.push(tcp.local_addr()?);
 
+                const DNS_IO_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+
                 let udp_sem = Arc::new(Semaphore::new(MAX_INFLIGHT_UDP_QUERIES));
                 let h_udp = handler.clone();
                 let c_udp = cancel.clone();
@@ -489,8 +491,18 @@ mod net_impl {
                         tokio::select! {
                             _ = c_udp.cancelled() => break,
                             res = udp.recv_from(&mut buf) => {
-                                let Ok((n, peer)) = res else {
-                                    break;
+                                let (n, peer) = match res {
+                                    Ok(v) => v,
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            ?err,
+                                            "cat_proxy UDP DNS recv_from failed; backing off"
+                                        );
+                                        tokio::select! {
+                                            _ = c_udp.cancelled() => break,
+                                            _ = tokio::time::sleep(DNS_IO_ERROR_BACKOFF) => continue,
+                                        }
+                                    }
                                 };
                                 let Ok(permit) = udp_sem.clone().try_acquire_owned() else {
                                     tracing::debug!("cat_proxy UDP DNS concurrency limit reached; dropping query");
@@ -514,26 +526,24 @@ mod net_impl {
                 let h_tcp = handler.clone();
                 let c_tcp = cancel.clone();
                 tasks.push(tokio::spawn(async move {
-                    loop {
-                        tokio::select! {
-                            _ = c_tcp.cancelled() => break,
-                            res = tcp.accept() => {
-                                let Ok((stream, _peer)) = res else {
-                                    break;
-                                };
-                                let Ok(permit) = tcp_sem.clone().try_acquire_owned() else {
-                                    tracing::debug!("cat_proxy TCP DNS concurrency limit reached; dropping connection");
-                                    drop(stream);
-                                    continue;
-                                };
-                                let handler = h_tcp.clone();
-                                tokio::spawn(async move {
-                                    let _permit = permit;
-                                    serve_tcp_stream(stream, handler).await;
-                                });
-                            }
-                        }
-                    }
+                    run_tcp_accept_loop(
+                        c_tcp,
+                        DNS_IO_ERROR_BACKOFF,
+                        || tcp.accept(),
+                        move |stream, _peer| {
+                            let Ok(permit) = tcp_sem.clone().try_acquire_owned() else {
+                                tracing::debug!("cat_proxy TCP DNS concurrency limit reached; dropping connection");
+                                drop(stream);
+                                return;
+                            };
+                            let handler = h_tcp.clone();
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                serve_tcp_stream(stream, handler).await;
+                            });
+                        },
+                    )
+                    .await;
                 }));
             }
 
@@ -561,6 +571,43 @@ mod net_impl {
             self.cancel.cancel();
             for task in self.tasks.drain(..) {
                 let _ = task.await;
+            }
+        }
+    }
+
+    pub(super) async fn run_tcp_accept_loop<S, F, Fut, H>(
+        cancel: CancellationToken,
+        error_backoff: Duration,
+        mut accept_fn: F,
+        mut on_accepted: H,
+    ) where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = std::io::Result<(S, SocketAddr)>>,
+        H: FnMut(S, SocketAddr),
+    {
+        loop {
+            if cancel.is_cancelled() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                res = accept_fn() => {
+                    let (stream, peer) = match res {
+                        Ok(v) => v,
+                        Err(err) => {
+                            tracing::warn!(
+                                ?err,
+                                "cat_proxy TCP DNS accept failed; backing off"
+                            );
+                            tokio::select! {
+                                _ = cancel.cancelled() => break,
+                                _ = tokio::time::sleep(error_backoff) => continue,
+                            }
+                        }
+                    };
+                    on_accepted(stream, peer);
+                }
             }
         }
     }
@@ -604,6 +651,62 @@ mod security_tests {
         for allowed in ["1.1.1.1", "8.8.8.8", "100.128.0.1", "203.0.113.5"] {
             let ip: Ipv4Addr = allowed.parse().unwrap();
             assert!(is_proxyable_ipv4(ip), "expected {allowed} to be allowed");
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn tcp_dns_accept_loop_backs_off_on_transient_errors_without_terminating() {
+        use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio_util::sync::CancellationToken;
+
+        let cancel = CancellationToken::new();
+        let cancel_on_accept = cancel.clone();
+        let peer: SocketAddr = "127.0.0.1:5353".parse().unwrap();
+        let mut responses: VecDeque<std::io::Result<(u32, SocketAddr)>> = VecDeque::from([
+            #[cfg(unix)]
+            Err(std::io::Error::from_raw_os_error(24)), // EMFILE
+            Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "ECONNABORTED",
+            )),
+            Ok((42, peer)),
+        ]);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let attempts_ref = attempts.clone();
+        let accepted_ref = accepted.clone();
+
+        let started = std::time::Instant::now();
+        net_impl::run_tcp_accept_loop(
+            cancel,
+            Duration::from_millis(20),
+            move || {
+                attempts_ref.fetch_add(1, Ordering::Relaxed);
+                let next = responses
+                    .pop_front()
+                    .unwrap_or_else(|| Err(std::io::Error::other("unexpected extra poll")));
+                async move { next }
+            },
+            move |conn_id, _| {
+                assert_eq!(conn_id, 42);
+                accepted_ref.fetch_add(1, Ordering::Relaxed);
+                cancel_on_accept.cancel();
+            },
+        )
+        .await;
+
+        assert_eq!(accepted.load(Ordering::Relaxed), 1);
+        #[cfg(unix)]
+        {
+            assert_eq!(attempts.load(Ordering::Relaxed), 3);
+            assert!(started.elapsed() >= Duration::from_millis(35));
+        }
+        #[cfg(not(unix))]
+        {
+            assert_eq!(attempts.load(Ordering::Relaxed), 2);
+            assert!(started.elapsed() >= Duration::from_millis(15));
         }
     }
 }

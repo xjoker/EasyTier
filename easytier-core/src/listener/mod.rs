@@ -412,6 +412,25 @@ async fn run_listener<Accepted, H>(
             let listener_url = listener.local_url();
             let accepted = match listener.accept().await {
                 Ok(accepted) => accepted,
+                Err(error)
+                    if error.chain().any(|cause| {
+                        cause
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(crate::socket::tcp::is_fd_exhaustion_io_error)
+                    }) =>
+                {
+                    events.emit(CoreEvent::ListenerAcceptFailed {
+                        url: listener_url.clone(),
+                        error: format!("{error:?}"),
+                    });
+                    tracing::warn!(
+                        ?error,
+                        ?listener,
+                        "listener accept hit fd exhaustion; backing off without rebinding"
+                    );
+                    crate::foundation::time::sleep(options.accept_retry_delay).await;
+                    continue;
+                }
                 Err(error) => {
                     events.emit(CoreEvent::ListenerAcceptFailed {
                         url: listener_url.clone(),

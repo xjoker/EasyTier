@@ -709,6 +709,27 @@ where
                 listener.replace(current);
                 return Some(accepted);
             }
+            Err(error) if crate::socket::tcp::is_retryable_tcp_io_error(&error) => {
+                listener.replace(current);
+                let is_fd_exhaustion = crate::socket::tcp::is_fd_exhaustion_io_error(&error);
+                tracing::warn!(
+                    ?error,
+                    ?options,
+                    is_fd_exhaustion,
+                    "port-forward accept failed with retryable error; keeping listener"
+                );
+                if is_fd_exhaustion {
+                    select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            tracing::info!(?options, "port-forward listener cancelled during accept backoff");
+                            return None;
+                        },
+                        _ = crate::foundation::time::sleep(Duration::from_millis(50)) => {}
+                    }
+                }
+                continue;
+            }
             Err(error) => {
                 tracing::error!(?error, ?options, "port-forward accept failed; rebinding");
             }
@@ -822,13 +843,12 @@ async fn copy_tcp<S>(mut incoming: S, mut outgoing: DataPlaneTcpStream, dst_addr
 where
     S: VirtualTcpSocket,
 {
-    match tokio::io::copy_bidirectional(&mut incoming, &mut outgoing).await {
-        Ok((from_client, from_server)) => tracing::info!(
-            ?dst_addr,
-            from_client,
-            from_server,
-            "port-forward connection finished"
-        ),
+    let policy = crate::gateway::relay::RelayPolicy {
+        half_close_idle: Some(crate::gateway::relay::HALF_CLOSE_IDLE_TIMEOUT),
+        ..Default::default()
+    };
+    match crate::gateway::relay::relay_tcp(&mut incoming, &mut outgoing, policy).await {
+        Ok(end) => tracing::info!(?dst_addr, ?end, "port-forward connection finished"),
         Err(error) => tracing::error!(?error, ?dst_addr, "port-forward connection failed"),
     }
 }

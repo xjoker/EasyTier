@@ -37,6 +37,7 @@ start_service() {
     procd_set_param command /bin/sh -c 'umask 077 && cd "$1" && shift && exec "$@"' \
         easytier "$CONFIG_DIR" "$DAEMON" --config-file "$CONFIG"
     procd_set_param file "$CONFIG"
+    procd_set_param limits nofile="65535 65535"
     procd_set_param respawn 3600 5 5
     procd_set_param stdout 1
     procd_set_param stderr 1

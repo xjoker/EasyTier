@@ -133,6 +133,8 @@ pub enum UdpProxyAction {
     Pass,
 }
 
+pub const DEFAULT_MAX_UDP_NAT_ENTRIES: usize = 8192;
+
 #[derive(Debug)]
 pub struct UdpProxyEngine {
     cidr_table: Arc<ProxyCidrTable>,
@@ -140,18 +142,53 @@ pub struct UdpProxyEngine {
     nat_ids: DashMap<UdpNatEntryId, UdpNatKey>,
     ip_reassembler: IpReassembler,
     entry_ttl: Duration,
+    max_entries: usize,
     next_ip_id: AtomicU16,
 }
 
 impl UdpProxyEngine {
     pub fn new(cidr_table: Arc<ProxyCidrTable>, fragment_timeout: Duration) -> Self {
+        Self::with_max_entries(cidr_table, fragment_timeout, DEFAULT_MAX_UDP_NAT_ENTRIES)
+    }
+
+    pub fn with_max_entries(
+        cidr_table: Arc<ProxyCidrTable>,
+        fragment_timeout: Duration,
+        max_entries: usize,
+    ) -> Self {
         Self {
             cidr_table,
             nat_table: DashMap::new(),
             nat_ids: DashMap::new(),
             ip_reassembler: IpReassembler::new(fragment_timeout),
             entry_ttl: Duration::from_secs(180),
+            max_entries: max_entries.max(1),
             next_ip_id: AtomicU16::new(1),
+        }
+    }
+
+    fn evict_oldest_if_full(&self, runtime: &impl UdpProxyRuntime) {
+        while self.nat_table.len() >= self.max_entries {
+            // Find the least recently active entry without holding any DashMap entry lock.
+            let oldest = self
+                .nat_table
+                .iter()
+                .min_by_key(|entry| *entry.value().last_active_time.lock())
+                .map(|entry| (*entry.key(), entry.value().id()));
+            let Some((oldest_key, oldest_id)) = oldest else {
+                break;
+            };
+            if let Some((_, evicted)) = self.nat_table.remove(&oldest_key) {
+                evicted.stop();
+                self.nat_ids.remove(&evicted.id());
+                runtime.close_udp_socket(evicted.id());
+                tracing::warn!(
+                    ?oldest_key,
+                    entry_id = ?oldest_id,
+                    max_entries = self.max_entries,
+                    "udp nat table full; evicted oldest entry"
+                );
+            }
         }
     }
 
@@ -277,22 +314,27 @@ impl UdpProxyEngine {
             SocketAddr::new(origin_dst_ip.into(), udp_packet.dst_port()),
         );
         let deny_dst = SocketAddr::new(real_dst_ip.into(), udp_packet.dst_port());
-        let nat_entry = match self.nat_table.entry(nat_key) {
-            Entry::Occupied(entry) => entry.get().clone(),
-            Entry::Vacant(entry) => {
-                let denied = runtime.should_deny_udp_proxy(deny_dst);
-                let nat_entry = Arc::new(UdpNatEntry::new(
-                    hdr.from_peer_id.get(),
-                    hdr.to_peer_id.get(),
-                    nat_key.src_socket,
-                    real_dst_ip,
-                    origin_dst_ip,
-                    virtual_ipv4,
-                    denied,
-                ));
-                self.nat_ids.insert(nat_entry.id(), nat_key);
-                tracing::info!(?packet, ?ipv4, ?udp_packet, "udp nat table entry created");
-                entry.insert(nat_entry).clone()
+        let nat_entry = if let Some(existing) = self.nat_table.get(&nat_key) {
+            existing.clone()
+        } else {
+            self.evict_oldest_if_full(runtime);
+            match self.nat_table.entry(nat_key) {
+                Entry::Occupied(entry) => entry.get().clone(),
+                Entry::Vacant(entry) => {
+                    let denied = runtime.should_deny_udp_proxy(deny_dst);
+                    let nat_entry = Arc::new(UdpNatEntry::new(
+                        hdr.from_peer_id.get(),
+                        hdr.to_peer_id.get(),
+                        nat_key.src_socket,
+                        real_dst_ip,
+                        origin_dst_ip,
+                        virtual_ipv4,
+                        denied,
+                    ));
+                    self.nat_ids.insert(nat_entry.id(), nat_key);
+                    tracing::info!(?packet, ?ipv4, ?udp_packet, "udp nat table entry created");
+                    entry.insert(nat_entry).clone()
+                }
             }
         };
 
@@ -591,5 +633,140 @@ mod tests {
                 "expected {dst} to be dropped"
             );
         }
+    }
+
+    #[test]
+    fn udp_nat_table_caps_entries_and_evicts_oldest() {
+        struct RecordingRuntime {
+            closed: parking_lot::Mutex<Vec<UdpNatEntryId>>,
+        }
+
+        impl ProxyRuntimeInfo for RecordingRuntime {
+            fn proxy_runtime_snapshot(&self) -> super::super::traits::ProxyRuntimeSnapshot {
+                Default::default()
+            }
+
+            fn is_ip_local_virtual_ip(&self, _ip: &IpAddr) -> bool {
+                false
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl UdpProxyRuntime for RecordingRuntime {
+            fn should_deny_udp_proxy(&self, _dst: SocketAddr) -> bool {
+                false
+            }
+
+            fn udp_response_ipv4_mtu(&self) -> usize {
+                1280
+            }
+
+            async fn send_udp_to_socket(
+                &self,
+                _entry_id: UdpNatEntryId,
+                _dst: SocketAddr,
+                _payload: Bytes,
+                _response_sink: std::sync::Weak<dyn super::super::traits::UdpProxyResponseSink>,
+            ) -> Result<(), super::super::traits::ProxyRuntimeError> {
+                Ok(())
+            }
+
+            fn close_udp_socket(&self, entry_id: UdpNatEntryId) {
+                self.closed.lock().push(entry_id);
+            }
+        }
+
+        let max_entries = 3;
+        let engine = UdpProxyEngine::with_max_entries(
+            Arc::new(ProxyCidrTable::new()),
+            Duration::from_secs(60),
+            max_entries,
+        );
+        let runtime = RecordingRuntime {
+            closed: parking_lot::Mutex::new(Vec::new()),
+        };
+        let ctx = UdpProxyPeerContext {
+            virtual_ipv4: Some("10.144.144.204".parse().unwrap()),
+            enable_exit_node: true,
+            no_tun: false,
+        };
+
+        let make_pkt = |src_port: u16| {
+            let mut request =
+                vec![0u8; smoltcp::wire::IPV4_HEADER_LEN + smoltcp::wire::UDP_HEADER_LEN + 4];
+            {
+                let mut ipv4 = Ipv4Packet::new_unchecked(&mut request);
+                ipv4.set_version(4);
+                ipv4.set_header_len(smoltcp::wire::IPV4_HEADER_LEN as u8);
+                ipv4.set_total_len(
+                    (smoltcp::wire::IPV4_HEADER_LEN + smoltcp::wire::UDP_HEADER_LEN + 4) as u16,
+                );
+                ipv4.set_hop_limit(64);
+                ipv4.set_next_header(IpProtocol::Udp);
+                ipv4.set_src_addr("10.144.144.206".parse().unwrap());
+                ipv4.set_dst_addr("1.1.1.1".parse().unwrap());
+                ipv4.fill_checksum();
+            }
+            {
+                let mut udp =
+                    UdpPacket::new_unchecked(&mut request[smoltcp::wire::IPV4_HEADER_LEN..]);
+                udp.set_src_port(src_port);
+                udp.set_dst_port(53);
+                udp.set_len((smoltcp::wire::UDP_HEADER_LEN + 4) as u16);
+                udp.payload_mut().copy_from_slice(b"test");
+                udp.fill_checksum(
+                    &IpAddress::Ipv4("10.144.144.206".parse().unwrap()),
+                    &IpAddress::Ipv4("1.1.1.1".parse().unwrap()),
+                );
+            }
+            let mut zc = ZCPacket::new_with_payload(&request);
+            zc.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+            zc.mut_peer_manager_header().unwrap().set_exit_node(true);
+            zc
+        };
+
+        let mut inserted_ids = Vec::new();
+        for port in 40000..40003u16 {
+            let UdpProxyAction::ForwardToSocket { entry_id, .. } =
+                engine.handle_peer_packet(&make_pkt(port), ctx, &runtime)
+            else {
+                panic!("expected ForwardToSocket");
+            };
+            inserted_ids.push(entry_id);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(engine.entry_ids().len(), max_entries);
+        assert!(runtime.closed.lock().is_empty());
+
+        // Touch the first entry so the second entry (port 40001) becomes the oldest.
+        let UdpProxyAction::ForwardToSocket { entry_id, .. } =
+            engine.handle_peer_packet(&make_pkt(40000), ctx, &runtime)
+        else {
+            panic!("expected ForwardToSocket");
+        };
+        assert_eq!(entry_id, inserted_ids[0]);
+        std::thread::sleep(Duration::from_millis(2));
+
+        // Insert a 4th distinct flow; capacity must stay capped at 3 and entry 1 evicted.
+        let UdpProxyAction::ForwardToSocket { entry_id: fourth_id, .. } =
+            engine.handle_peer_packet(&make_pkt(40003), ctx, &runtime)
+        else {
+            panic!("expected ForwardToSocket");
+        };
+        assert_eq!(engine.entry_ids().len(), max_entries);
+        assert_eq!(runtime.closed.lock().as_slice(), &[inserted_ids[1]]);
+        assert!(engine.entry_ids().contains(&inserted_ids[0]));
+        assert!(!engine.entry_ids().contains(&inserted_ids[1]));
+        assert!(engine.entry_ids().contains(&inserted_ids[2]));
+        assert!(engine.entry_ids().contains(&fourth_id));
+
+        // Burst more flows and verify capacity is never exceeded.
+        for port in 40004..40020u16 {
+            let action = engine.handle_peer_packet(&make_pkt(port), ctx, &runtime);
+            assert!(matches!(action, UdpProxyAction::ForwardToSocket { .. }));
+            assert!(engine.entry_ids().len() <= max_entries);
+        }
+        assert_eq!(engine.entry_ids().len(), max_entries);
+        assert_eq!(runtime.closed.lock().len(), 17);
     }
 }
