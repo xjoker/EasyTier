@@ -916,6 +916,7 @@ fn new_route_peer_info_with_version(easytier_version: String) -> RoutePeerInfo {
         no_border_p2p: false,
         node_cert_json: None,
         cert_epoch: None,
+        p2p_groups: Vec::new(),
     }
 }
 
@@ -981,6 +982,7 @@ pub fn new_updated_self_route_peer_info(
         no_border_p2p: context.no_border_p2p(),
         node_cert_json,
         cert_epoch,
+        p2p_groups: context.p2p_groups(),
 
         // Only admin nodes (holding network_secret) publish trusted credential pubkeys
         trusted_credential_pubkeys: if let Some(network_secret) =
@@ -5149,6 +5151,14 @@ impl Route for PeerRoute {
             .route_table
             .get_peer_info(peer_id)
             .is_some_and(|info| info.no_border_p2p)
+    }
+
+    fn get_peer_p2p_groups(&self, peer_id: PeerId) -> Vec<String> {
+        self.service_impl
+            .route_table
+            .get_peer_info(peer_id)
+            .map(|info| crate::peers::path::zone::normalize_p2p_groups(&info.p2p_groups))
+            .unwrap_or_default()
     }
 
     async fn refresh_acl_groups(&self) {

@@ -60,6 +60,10 @@ message RoutePeerInfo {
   // Signed Ed25519 node certificate JSON and epoch (fields >= 100 for upstream-sync safety).
   optional bytes node_cert_json = 103;
   optional uint64 cert_epoch = 104;
+  // Scoped P2P affinity groups (fields >= 100 for upstream-sync safety).
+  // When either local or remote advertises non-empty p2p_groups, auto-P2P is
+  // allowed only if both share at least one normalized group.
+  repeated string p2p_groups = 105;
 }
 
 message PeerIdVersion {

@@ -245,6 +245,8 @@ pub struct PeerRuntimeSnapshot {
     pub hmac_secret_digest: bool,
     #[serde(default)]
     pub security: crate::config::SecurityConfig,
+    #[serde(default)]
+    pub p2p_groups: Vec<String>,
 }
 
 impl PeerRuntimeSnapshot {
@@ -262,6 +264,7 @@ impl PeerRuntimeSnapshot {
             max_direct_conns_per_peer_in_foreign_network: 3,
             hmac_secret_digest: false,
             security: crate::config::SecurityConfig::default(),
+            p2p_groups: Vec::new(),
         }
     }
 }

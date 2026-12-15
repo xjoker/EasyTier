@@ -211,6 +211,11 @@ pub trait ConfigLoader: Send + Sync {
     }
     fn set_zone_proxies(&self, _zone_proxies: Vec<ZoneProxyConfig>) {}
 
+    fn get_p2p_groups(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn set_p2p_groups(&self, _groups: Vec<String>) {}
+
     fn get_discovery(&self) -> Option<DiscoveryConfig> {
         None
     }
@@ -847,6 +852,8 @@ struct Config {
     proxy_profile: Vec<ProxyProfileConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     zone_proxy: Vec<ZoneProxyConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    p2p_groups: Vec<String>,
     source: Option<ConfigSourceConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     discovery: Option<DiscoveryConfig>,
@@ -1554,6 +1561,18 @@ impl ConfigLoader for TomlConfig {
 
     fn set_zone_proxies(&self, zone_proxies: Vec<ZoneProxyConfig>) {
         self.config.lock().unwrap().zone_proxy = zone_proxies;
+    }
+
+    fn get_p2p_groups(&self) -> Vec<String> {
+        if let Some(env_groups) = crate::peers::path::zone::p2p_groups_from_env() {
+            return env_groups;
+        }
+        crate::peers::path::zone::normalize_p2p_groups(&self.config.lock().unwrap().p2p_groups)
+    }
+
+    fn set_p2p_groups(&self, groups: Vec<String>) {
+        self.config.lock().unwrap().p2p_groups =
+            crate::peers::path::zone::normalize_p2p_groups(groups);
     }
 
     fn get_discovery(&self) -> Option<DiscoveryConfig> {
@@ -2869,5 +2888,61 @@ mod link_monitor_tests {
         assert_eq!(link_monitor.min_advertise_interval_secs, 30);
         assert!(TomlConfig::default().link_monitor().is_none());
         assert!(TomlConfig::new_from_str("[link_monitor]\nunknown_key = true").is_err());
+    }
+
+    #[test]
+    fn parses_p2p_groups_from_toml_and_env_override() {
+        let _guard = crate::peers::path::zone::P2P_GROUPS_ENV_LOCK.lock().unwrap();
+        // SAFETY: serialized via P2P_GROUPS_ENV_LOCK.
+        unsafe {
+            std::env::remove_var(crate::peers::path::zone::ENV_P2P_GROUPS);
+        }
+
+        // Backward compatible default: empty when omitted.
+        let empty = TomlConfig::new_from_str("").unwrap();
+        assert!(empty.get_p2p_groups().is_empty());
+
+        // TOML parsing normalizes whitespace, case, empty strings, and duplicates.
+        let cfg = TomlConfig::new_from_str(
+            "p2p_groups = [\" Home-Office \", \"\", \"LAB\", \"home-office\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.get_p2p_groups(),
+            vec!["home-office".to_owned(), "lab".to_owned()]
+        );
+
+        #[cfg(feature = "config-write")]
+        {
+            let dumped = cfg.dump();
+            let reparsed = TomlConfig::new_from_str(&dumped).unwrap();
+            assert_eq!(
+                reparsed.get_p2p_groups(),
+                vec!["home-office".to_owned(), "lab".to_owned()]
+            );
+        }
+
+        // ET_P2P_GROUPS env override takes precedence over TOML.
+        // SAFETY: serialized via P2P_GROUPS_ENV_LOCK.
+        unsafe {
+            std::env::set_var(
+                crate::peers::path::zone::ENV_P2P_GROUPS,
+                "home-office,lab",
+            );
+        }
+        assert_eq!(
+            empty.get_p2p_groups(),
+            vec!["home-office".to_owned(), "lab".to_owned()]
+        );
+        let other = TomlConfig::new_from_str("p2p_groups = [\"only-toml\"]\n").unwrap();
+        assert_eq!(
+            other.get_p2p_groups(),
+            vec!["home-office".to_owned(), "lab".to_owned()]
+        );
+        // SAFETY: serialized via P2P_GROUPS_ENV_LOCK.
+        unsafe {
+            std::env::remove_var(crate::peers::path::zone::ENV_P2P_GROUPS);
+        }
+        assert_eq!(other.get_p2p_groups(), vec!["only-toml".to_owned()]);
     }
 }

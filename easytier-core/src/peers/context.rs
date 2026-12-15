@@ -85,6 +85,7 @@ pub struct PeerRuntimeSnapshotInput {
     pub max_direct_conns_per_peer_in_foreign_network: usize,
     pub hmac_secret_digest: bool,
     pub security: crate::config::SecurityConfig,
+    pub p2p_groups: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -135,6 +136,7 @@ impl PeerRuntimeSnapshot {
             max_direct_conns_per_peer_in_foreign_network,
             hmac_secret_digest,
             security,
+            p2p_groups,
         } = input;
         let feature_flags = PeerFeatureFlag {
             kcp_input: !flags.disable_kcp_input,
@@ -196,6 +198,7 @@ impl PeerRuntimeSnapshot {
             max_direct_conns_per_peer_in_foreign_network,
             hmac_secret_digest,
             security,
+            p2p_groups: crate::peers::path::zone::normalize_p2p_groups(p2p_groups),
         }
     }
 
@@ -282,6 +285,7 @@ pub(crate) struct CorePeerContext {
     events: Arc<dyn CoreEventSink>,
     node_zone: parking_lot::RwLock<Option<String>>,
     no_border_p2p: std::sync::atomic::AtomicBool,
+    p2p_groups: parking_lot::RwLock<Vec<String>>,
 }
 
 impl CorePeerContext {
@@ -322,7 +326,9 @@ impl CorePeerContext {
                 .credential_storage
                 .map_or_else(CredentialManager::new, CredentialManager::from_storage),
         );
-        let zone_policy = crate::peers::path::zone::ZonePolicy::from_env();
+        let zone_policy = crate::peers::path::zone::ZonePolicy::from_env_with_p2p_groups(
+            &config.snapshot().peer.p2p_groups,
+        );
         Self {
             config,
             avoid_relay_data_preference,
@@ -337,6 +343,7 @@ impl CorePeerContext {
             events: adapters.events,
             node_zone: parking_lot::RwLock::new(zone_policy.local_zone().map(str::to_owned)),
             no_border_p2p: zone_policy.refuses_border_dials().into(),
+            p2p_groups: parking_lot::RwLock::new(zone_policy.local_p2p_groups()),
         }
     }
 
@@ -348,6 +355,7 @@ impl CorePeerContext {
             policy.refuses_border_dials(),
             std::sync::atomic::Ordering::Relaxed,
         );
+        *self.p2p_groups.write() = policy.local_p2p_groups();
     }
 
     fn snapshot(&self) -> Arc<PeerRuntimeSnapshot> {
@@ -651,6 +659,10 @@ pub(crate) trait PeerContext: Send + Sync {
         false
     }
 
+    fn p2p_groups(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     fn feature_flags(&self) -> PeerFeatureFlag {
         PeerFeatureFlag::default()
     }
@@ -901,6 +913,10 @@ impl PeerContext for CorePeerContext {
     fn no_border_p2p(&self) -> bool {
         self.no_border_p2p
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn p2p_groups(&self) -> Vec<String> {
+        self.p2p_groups.read().clone()
     }
 
     fn feature_flags(&self) -> PeerFeatureFlag {
@@ -1229,6 +1245,7 @@ pub(crate) mod tests {
             max_direct_conns_per_peer_in_foreign_network: 5,
             hmac_secret_digest: true,
             security: crate::config::SecurityConfig::default(),
+            p2p_groups: Vec::new(),
         }
     }
 

@@ -178,6 +178,10 @@ pub trait Route {
         false
     }
 
+    fn get_peer_p2p_groups(&self, _peer_id: PeerId) -> Vec<String> {
+        Vec::new()
+    }
+
     async fn refresh_acl_groups(&self) {}
 
     async fn get_peer_groups_by_ip(&self, ip: &std::net::IpAddr) -> Arc<Vec<String>> {

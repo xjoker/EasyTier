@@ -69,6 +69,7 @@ pub fn should_background_p2p_with_peer(
 
 /// Zone-gated variant of [`should_try_p2p_with_peer`]: enforces the `NodeZone`
 /// cross-zone hard gate in addition to peer feature flags.
+#[allow(dead_code)]
 pub fn should_try_p2p_with_peer_in_zone(
     feature_flag: Option<&PeerFeatureFlag>,
     allow_public_server: bool,
@@ -89,7 +90,7 @@ pub fn should_try_p2p_with_peer_in_zone(
 
 /// Zone-gated variant of [`should_background_p2p_with_peer`]: enforces the `NodeZone`
 /// cross-zone hard gate in addition to lazy-P2P and peer feature flags.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn should_background_p2p_with_peer_in_zone(
     feature_flag: Option<&PeerFeatureFlag>,
     allow_public_server: bool,
@@ -101,6 +102,50 @@ pub fn should_background_p2p_with_peer_in_zone(
     remote_zone: Option<&str>,
 ) -> bool {
     zone_policy.can_auto_p2p(peer_id, remote_zone)
+        && should_background_p2p_with_peer(
+            feature_flag,
+            allow_public_server,
+            lazy_p2p,
+            local_disable_p2p,
+            local_need_p2p,
+        )
+}
+
+/// Unified zone + `p2p_groups` gated variant of [`should_try_p2p_with_peer`].
+#[allow(clippy::too_many_arguments)]
+pub fn should_try_p2p_with_peer_in_zone_and_groups<S: AsRef<str>>(
+    feature_flag: Option<&PeerFeatureFlag>,
+    allow_public_server: bool,
+    local_disable_p2p: bool,
+    local_need_p2p: bool,
+    zone_policy: &ZonePolicy,
+    peer_id: Option<PeerId>,
+    remote_zone: Option<&str>,
+    remote_p2p_groups: &[S],
+) -> bool {
+    zone_policy.can_auto_p2p_with_groups(peer_id, remote_zone, remote_p2p_groups)
+        && should_try_p2p_with_peer(
+            feature_flag,
+            allow_public_server,
+            local_disable_p2p,
+            local_need_p2p,
+        )
+}
+
+/// Unified zone + `p2p_groups` gated variant of [`should_background_p2p_with_peer`].
+#[allow(clippy::too_many_arguments)]
+pub fn should_background_p2p_with_peer_in_zone_and_groups<S: AsRef<str>>(
+    feature_flag: Option<&PeerFeatureFlag>,
+    allow_public_server: bool,
+    lazy_p2p: bool,
+    local_disable_p2p: bool,
+    local_need_p2p: bool,
+    zone_policy: &ZonePolicy,
+    peer_id: Option<PeerId>,
+    remote_zone: Option<&str>,
+    remote_p2p_groups: &[S],
+) -> bool {
+    zone_policy.can_auto_p2p_with_groups(peer_id, remote_zone, remote_p2p_groups)
         && should_background_p2p_with_peer(
             feature_flag,
             allow_public_server,

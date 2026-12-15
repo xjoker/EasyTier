@@ -16,8 +16,8 @@ use url::{Host, Url};
 use crate::{
     config::PeerId,
     connectivity::hole_punch::policy::{
-        should_background_p2p_with_peer, should_background_p2p_with_peer_in_zone,
-        should_try_p2p_with_peer, should_try_p2p_with_peer_in_zone,
+        should_background_p2p_with_peer, should_background_p2p_with_peer_in_zone_and_groups,
+        should_try_p2p_with_peer, should_try_p2p_with_peer_in_zone_and_groups,
     },
     connectivity::stun::{StunInfoProvider, StunSocketMapper},
     connectivity::{
@@ -445,7 +445,8 @@ where
                 let remote_zone = data
                     .peer_manager
                     .peer_zone(route.peer_id, Some(&route.hostname));
-                let static_allowed = should_background_p2p_with_peer_in_zone(
+                let remote_p2p_groups = data.peer_manager.peer_p2p_groups(route.peer_id);
+                let static_allowed = should_background_p2p_with_peer_in_zone_and_groups(
                     route.feature_flag.as_ref(),
                     data.options.allow_public_server,
                     policy.lazy_p2p,
@@ -454,8 +455,9 @@ where
                     &zone_policy,
                     Some(route.peer_id),
                     remote_zone.as_deref(),
+                    &remote_p2p_groups,
                 );
-                let dynamic_allowed = should_try_p2p_with_peer_in_zone(
+                let dynamic_allowed = should_try_p2p_with_peer_in_zone_and_groups(
                     route.feature_flag.as_ref(),
                     data.options.allow_public_server,
                     policy.disable_p2p,
@@ -463,9 +465,11 @@ where
                     &zone_policy,
                     Some(route.peer_id),
                     remote_zone.as_deref(),
+                    &remote_p2p_groups,
                 ) && data.peer_manager.has_recent_traffic(route.peer_id, now);
                 let zone_proxy_allowed = !zone_policy
                     .can_auto_p2p(Some(route.peer_id), remote_zone.as_deref())
+                    && zone_policy.p2p_groups_allow(&remote_p2p_groups)
                     && remote_zone
                         .as_deref()
                         .is_some_and(|z| data.host.has_zone_proxy_for(z))
@@ -529,6 +533,8 @@ where
         loop {
             let proxy_zone = if self.peer_manager.can_auto_p2p_with_peer(dst_peer_id, None) {
                 None
+            } else if !self.peer_manager.p2p_groups_allow_peer(dst_peer_id) {
+                anyhow::bail!("peer {dst_peer_id} is blocked by p2p_groups affinity gate");
             } else if let Some(remote_zone) = self.peer_manager.peer_zone(dst_peer_id, None)
                 && self.host.has_zone_proxy_for(&remote_zone)
             {

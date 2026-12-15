@@ -1198,15 +1198,17 @@ impl PeerManagerCore {
             acl_filter,
             runtime_config: core_context.runtime_config_store(),
             runtime_config_update: Mutex::new(()),
+            zone_policy: Arc::new(parking_lot::RwLock::new(
+                crate::peers::path::zone::ZonePolicy::from_env_with_p2p_groups(
+                    &core_context.runtime_config_store().snapshot().peer.p2p_groups,
+                ),
+            )),
             context: core_context,
             is_secure_mode_enabled,
             route,
             traffic_metrics,
             network_name,
             counters: self_tx_counters,
-            zone_policy: Arc::new(parking_lot::RwLock::new(
-                crate::peers::path::zone::ZonePolicy::from_env(),
-            )),
             peer_zones: Arc::new(dashmap::DashMap::new()),
         }
     }
@@ -1238,14 +1240,27 @@ impl PeerManagerCore {
         hostname_hint.and_then(crate::peers::path::zone::extract_zone_from_hostname)
     }
 
+    pub fn peer_p2p_groups(&self, peer_id: PeerId) -> Vec<String> {
+        self.route.get_peer_p2p_groups(peer_id)
+    }
+
+    pub fn p2p_groups_allow_peer(&self, peer_id: PeerId) -> bool {
+        let remote_groups = self.peer_p2p_groups(peer_id);
+        self.zone_policy.read().p2p_groups_allow(&remote_groups)
+    }
+
     pub fn can_auto_p2p_with_peer(&self, peer_id: PeerId, hostname_hint: Option<&str>) -> bool {
         let policy = self.zone_policy.read();
         let remote_zone = self.peer_zone(peer_id, hostname_hint);
-        policy.can_auto_p2p(Some(peer_id), remote_zone.as_deref())
-            && !policy.is_refused_by_remote(
-                remote_zone.as_deref(),
-                self.route.get_peer_no_border_p2p(peer_id),
-            )
+        let remote_p2p_groups = self.peer_p2p_groups(peer_id);
+        policy.can_auto_p2p_with_groups(
+            Some(peer_id),
+            remote_zone.as_deref(),
+            &remote_p2p_groups,
+        ) && !policy.is_refused_by_remote(
+            remote_zone.as_deref(),
+            self.route.get_peer_no_border_p2p(peer_id),
+        )
     }
 
     /// `true` when `peer_id` advertises that it refuses border dials and we are one.
@@ -6406,6 +6421,113 @@ rules:
         );
         assert!(core_with_route.can_auto_p2p_with_peer(cn_peer_id, Some("cn-b")));
         assert!(core_with_route.can_auto_p2p_with_peer(border_peer_id, Some("ix-hk")));
+
+        core.clear_resources().await;
+        core_with_route.clear_resources().await;
+    }
+
+    #[tokio::test]
+    async fn ospf_p2p_groups_propagate_and_gate_auto_p2p() {
+        use crate::peers::path::zone::ZonePolicy;
+        use crate::peers::route::peer_ospf_route::new_updated_self_route_peer_info;
+        use crate::proto::peer_rpc::RoutePeerInfo;
+        use prost::Message as _;
+
+        let runtime = portable_runtime_config("p2p-groups-net");
+        let core = build_portable_for_test(runtime).unwrap();
+        core.set_zone_policy(
+            ZonePolicy::new(Some("cn"), ["cn"], false).with_p2p_groups(["Home-Office", "lab"]),
+        );
+
+        // 1. Local RoutePeerInfo advertises normalized `p2p_groups` on field 105
+        //    and survives protobuf wire round-trip.
+        let self_info =
+            new_updated_self_route_peer_info(core.my_peer_id(), 1, core.context.as_ref(), None);
+        assert_eq!(
+            self_info.p2p_groups,
+            vec!["home-office".to_owned(), "lab".to_owned()]
+        );
+        let decoded = RoutePeerInfo::decode(self_info.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(
+            decoded.p2p_groups,
+            vec!["home-office".to_owned(), "lab".to_owned()]
+        );
+
+        // 2. Wire a Route exposing remote `node_zone` and `p2p_groups`.
+        struct GroupRoute {
+            zones: std::collections::HashMap<PeerId, String>,
+            groups: std::collections::HashMap<PeerId, Vec<String>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Route for GroupRoute {
+            async fn open(
+                &self,
+                _interface: crate::peers::route::RouteInterfaceBox,
+            ) -> Result<u8, ()> {
+                Ok(0)
+            }
+            async fn close(&self) {}
+            async fn get_next_hop(&self, _peer_id: PeerId) -> Option<PeerId> {
+                None
+            }
+            async fn list_routes(&self) -> Vec<crate::proto::core_peer::peer::Route> {
+                Vec::new()
+            }
+            async fn list_proxy_cidrs(&self) -> std::collections::BTreeSet<cidr::Ipv4Cidr> {
+                Default::default()
+            }
+            async fn list_proxy_cidrs_v6(&self) -> std::collections::BTreeSet<cidr::Ipv6Cidr> {
+                Default::default()
+            }
+            async fn get_peer_info(&self, _peer_id: PeerId) -> Option<RoutePeerInfo> {
+                None
+            }
+            async fn get_peer_info_last_update_time(&self) -> quanta::Instant {
+                quanta::Instant::now()
+            }
+            fn get_peer_groups(&self, _peer_id: PeerId) -> Arc<Vec<String>> {
+                Arc::new(Vec::new())
+            }
+            fn get_peer_node_zone(&self, peer_id: PeerId) -> Option<String> {
+                self.zones.get(&peer_id).cloned()
+            }
+            fn get_peer_p2p_groups(&self, peer_id: PeerId) -> Vec<String> {
+                self.groups.get(&peer_id).cloned().unwrap_or_default()
+            }
+        }
+
+        let same_group_same_zone = 2001;
+        let same_group_blocked_zone = 2002;
+        let disjoint_group_same_zone = 2003;
+        let ungrouped_same_zone = 2004;
+
+        let route = Arc::new(GroupRoute {
+            zones: std::collections::HashMap::from([
+                (same_group_same_zone, "cn".to_owned()),
+                (same_group_blocked_zone, "us".to_owned()),
+                (disjoint_group_same_zone, "cn".to_owned()),
+                (ungrouped_same_zone, "cn".to_owned()),
+            ]),
+            groups: std::collections::HashMap::from([
+                (same_group_same_zone, vec!["lab".to_owned()]),
+                (same_group_blocked_zone, vec!["lab".to_owned()]),
+                (disjoint_group_same_zone, vec!["other".to_owned()]),
+                (ungrouped_same_zone, Vec::new()),
+            ]),
+        });
+
+        let mut core_with_route =
+            build_portable_for_test(portable_runtime_config("p2p-groups-net-2")).unwrap();
+        core_with_route.route = route;
+        core_with_route.set_zone_policy(
+            ZonePolicy::new(Some("cn"), ["cn"], false).with_p2p_groups(["home-office", "lab"]),
+        );
+
+        assert!(core_with_route.can_auto_p2p_with_peer(same_group_same_zone, None));
+        assert!(!core_with_route.can_auto_p2p_with_peer(same_group_blocked_zone, None));
+        assert!(!core_with_route.can_auto_p2p_with_peer(disjoint_group_same_zone, None));
+        assert!(!core_with_route.can_auto_p2p_with_peer(ungrouped_same_zone, None));
 
         core.clear_resources().await;
         core_with_route.clear_resources().await;

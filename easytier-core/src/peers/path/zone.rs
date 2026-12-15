@@ -18,6 +18,8 @@ pub const ENV_ZONE_FAIL_CLOSED: &str = "ET_ZONE_FAIL_CLOSED";
 /// Environment variable (default `true`) permitting direct auto-P2P to border/ix gateways.
 /// Set to `false` on edge nodes to force multi-hop traffic through same-zone relays.
 pub const ENV_ALLOW_BORDER_P2P: &str = "ET_ALLOW_BORDER_P2P";
+/// Environment variable configuring comma-separated P2P affinity groups (e.g. `home-office,lab`).
+pub const ENV_P2P_GROUPS: &str = "ET_P2P_GROUPS";
 
 /// Policy controlling cross-zone auto-P2P and auto-direct-connect eligibility.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -32,6 +34,10 @@ pub struct ZonePolicy {
     pub allow_border_gateways: bool,
     /// Specific peer IDs explicitly designated as border gateways allowed for auto-P2P.
     pub explicit_border_peers: HashSet<PeerId>,
+    /// Optional scoped P2P affinity groups (normalized lowercase, deduplicated).
+    /// When either local or remote has non-empty `p2p_groups`, auto-P2P requires
+    /// at least one common group in addition to `node_zone` eligibility.
+    pub p2p_groups: Vec<String>,
 }
 
 impl ZonePolicy {
@@ -53,6 +59,7 @@ impl ZonePolicy {
             fail_closed,
             allow_border_gateways: true,
             explicit_border_peers: HashSet::new(),
+            p2p_groups: Vec::new(),
         }
     }
 
@@ -60,7 +67,15 @@ impl ZonePolicy {
     /// - `ET_NODE_ZONE`
     /// - `ET_P2P_ALLOWED_ZONES` (comma-separated)
     /// - `ET_ZONE_FAIL_CLOSED` (`1`, `true`, `yes`, `on`)
+    /// - `ET_ALLOW_BORDER_P2P` (`1`, `true`, `yes`, `on`; default `true`)
+    /// - `ET_P2P_GROUPS` (comma-separated)
     pub fn from_env() -> Self {
+        Self::from_env_with_p2p_groups::<&str>(&[])
+    }
+
+    /// Loads `ZonePolicy` from environment variables, falling back to
+    /// `config_p2p_groups` when `ET_P2P_GROUPS` is not set in the environment.
+    pub fn from_env_with_p2p_groups<S: AsRef<str>>(config_p2p_groups: &[S]) -> Self {
         let zone = std::env::var(ENV_NODE_ZONE)
             .ok()
             .and_then(|v| normalize_zone(&v));
@@ -76,6 +91,8 @@ impl ZonePolicy {
             .ok()
             .map(|v| parse_bool_env(&v))
             .unwrap_or(false);
+        let p2p_groups = p2p_groups_from_env()
+            .unwrap_or_else(|| normalize_p2p_groups(config_p2p_groups));
         Self {
             zone,
             p2p_allowed_zones,
@@ -84,12 +101,23 @@ impl ZonePolicy {
                 .map(|v| parse_bool_env(&v))
                 .unwrap_or(true),
             explicit_border_peers: HashSet::new(),
+            p2p_groups,
         }
     }
 
     /// Adds an explicitly permitted border gateway peer ID.
     pub fn with_border_peer(mut self, peer_id: PeerId) -> Self {
         self.explicit_border_peers.insert(peer_id);
+        self
+    }
+
+    /// Sets normalized scoped P2P affinity groups on this policy.
+    pub fn with_p2p_groups<I, S>(mut self, groups: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.p2p_groups = normalize_p2p_groups(groups);
         self
     }
 
@@ -101,6 +129,11 @@ impl ZonePolicy {
     /// Returns the normalized local node zone if configured.
     pub fn local_zone(&self) -> Option<&str> {
         self.zone.as_deref()
+    }
+
+    /// Returns the normalized local P2P affinity groups.
+    pub fn local_p2p_groups(&self) -> Vec<String> {
+        normalize_p2p_groups(&self.p2p_groups)
     }
 
     /// Returns `true` if `zone` represents a border gateway zone (`border`, `border-*`, `ix`, `ix-*`).
@@ -171,6 +204,38 @@ impl ZonePolicy {
             .iter()
             .any(|allowed| allowed == "*" || allowed == &remote_norm)
     }
+
+    /// Evaluates whether scoped P2P affinity groups permit auto-P2P with a remote peer.
+    ///
+    /// Rules:
+    /// - Both local and remote `p2p_groups` empty -> allow (unchanged default behavior).
+    /// - Either local or remote `p2p_groups` non-empty -> allow ONLY if they share
+    ///   at least one normalized group (fail-closed otherwise).
+    pub fn p2p_groups_allow<S: AsRef<str>>(&self, remote_p2p_groups: &[S]) -> bool {
+        let local = normalize_p2p_groups(&self.p2p_groups);
+        let remote = normalize_p2p_groups(remote_p2p_groups);
+        if local.is_empty() && remote.is_empty() {
+            return true;
+        }
+        if local.is_empty() || remote.is_empty() {
+            return false;
+        }
+        let remote_set: HashSet<&str> = remote.iter().map(String::as_str).collect();
+        local.iter().any(|g| remote_set.contains(g.as_str()))
+    }
+
+    /// Unified auto-P2P gate combining scoped `p2p_groups` affinity and `node_zone` policy.
+    ///
+    /// Both `p2p_groups_allow(remote_p2p_groups)` AND `can_auto_p2p(peer_id, remote_zone)`
+    /// must allow the peer.
+    pub fn can_auto_p2p_with_groups<S: AsRef<str>>(
+        &self,
+        peer_id: Option<PeerId>,
+        remote_zone: Option<&str>,
+        remote_p2p_groups: &[S],
+    ) -> bool {
+        self.p2p_groups_allow(remote_p2p_groups) && self.can_auto_p2p(peer_id, remote_zone)
+    }
 }
 
 /// Normalizes a zone label by trimming whitespace and lowercasing.
@@ -181,6 +246,48 @@ pub fn normalize_zone(raw: &str) -> Option<String> {
     } else {
         Some(trimmed)
     }
+}
+
+/// Normalizes a single P2P affinity group label by trimming whitespace and lowercasing.
+pub fn normalize_p2p_group(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+/// Normalizes a list of P2P affinity group labels: trims whitespace, lowercases,
+/// ignores empty entries, and deduplicates while preserving first-seen order.
+pub fn normalize_p2p_groups<I, S>(groups: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in groups {
+        if let Some(norm) = normalize_p2p_group(raw.as_ref())
+            && seen.insert(norm.clone())
+        {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+/// Parses a comma-separated `ET_P2P_GROUPS` value into normalized group labels.
+pub fn parse_p2p_groups_env_value(val: &str) -> Vec<String> {
+    normalize_p2p_groups(val.split(','))
+}
+
+/// Reads `ET_P2P_GROUPS` from the environment if set.
+/// Returns `Some(groups)` when set (even if empty), or `None` when unset.
+pub fn p2p_groups_from_env() -> Option<Vec<String>> {
+    std::env::var(ENV_P2P_GROUPS)
+        .ok()
+        .map(|v| parse_p2p_groups_env_value(&v))
 }
 
 /// Extracts an optional zone tag embedded in a peer hostname, if present.
@@ -414,4 +521,70 @@ mod tests {
         assert!(jp_cost < 5 + 15 + 40 + 3);
         assert!(hk_cost < 5 + 20 + 40 + 3);
     }
+
+    #[test]
+    fn p2p_groups_normalization_trims_lowercases_dedups_and_drops_empty() {
+        assert_eq!(
+            normalize_p2p_groups([" Home-Office ", "LAB", "", "   ", "home-office", "lab"]),
+            vec!["home-office".to_owned(), "lab".to_owned()]
+        );
+        assert_eq!(
+            parse_p2p_groups_env_value(" Home-Office, , LAB , home-office "),
+            vec!["home-office".to_owned(), "lab".to_owned()]
+        );
+    }
+
+    #[test]
+    fn p2p_groups_gate_semantics_and_zone_orthogonality() {
+        let empty: [&str; 0] = [];
+
+        // 1. Both empty -> allowed (100% backward compatible).
+        let ungrouped = ZonePolicy::default();
+        assert!(ungrouped.p2p_groups_allow(&empty));
+        assert!(ungrouped.can_auto_p2p_with_groups(None, None, &empty));
+
+        // 2. One side set, other empty -> blocked (fail-closed, stays on relay).
+        let local_only = ZonePolicy::default().with_p2p_groups(["home-office"]);
+        assert!(!local_only.p2p_groups_allow(&empty));
+        assert!(!local_only.can_auto_p2p_with_groups(None, None, &empty));
+        assert!(!ungrouped.p2p_groups_allow(&["home-office"]));
+        assert!(!ungrouped.can_auto_p2p_with_groups(None, None, &["home-office"]));
+
+        // 3. Disjoint groups -> blocked.
+        assert!(!local_only.p2p_groups_allow(&["lab"]));
+        assert!(!local_only.can_auto_p2p_with_groups(None, None, &["lab"]));
+
+        // 4. Overlapping groups -> allowed (case/whitespace normalized, subject to node_zone).
+        let multi = ZonePolicy::new(Some("cn"), Vec::<&str>::new(), true)
+            .with_p2p_groups(["home-office", "lab"]);
+        assert!(multi.p2p_groups_allow(&[" LAB "]));
+        assert!(multi.can_auto_p2p_with_groups(None, Some("cn"), &["lab"]));
+
+        // 5. Overlapping p2p_groups across blocked node_zone (cn vs us) -> still blocked by node_zone!
+        assert!(!multi.can_auto_p2p_with_groups(None, Some("us"), &["lab"]));
+        assert!(!multi.can_auto_p2p_with_groups(None, Some("us"), &["home-office", "lab"]));
+    }
+
+    #[test]
+    fn env_p2p_groups_overrides_config_fallback() {
+        let _guard = P2P_GROUPS_ENV_LOCK.lock().unwrap();
+        // SAFETY: serialized via P2P_GROUPS_ENV_LOCK.
+        unsafe {
+            std::env::remove_var(ENV_P2P_GROUPS);
+            let from_cfg = ZonePolicy::from_env_with_p2p_groups(&["Home-Office".to_owned()]);
+            assert_eq!(from_cfg.local_p2p_groups(), vec!["home-office".to_owned()]);
+
+            std::env::set_var(ENV_P2P_GROUPS, "home-office, lab , LAB");
+            let from_env = ZonePolicy::from_env_with_p2p_groups(&["ignored".to_owned()]);
+            assert_eq!(
+                from_env.local_p2p_groups(),
+                vec!["home-office".to_owned(), "lab".to_owned()]
+            );
+
+            std::env::remove_var(ENV_P2P_GROUPS);
+        }
+    }
 }
+
+#[cfg(test)]
+pub(crate) static P2P_GROUPS_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

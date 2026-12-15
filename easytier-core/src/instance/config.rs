@@ -279,6 +279,7 @@ impl CoreInstanceConfig {
                     MAX_DIRECT_CONNS_PER_PEER_IN_FOREIGN_NETWORK,
                 hmac_secret_digest: false,
                 security: config.security().unwrap_or_default(),
+                p2p_groups: config.get_p2p_groups(),
             });
         let peer = PortablePeerManagerConfig {
             snapshot: peer_snapshot,
