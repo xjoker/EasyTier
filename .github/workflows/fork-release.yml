@@ -134,6 +134,9 @@ jobs:
               cargo zigbuild --locked "${build[@]}"
               ;;
             *)
+              if [[ "$TARGET" == "x86_64-unknown-linux-musl" || "$TARGET" == "aarch64-unknown-linux-musl" ]]; then
+                build+=(--features jemalloc)
+              fi
               cargo build --locked "${build[@]}"
               if [[ "$RUNNER_OS" == Windows ]]; then
                 export PATH="$PWD/easytier/third_party/x86_64:$PATH"
