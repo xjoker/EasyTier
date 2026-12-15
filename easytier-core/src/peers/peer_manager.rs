@@ -189,6 +189,14 @@ pub(crate) fn get_next_hop_policy(is_latency_first: bool) -> NextHopPolicy {
     }
 }
 
+#[inline]
+pub(crate) fn should_clear_latency_first_on_forward(forward_counter: u8) -> bool {
+    // Origin starts at forward_counter = 1 and hard TTL drops at > 7.
+    // Preserve latency_first through 6-hop paths (forward_counter <= 5),
+    // leaving 2 hops of LeastHop fallback (6, 7) to break transient loops.
+    forward_counter > 5
+}
+
 fn random_peer_id() -> PeerId {
     loop {
         let peer_id = rand::random();
@@ -2973,6 +2981,10 @@ impl PeerOutboundPacketRouter {
             .compress_tx_bytes_after
             .add(msg.buf_len() as u64);
 
+        msg.mut_peer_manager_header()
+            .unwrap()
+            .set_latency_first(packet_policy.latency_first);
+
         let msg_len = msg.buf_len() as u64;
         let result = send_msg_internal(
             self.peers.as_ref(),
@@ -3619,7 +3631,8 @@ impl PeerPacketRouter {
                 return;
             }
 
-            if hdr.forward_counter > 2 && hdr.is_latency_first() {
+            if should_clear_latency_first_on_forward(hdr.forward_counter) && hdr.is_latency_first()
+            {
                 tracing::trace!(?hdr, "set_latency_first false because too many hop");
                 hdr.set_latency_first(false);
             }
@@ -3639,6 +3652,8 @@ impl PeerPacketRouter {
                 if packet_type == PacketType::Data as u8
                     || packet_type == PacketType::KcpSrc as u8
                     || packet_type == PacketType::KcpDst as u8
+                    || packet_type == PacketType::QuicSrc as u8
+                    || packet_type == PacketType::QuicDst as u8
                 {
                     let _ = try_compress_and_encrypt(
                         self.compress_algo,
@@ -4801,6 +4816,92 @@ mod tests {
             assert_eq!(received.payload(), bytes);
         }
         core.clear_resources().await;
+    }
+
+    #[tokio::test]
+    async fn send_msg_for_proxy_sets_latency_first_flag_for_kcp_and_quic_packets() {
+        struct CaptureProxyPackets(mpsc::UnboundedSender<ZCPacket>);
+
+        #[async_trait::async_trait]
+        impl PeerPacketFilter for CaptureProxyPackets {
+            async fn try_process_packet_from_peer(
+                &self,
+                packet: ZCPacket,
+            ) -> PeerPacketFilterResult {
+                let packet_type = packet.peer_manager_header().unwrap().packet_type;
+                if [
+                    PacketType::Data,
+                    PacketType::KcpSrc,
+                    PacketType::KcpDst,
+                    PacketType::QuicSrc,
+                    PacketType::QuicDst,
+                ]
+                .iter()
+                .any(|kind| *kind as u8 == packet_type)
+                {
+                    self.0.send(packet).unwrap();
+                    PeerPacketFilterResult::Consumed
+                } else {
+                    PeerPacketFilterResult::Pass(packet)
+                }
+            }
+        }
+
+        for latency_first in [true, false] {
+            let mut runtime = portable_runtime_config("proxy-latency-first");
+            runtime.core.peer_policy.latency_first = latency_first;
+            let config = PortablePeerManagerConfig::new(runtime);
+            let core = build_portable_config_for_test(config).unwrap();
+            core.run().await.unwrap();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            core.add_packet_process_pipeline(Box::new(CaptureProxyPackets(tx)))
+                .await;
+
+            for packet_type in [
+                PacketType::Data,
+                PacketType::KcpSrc,
+                PacketType::KcpDst,
+                PacketType::QuicSrc,
+                PacketType::QuicDst,
+            ] {
+                let mut packet = ZCPacket::new_with_payload(b"proxy-payload");
+                packet.fill_peer_manager_hdr(
+                    core.my_peer_id(),
+                    core.my_peer_id(),
+                    packet_type as u8,
+                );
+                packet.mut_peer_manager_header().unwrap().set_no_proxy(true);
+                core.send_msg_for_proxy(packet, core.my_peer_id())
+                    .await
+                    .unwrap();
+                let received = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    received.peer_manager_header().unwrap().is_latency_first(),
+                    latency_first,
+                    "packet_type={packet_type:?} latency_first={latency_first}"
+                );
+            }
+            core.clear_resources().await;
+        }
+    }
+
+    #[test]
+    fn multihop_forward_latency_first_threshold_supports_3_4_5_hop_and_escapes_loops() {
+        // Origin sends with forward_counter = 1.
+        // 2-hop relay sees 1, 3-hop second relay sees 2, 4-hop third relay sees 3,
+        // 5-hop fourth relay sees 4, 6-hop fifth relay sees 5.
+        for counter in 1..=5u8 {
+            assert!(
+                !should_clear_latency_first_on_forward(counter),
+                "forward_counter={counter} should preserve latency_first"
+            );
+        }
+        // Fallback to LeastHop at hops 6 and 7 before hard TTL drop at > 7.
+        assert!(should_clear_latency_first_on_forward(6));
+        assert!(should_clear_latency_first_on_forward(7));
     }
 
     fn set_packet_destination(packet: &mut [u8], destination: IpAddr) {
