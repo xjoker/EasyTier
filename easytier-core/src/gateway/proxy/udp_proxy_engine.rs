@@ -2,7 +2,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU16, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -61,12 +61,13 @@ pub struct UdpNatEntry {
     real_dst_ip: Ipv4Addr,
     mapped_dst_ip: Ipv4Addr,
     virtual_ipv4: Ipv4Addr,
-    last_active_time: parking_lot::Mutex<Instant>,
+    last_active_secs: AtomicU32,
     stopped: AtomicBool,
     denied: bool,
 }
 
 impl UdpNatEntry {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         src_peer_id: PeerId,
         my_peer_id: PeerId,
@@ -74,6 +75,7 @@ impl UdpNatEntry {
         real_dst_ip: Ipv4Addr,
         mapped_dst_ip: Ipv4Addr,
         virtual_ipv4: Ipv4Addr,
+        now_secs: u32,
         denied: bool,
     ) -> Self {
         Self {
@@ -84,7 +86,7 @@ impl UdpNatEntry {
             real_dst_ip,
             mapped_dst_ip,
             virtual_ipv4,
-            last_active_time: parking_lot::Mutex::new(Instant::now()),
+            last_active_secs: AtomicU32::new(now_secs),
             stopped: AtomicBool::new(false),
             denied,
         }
@@ -106,12 +108,16 @@ impl UdpNatEntry {
         self.stopped.load(Ordering::Relaxed)
     }
 
-    fn mark_active(&self) {
-        *self.last_active_time.lock() = Instant::now();
+    fn last_active_secs(&self) -> u32 {
+        self.last_active_secs.load(Ordering::Relaxed)
     }
 
-    fn is_active(&self, ttl: Duration) -> bool {
-        self.last_active_time.lock().elapsed() < ttl && !self.is_stopped()
+    fn mark_active(&self, now_secs: u32) {
+        self.last_active_secs.store(now_secs, Ordering::Relaxed);
+    }
+
+    fn is_active(&self, now_secs: u32, ttl_secs: u32) -> bool {
+        now_secs.saturating_sub(self.last_active_secs()) < ttl_secs && !self.is_stopped()
     }
 }
 
@@ -134,6 +140,7 @@ pub enum UdpProxyAction {
 }
 
 pub const DEFAULT_MAX_UDP_NAT_ENTRIES: usize = 8192;
+const UDP_NAT_EVICTION_SAMPLE_SIZE: usize = 8;
 
 #[derive(Debug)]
 pub struct UdpProxyEngine {
@@ -143,6 +150,7 @@ pub struct UdpProxyEngine {
     ip_reassembler: IpReassembler,
     entry_ttl: Duration,
     max_entries: usize,
+    epoch: Instant,
     next_ip_id: AtomicU16,
 }
 
@@ -163,19 +171,32 @@ impl UdpProxyEngine {
             ip_reassembler: IpReassembler::new(fragment_timeout),
             entry_ttl: Duration::from_secs(180),
             max_entries: max_entries.max(1),
+            epoch: Instant::now(),
             next_ip_id: AtomicU16::new(1),
         }
     }
 
+    fn now_secs(&self) -> u32 {
+        self.epoch.elapsed().as_secs().min(u32::MAX as u64) as u32
+    }
+
+    pub fn contains_entry(&self, entry_id: UdpNatEntryId) -> bool {
+        self.nat_ids.contains_key(&entry_id)
+    }
+
+    fn sample_oldest_entry(&self) -> Option<(UdpNatKey, UdpNatEntryId)> {
+        self.nat_table
+            .iter()
+            .take(UDP_NAT_EVICTION_SAMPLE_SIZE)
+            .min_by_key(|entry| entry.value().last_active_secs())
+            .map(|entry| (*entry.key(), entry.value().id()))
+    }
+
     fn evict_oldest_if_full(&self, runtime: &impl UdpProxyRuntime) {
         while self.nat_table.len() >= self.max_entries {
-            // Find the least recently active entry without holding any DashMap entry lock.
-            let oldest = self
-                .nat_table
-                .iter()
-                .min_by_key(|entry| *entry.value().last_active_time.lock())
-                .map(|entry| (*entry.key(), entry.value().id()));
-            let Some((oldest_key, oldest_id)) = oldest else {
+            // O(1) sampled eviction across up to UDP_NAT_EVICTION_SAMPLE_SIZE entries
+            // without holding any DashMap shard lock across removal.
+            let Some((oldest_key, oldest_id)) = self.sample_oldest_entry() else {
                 break;
             };
             if let Some((_, evicted)) = self.nat_table.remove(&oldest_key) {
@@ -186,9 +207,18 @@ impl UdpProxyEngine {
                     ?oldest_key,
                     entry_id = ?oldest_id,
                     max_entries = self.max_entries,
-                    "udp nat table full; evicted oldest entry"
+                    "udp nat table full; evicted sampled oldest entry"
                 );
             }
+        }
+    }
+
+    #[cfg(test)]
+    fn set_last_active_secs_for_test(&self, entry_id: UdpNatEntryId, secs: u32) {
+        if let Some(key) = self.nat_ids.get(&entry_id).map(|k| *k.value())
+            && let Some(entry) = self.nat_table.get(&key)
+        {
+            entry.last_active_secs.store(secs, Ordering::Relaxed);
         }
     }
 
@@ -197,9 +227,11 @@ impl UdpProxyEngine {
     }
 
     pub fn remove_expired_entries(&self) -> Vec<UdpNatEntryId> {
+        let now_secs = self.now_secs();
+        let ttl_secs = self.entry_ttl.as_secs().min(u32::MAX as u64) as u32;
         let mut removed = Vec::new();
         self.nat_table.retain(|_, entry| {
-            if entry.is_active(self.entry_ttl) {
+            if entry.is_active(now_secs, ttl_secs) {
                 true
             } else {
                 tracing::info!(?entry, "udp nat table entry removed");
@@ -314,6 +346,7 @@ impl UdpProxyEngine {
             SocketAddr::new(origin_dst_ip.into(), udp_packet.dst_port()),
         );
         let deny_dst = SocketAddr::new(real_dst_ip.into(), udp_packet.dst_port());
+        let now_secs = self.now_secs();
         let nat_entry = if let Some(existing) = self.nat_table.get(&nat_key) {
             existing.clone()
         } else {
@@ -329,6 +362,7 @@ impl UdpProxyEngine {
                         real_dst_ip,
                         origin_dst_ip,
                         virtual_ipv4,
+                        now_secs,
                         denied,
                     ));
                     self.nat_ids.insert(nat_entry.id(), nat_key);
@@ -346,7 +380,7 @@ impl UdpProxyEngine {
             return UdpProxyAction::Drop;
         }
 
-        nat_entry.mark_active();
+        nat_entry.mark_active(now_secs);
         UdpProxyAction::ForwardToSocket {
             entry_id: nat_entry.id(),
             dst: dst_socket,
@@ -367,7 +401,7 @@ impl UdpProxyEngine {
         let Some(entry) = self.nat_table.get(&key).map(|entry| entry.clone()) else {
             return Ok(Vec::new());
         };
-        entry.mark_active();
+        entry.mark_active(self.now_secs());
 
         let SocketAddr::V4(mut src_v4) = src_socket else {
             return Ok(Vec::new());
@@ -726,14 +760,14 @@ mod tests {
         };
 
         let mut inserted_ids = Vec::new();
-        for port in 40000..40003u16 {
+        for (idx, port) in (40000..40003u16).enumerate() {
             let UdpProxyAction::ForwardToSocket { entry_id, .. } =
                 engine.handle_peer_packet(&make_pkt(port), ctx, &runtime)
             else {
                 panic!("expected ForwardToSocket");
             };
+            engine.set_last_active_secs_for_test(entry_id, (idx as u32 + 1) * 10);
             inserted_ids.push(entry_id);
-            std::thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(engine.entry_ids().len(), max_entries);
         assert!(runtime.closed.lock().is_empty());
@@ -745,7 +779,7 @@ mod tests {
             panic!("expected ForwardToSocket");
         };
         assert_eq!(entry_id, inserted_ids[0]);
-        std::thread::sleep(Duration::from_millis(2));
+        engine.set_last_active_secs_for_test(inserted_ids[0], 40);
 
         // Insert a 4th distinct flow; capacity must stay capped at 3 and entry 1 evicted.
         let UdpProxyAction::ForwardToSocket { entry_id: fourth_id, .. } =
@@ -768,5 +802,23 @@ mod tests {
         }
         assert_eq!(engine.entry_ids().len(), max_entries);
         assert_eq!(runtime.closed.lock().len(), 17);
+
+        // Verify O(1) sampled eviction under a larger table (> UDP_NAT_EVICTION_SAMPLE_SIZE).
+        let large_max = 64;
+        let large_engine = UdpProxyEngine::with_max_entries(
+            Arc::new(ProxyCidrTable::new()),
+            Duration::from_secs(60),
+            large_max,
+        );
+        let large_runtime = RecordingRuntime {
+            closed: parking_lot::Mutex::new(Vec::new()),
+        };
+        for port in 50000..50200u16 {
+            let action = large_engine.handle_peer_packet(&make_pkt(port), ctx, &large_runtime);
+            assert!(matches!(action, UdpProxyAction::ForwardToSocket { .. }));
+            assert!(large_engine.entry_ids().len() <= large_max);
+        }
+        assert_eq!(large_engine.entry_ids().len(), large_max);
+        assert_eq!(large_runtime.closed.lock().len(), 200 - large_max);
     }
 }

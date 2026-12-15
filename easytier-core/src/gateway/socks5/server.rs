@@ -600,7 +600,29 @@ impl<T: AsyncRead + AsyncWrite + Unpin, A: Authentication, C: AsyncTcpConnector>
 
         debug!("Wrote success");
 
-        association.transfer().await?;
+        let mut control_buf = [0u8; 64];
+        let control_closed = async {
+            loop {
+                match self.inner.read(&mut control_buf).await {
+                    Ok(0) => {
+                        debug!("SOCKS5 UDP associate TCP control connection closed (EOF)");
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        debug!(?err, "SOCKS5 UDP associate TCP control connection errored");
+                        break;
+                    }
+                }
+            }
+        };
+
+        tokio::select! {
+            result = association.transfer() => {
+                result?;
+            }
+            _ = control_closed => {}
+        }
 
         Ok(())
     }
@@ -1076,5 +1098,105 @@ mod tests {
 
         let finished = task.await.unwrap();
         assert_eq!(finished - dropped, RESPONSE_DROPPED_LIMIT);
+    }
+
+    #[tokio::test]
+    async fn udp_associate_tears_down_promptly_on_tcp_control_eof() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::sync::Notify;
+
+        struct MockUdpAssoc {
+            dropped: Arc<AtomicBool>,
+            started: Arc<Notify>,
+        }
+
+        impl Drop for MockUdpAssoc {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl Socks5UdpAssociation for MockUdpAssoc {
+            fn local_addr(&self) -> io::Result<SocketAddr> {
+                Ok("127.0.0.1:41234".parse().unwrap())
+            }
+
+            async fn transfer(self: Box<Self>) -> Result<()> {
+                self.started.notify_one();
+                std::future::pending::<()>().await;
+                Ok(())
+            }
+        }
+
+        struct MockRuntime {
+            dropped: Arc<AtomicBool>,
+            started: Arc<Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl Socks5ServerRuntime for MockRuntime {
+            async fn resolve_dns(&self, target_addr: TargetAddr) -> Result<TargetAddr> {
+                Ok(target_addr)
+            }
+
+            async fn bind_udp_association(&self) -> Result<Box<dyn Socks5UdpAssociation>> {
+                Ok(Box::new(MockUdpAssoc {
+                    dropped: self.dropped.clone(),
+                    started: self.started.clone(),
+                }))
+            }
+        }
+
+        struct NoopTcpConnector;
+
+        #[async_trait::async_trait]
+        impl AsyncTcpConnector for NoopTcpConnector {
+            type S = DuplexStream;
+
+            async fn tcp_connect(&self, _addr: SocketAddr, _timeout_s: u64) -> Result<Self::S> {
+                Err(SocksError::Other(anyhow::anyhow!("unused")))
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(Notify::new());
+        let (mut client, server_stream) = tokio::io::duplex(256);
+
+        let mut config = Config::<DenyAuthentication>::default();
+        config.allow_udp = true;
+        config.set_skip_auth(true);
+
+        let mut socket = Socks5Socket::new(
+            server_stream,
+            Arc::new(config),
+            NoopTcpConnector,
+            Arc::new(MockRuntime {
+                dropped: dropped.clone(),
+                started: started.clone(),
+            }),
+        );
+        socket.reply_ip = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+        let server_task = tokio::spawn(async move { socket.execute_command_udp_assoc().await });
+
+        // Read the 10-byte IPv4 SOCKS5 reply header before closing the TCP control connection.
+        let mut reply = [0u8; 10];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[0], consts::SOCKS5_VERSION);
+        assert_eq!(reply[1], consts::SOCKS5_REPLY_SUCCEEDED);
+
+        started.notified().await;
+        assert!(!dropped.load(Ordering::Acquire));
+
+        // Close the TCP control stream (EOF) -> UDP association must tear down promptly.
+        drop(client);
+
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("UDP association did not tear down on TCP control EOF")
+            .unwrap()
+            .unwrap();
+        assert!(dropped.load(Ordering::Acquire));
     }
 }

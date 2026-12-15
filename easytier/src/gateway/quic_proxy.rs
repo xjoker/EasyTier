@@ -27,7 +27,7 @@ use std::task::Poll;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, Join, join};
 use tokio::select;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio::task::{JoinHandle, JoinSet};
@@ -487,6 +487,9 @@ impl QuicPacketSender {
     }
 }
 
+const MAX_CONCURRENT_QUIC_ACCEPT_HANDSHAKES: usize = 64;
+const QUIC_ACCEPT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
 struct QuicStreamReceiver {
     endpoint: Endpoint,
     tasks: JoinSet<()>,
@@ -496,6 +499,7 @@ struct QuicStreamReceiver {
 
 impl QuicStreamReceiver {
     async fn run(mut self) {
+        let handshake_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_QUIC_ACCEPT_HANDSHAKES));
         loop {
             select! {
                 biased;
@@ -503,33 +507,52 @@ impl QuicStreamReceiver {
                 _ = self.cancel.cancelled() => break,
 
                 Some(incoming) = self.endpoint.accept() => {
+                    while self.tasks.try_join_next().is_some() {}
+
                     let addr = incoming.remote_address();
-                    let connection = match incoming.accept() {
-                        Ok(connection) => connection,
+                    let Ok(handshake_permit) = handshake_permits.clone().try_acquire_owned() else {
+                        warn!(
+                            ?addr,
+                            max_handshakes = MAX_CONCURRENT_QUIC_ACCEPT_HANDSHAKES,
+                            "too many concurrent quic accept handshakes; refusing incoming connection"
+                        );
+                        incoming.refuse();
+                        continue;
+                    };
+
+                    let connecting = match incoming.accept() {
+                        Ok(connecting) => connecting,
                         Err(e) => {
                             error!("failed to accept quic connection from {:?}: {:?}", addr, e);
                             continue;
                         }
                     };
 
-                    let addr = connection.remote_address();
-                    let connection = select! {
-                        biased;
-                        _ = self.cancel.cancelled() => break,
-                        result = connection => {
-                            match result {
-                                Ok(connection) => connection,
-                                Err(e) => {
-                                    error!("failed to accept quic connection from {:?}: {:?}", addr, e);
-                                    continue;
-                                }
-                            }
-                        }
-                    };
-
                     let destination_ingress = self.destination_ingress.clone();
                     let cancel = self.cancel.clone();
                     self.tasks.spawn(async move {
+                        let connection = select! {
+                            biased;
+                            _ = cancel.cancelled() => return,
+                            result = timeout(QUIC_ACCEPT_HANDSHAKE_TIMEOUT, connecting) => {
+                                match result {
+                                    Ok(Ok(connection)) => connection,
+                                    Ok(Err(e)) => {
+                                        error!("failed to accept quic connection from {:?}: {:?}", addr, e);
+                                        return;
+                                    }
+                                    Err(_) => {
+                                        warn!(
+                                            "quic connection handshake from {:?} timed out after {:?}",
+                                            addr, QUIC_ACCEPT_HANDSHAKE_TIMEOUT
+                                        );
+                                        return;
+                                    }
+                                }
+                            }
+                        };
+                        drop(handshake_permit);
+
                         let mut tasks = JoinSet::new();
                         loop {
                             select! {

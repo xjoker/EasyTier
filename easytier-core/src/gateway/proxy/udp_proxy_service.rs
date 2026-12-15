@@ -154,6 +154,10 @@ impl<R: UdpProxyRuntime + 'static> UdpProxyService<R> {
             tracing::error!(?err, ?entry_id, "udp proxy runtime send failed");
             self.engine.remove_entry(entry_id);
             self.runtime.close_udp_socket(entry_id);
+        } else if !self.engine.contains_entry(entry_id) {
+            // The background reaper or eviction removed this NAT entry while
+            // send_udp_to_socket was in flight; close the orphaned socket promptly.
+            self.runtime.close_udp_socket(entry_id);
         }
 
         None

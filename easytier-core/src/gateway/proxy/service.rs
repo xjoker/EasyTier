@@ -59,21 +59,13 @@ fn smoltcp_proxy_inet() -> Ipv4Inet {
 
 /// Resolves whether user-space smoltcp should be used for proxy TCP termination.
 ///
-/// Automatically enables smoltcp when KCP or QUIC proxy is active (and the
-/// `proxy-smoltcp-stack` feature is compiled in) so Linux hosts with strict
-/// `nftables`/1Panel input rules never drop the `.0` kernel loopback SYN.
+/// Honors `config.services.proxy.force_smoltcp`, which is computed from
+/// `host.smoltcp_available && (flags.use_smoltcp || flags.no_tun || host.requires_smoltcp)`.
+/// Explicit `use_smoltcp = false` is always preserved even when KCP or QUIC
+/// proxy is enabled; API-level auto-enabling for unset `use_smoltcp` happens
+/// in `config::api_input`.
 pub(crate) fn effective_smoltcp_enabled(config: &CoreInstanceRuntimeConfig) -> bool {
-    if config.services.proxy.force_smoltcp {
-        return true;
-    }
-    #[cfg(feature = "proxy-smoltcp-stack")]
-    {
-        let flags = &config.peer.flags;
-        if flags.enable_kcp_proxy || flags.enable_quic_proxy {
-            return true;
-        }
-    }
-    false
+    config.services.proxy.force_smoltcp
 }
 
 fn runtime_snapshot(
@@ -548,23 +540,25 @@ mod tests {
     }
 
     #[test]
-    fn effective_smoltcp_auto_enables_for_kcp_and_quic_proxy() {
+    fn effective_smoltcp_respects_force_smoltcp_and_explicit_disable() {
         let base = test_config();
         assert!(!effective_smoltcp_enabled(&base));
 
-        let mut kcp = test_config();
-        Arc::make_mut(&mut kcp.peer).flags.enable_kcp_proxy = true;
-        assert_eq!(
-            effective_smoltcp_enabled(&kcp),
-            cfg!(feature = "proxy-smoltcp-stack")
-        );
+        // Explicit use_smoltcp = false (or host.smoltcp_available = false)
+        // yields force_smoltcp = false and must NOT be overridden by KCP/QUIC.
+        let mut kcp_disabled = test_config();
+        Arc::make_mut(&mut kcp_disabled.peer).flags.enable_kcp_proxy = true;
+        Arc::make_mut(&mut kcp_disabled.peer).flags.use_smoltcp = false;
+        kcp_disabled.services.proxy.force_smoltcp = false;
+        assert!(!effective_smoltcp_enabled(&kcp_disabled));
 
-        let mut quic = test_config();
-        Arc::make_mut(&mut quic.peer).flags.enable_quic_proxy = true;
-        assert_eq!(
-            effective_smoltcp_enabled(&quic),
-            cfg!(feature = "proxy-smoltcp-stack")
-        );
+        let mut quic_disabled = test_config();
+        Arc::make_mut(&mut quic_disabled.peer)
+            .flags
+            .enable_quic_proxy = true;
+        Arc::make_mut(&mut quic_disabled.peer).flags.use_smoltcp = false;
+        quic_disabled.services.proxy.force_smoltcp = false;
+        assert!(!effective_smoltcp_enabled(&quic_disabled));
 
         let mut forced = test_config();
         forced.services.proxy.force_smoltcp = true;

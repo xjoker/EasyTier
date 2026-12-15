@@ -32,7 +32,7 @@ use super::traits::{
     TcpProxyStream,
 };
 #[cfg(feature = "proxy-smoltcp-stack")]
-use crate::gateway::smoltcp::{SmolTcpStack, output_dst_ip};
+use crate::gateway::smoltcp::{SmolTcpStack, output_dst_ip, smoltcp_tcp_buf_size};
 
 fn spawn_tcp_proxy_task(
     lifecycle: &AtomicU64,
@@ -50,6 +50,30 @@ fn spawn_tcp_proxy_task(
 
 const TCP_PROXY_ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 const MAX_CONCURRENT_TCP_PROXY_SESSIONS: usize = 4096;
+#[cfg(target_pointer_width = "32")]
+const MAX_SMOLTCP_SESSIONS: usize = 128;
+#[cfg(not(target_pointer_width = "32"))]
+const MAX_SMOLTCP_SESSIONS: usize = 256;
+#[cfg(target_pointer_width = "32")]
+const SMOLTCP_SESSION_MEMORY_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+#[cfg(not(target_pointer_width = "32"))]
+const SMOLTCP_SESSION_MEMORY_BUDGET_BYTES: usize = 128 * 1024 * 1024;
+
+fn smoltcp_session_cap_for_buf_size(tcp_buf_size: usize) -> usize {
+    let per_session_bytes = tcp_buf_size.saturating_mul(2).max(1);
+    (SMOLTCP_SESSION_MEMORY_BUDGET_BYTES / per_session_bytes).clamp(1, MAX_SMOLTCP_SESSIONS)
+}
+
+fn effective_smoltcp_session_cap() -> usize {
+    #[cfg(feature = "proxy-smoltcp-stack")]
+    {
+        smoltcp_session_cap_for_buf_size(smoltcp_tcp_buf_size())
+    }
+    #[cfg(not(feature = "proxy-smoltcp-stack"))]
+    {
+        MAX_SMOLTCP_SESSIONS
+    }
+}
 
 pub struct TcpProxyService<
     R: TcpProxyRuntime + 'static,
@@ -69,6 +93,8 @@ pub struct TcpProxyService<
     #[cfg(feature = "proxy-smoltcp-stack")]
     smoltcp_stack: Mutex<Option<Arc<SmolTcpStack>>>,
     session_permits: Arc<Semaphore>,
+    smoltcp_session_permits: Arc<Semaphore>,
+    max_smoltcp_sessions: usize,
     tasks: Mutex<JoinSet<()>>,
     lifecycle: AtomicU64,
 }
@@ -85,6 +111,7 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
         socket_context: SocketContext,
     ) -> Arc<Self> {
         let mode = connector.proxy_mode();
+        let max_smoltcp_sessions = effective_smoltcp_session_cap();
         Arc::new(Self {
             peer_manager,
             runtime,
@@ -99,6 +126,8 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
             #[cfg(feature = "proxy-smoltcp-stack")]
             smoltcp_stack: Mutex::new(None),
             session_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_TCP_PROXY_SESSIONS)),
+            smoltcp_session_permits: Arc::new(Semaphore::new(max_smoltcp_sessions)),
+            max_smoltcp_sessions,
             tasks: Mutex::new(JoinSet::new()),
             lifecycle: AtomicU64::new(0),
         })
@@ -391,10 +420,16 @@ impl<R: TcpProxyRuntime + 'static, F: VirtualTcpListenerFactory, C: TcpProxyDest
             entry.real_dst()
         );
 
-        let Ok(session_permit) = self.session_permits.clone().try_acquire_owned() else {
+        let (permits, max_sessions) = if snapshot.smoltcp_enabled {
+            (&self.smoltcp_session_permits, self.max_smoltcp_sessions)
+        } else {
+            (&self.session_permits, MAX_CONCURRENT_TCP_PROXY_SESSIONS)
+        };
+        let Ok(session_permit) = permits.clone().try_acquire_owned() else {
             tracing::warn!(
                 ?socket_addr,
-                max_sessions = MAX_CONCURRENT_TCP_PROXY_SESSIONS,
+                max_sessions,
+                smoltcp = snapshot.smoltcp_enabled,
                 "tcp proxy max concurrent sessions reached; rejecting connection"
             );
             entry.set_state(TcpNatEntryState::Closed);
@@ -704,5 +739,26 @@ mod tests {
         let mut current = std::mem::take(&mut *tasks.lock());
         current.shutdown().await;
         assert!(current_dropped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn smoltcp_session_cap_respects_memory_budget_and_arch_ceiling() {
+        #[cfg(target_pointer_width = "32")]
+        let default_buf = 128 * 1024;
+        #[cfg(not(target_pointer_width = "32"))]
+        let default_buf = 256 * 1024;
+
+        let default_cap = smoltcp_session_cap_for_buf_size(default_buf);
+        assert_eq!(default_cap, MAX_SMOLTCP_SESSIONS);
+        assert!(default_cap * (default_buf * 2) <= SMOLTCP_SESSION_MEMORY_BUDGET_BYTES);
+
+        // Larger per-socket buffer scales down max concurrent sessions to stay within budget.
+        let large_buf = 2 * 1024 * 1024;
+        let large_cap = smoltcp_session_cap_for_buf_size(large_buf);
+        assert!(large_cap < MAX_SMOLTCP_SESSIONS);
+        assert!(large_cap * (large_buf * 2) <= SMOLTCP_SESSION_MEMORY_BUDGET_BYTES);
+
+        // Smaller per-socket buffer never exceeds MAX_SMOLTCP_SESSIONS.
+        assert_eq!(smoltcp_session_cap_for_buf_size(16 * 1024), MAX_SMOLTCP_SESSIONS);
     }
 }

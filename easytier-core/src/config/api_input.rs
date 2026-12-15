@@ -1537,6 +1537,12 @@ disableP2p = false
         let off_cfg = kcp_explicit_off.gen_config().unwrap();
         assert!(!off_cfg.get_flags().use_smoltcp);
 
+        let mut quic_explicit_off = standalone_config();
+        quic_explicit_off.enable_quic_proxy = Some(true);
+        quic_explicit_off.use_smoltcp = Some(false);
+        let quic_off_cfg = quic_explicit_off.gen_config().unwrap();
+        assert!(!quic_off_cfg.get_flags().use_smoltcp);
+
         let mut plain = standalone_config();
         plain.enable_kcp_proxy = Some(false);
         plain.enable_quic_proxy = Some(false);

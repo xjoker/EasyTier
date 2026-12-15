@@ -25,7 +25,8 @@ use super::{
     udp_proxy_engine::UdpNatEntryId,
 };
 
-const UDP_PROXY_RECEIVE_BUFFER_SIZE: usize = 64 * 1024;
+const UDP_PROXY_INITIAL_RECEIVE_BUFFER_SIZE: usize = 2048;
+const UDP_PROXY_MAX_RECEIVE_BUFFER_SIZE: usize = 64 * 1024;
 
 struct UdpSocketNatEntry<S>
 where
@@ -184,6 +185,8 @@ where
     fn start_receive_task(
         self: &Arc<Self>,
         entry_id: UdpNatEntryId,
+        entries: Arc<DashMap<UdpNatEntryId, Arc<UdpSocketEntrySlot<S>>>>,
+        slot: Weak<UdpSocketEntrySlot<S>>,
         response_sink: Weak<dyn UdpProxyResponseSink>,
         receive_timeout: Duration,
     ) {
@@ -193,8 +196,8 @@ where
 
         let socket = self.socket.clone();
         let task = AbortOnDropHandle::new(tokio::spawn(async move {
+            let mut buffer = vec![0u8; UDP_PROXY_INITIAL_RECEIVE_BUFFER_SIZE];
             loop {
-                let mut buffer = vec![0; UDP_PROXY_RECEIVE_BUFFER_SIZE];
                 let (length, source) =
                     match time::timeout(receive_timeout, socket.recv_from(&mut buffer)).await {
                         Ok(Ok(received)) => received,
@@ -218,6 +221,20 @@ where
                         Bytes::copy_from_slice(&buffer[..length]),
                     )
                     .await;
+
+                if length == buffer.len() && buffer.len() < UDP_PROXY_MAX_RECEIVE_BUFFER_SIZE {
+                    let next_len = (buffer.len() * 2).min(UDP_PROXY_MAX_RECEIVE_BUFFER_SIZE);
+                    buffer.resize(next_len, 0);
+                }
+            }
+
+            if let Some(slot) = slot.upgrade() {
+                slot.closed.store(true, Ordering::Release);
+                remove_entry_slot(&entries, entry_id, &slot);
+                if let Some(entry) = slot.state.lock().unwrap().entry.take() {
+                    entry.closed.store(true, Ordering::Release);
+                }
+                slot.changed.notify_waiters();
             }
         }));
 
@@ -325,7 +342,13 @@ where
                     "UDP proxy socket entry was closed while being created"
                 )));
             }
-            candidate.start_receive_task(entry_id, response_sink, self.receive_timeout);
+            candidate.start_receive_task(
+                entry_id,
+                self.entries.clone(),
+                Arc::downgrade(&slot),
+                response_sink,
+                self.receive_timeout,
+            );
             state.entry = Some(candidate.clone());
         }
         slot.changed.notify_waiters();
@@ -643,5 +666,40 @@ mod tests {
             .unwrap();
         assert_eq!(factory.bind_calls.load(AtomicOrdering::Acquire), 2);
         assert_eq!(factory.socket.sent.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn receive_timeout_removes_slot_without_leaking_zombie_entry() {
+        let factory = Arc::new(RecordingFactory::default());
+        let runtime = Arc::new(UdpSocketProxyRuntime::new(
+            factory.clone(),
+            Arc::new(TestPolicy),
+            UdpBindOptions::proxy_nat(),
+            Duration::from_millis(25),
+        ));
+        let sink: Arc<dyn UdpProxyResponseSink> = Arc::new(NoopResponseSink);
+        let entry_id = UdpNatEntryId::new();
+        let destination = SocketAddr::from((Ipv4Addr::LOCALHOST, 53));
+
+        runtime
+            .send_udp_to_socket(
+                entry_id,
+                destination,
+                Bytes::from_static(b"ping"),
+                Arc::downgrade(&sink),
+            )
+            .await
+            .unwrap();
+        assert_eq!(runtime.entries.len(), 1);
+
+        // Wait for the receive task to time out and self-clean its slot.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while !runtime.entries.is_empty() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            runtime.entries.is_empty(),
+            "timed-out UDP NAT receive task must remove its entry slot"
+        );
     }
 }

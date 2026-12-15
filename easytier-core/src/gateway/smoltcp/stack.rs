@@ -9,7 +9,10 @@ use crate::packet::ZCPacket;
 use super::tokio_smoltcp::{BufferSize, Net, NetConfig, TcpListener, channel_device};
 use crate::gateway::proxy::traits::TcpProxyStream;
 
-const DEFAULT_SMOLTCP_TCP_BUF_SIZE: usize = 1024 * 1024 * 2;
+#[cfg(target_pointer_width = "32")]
+pub(crate) const DEFAULT_SMOLTCP_TCP_BUF_SIZE: usize = 1024 * 128;
+#[cfg(not(target_pointer_width = "32"))]
+pub(crate) const DEFAULT_SMOLTCP_TCP_BUF_SIZE: usize = 1024 * 256;
 const MIN_SMOLTCP_TCP_BUF_SIZE: usize = 1024 * 16;
 const MAX_SMOLTCP_TCP_BUF_SIZE: usize = 1024 * 1024 * 16;
 
