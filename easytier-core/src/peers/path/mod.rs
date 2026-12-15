@@ -44,6 +44,10 @@ const UDP_QOS_PERSIST_TTL_SECS: u64 = 86_400;
 const UDP_QOS_CLEAR_CLEAN_LOAD_SAMPLES: u32 = 3;
 const UDP_QOS_LOSS_THRESHOLD: f64 = 0.20;
 const UDP_QOS_SEVERE_SINGLE_LOSS: f64 = 0.50;
+/// Short TTL fallback for cached `evaluate_link` / `evaluate_conn` results so
+/// time-based sliding-window expiry and cooldown transitions stay accurate even
+/// without an intervening mutation.
+const EVAL_CACHE_TTL: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug)]
 struct LinkUdpQosCooldown {
@@ -375,6 +379,13 @@ pub struct PathQualityRegistry {
     dampers: DashMap<(PeerId, PeerId), AdvertDamper>,
     /// Link-level sticky UDP QoS cooldown shared across reconnected/re-punched UDP PeerConnIds.
     udp_qos_cooldowns: DashMap<(PeerId, PeerId), LinkUdpQosCooldown>,
+    /// Cached `evaluate_link` results invalidated on every link/conn mutation, with a
+    /// short `EVAL_CACHE_TTL` fallback to avoid per-packet `Vec` allocations and sorting.
+    cached_link_evals: DashMap<(PeerId, PeerId), (Instant, PathEvaluation)>,
+    /// Cached `evaluate_conn` results invalidated on every conn mutation, with `EVAL_CACHE_TTL`.
+    cached_conn_evals: DashMap<PeerConnId, (Instant, PathEvaluation)>,
+    /// Monotonic mutation counter used to prevent stale concurrent cache fills.
+    eval_cache_gen: AtomicU64,
     /// Optional persistence file (only enabled on `global()` or explicit `load_cooldowns_from`).
     persist_path: Option<std::path::PathBuf>,
     version: AtomicU64,
@@ -493,6 +504,19 @@ impl PathQualityRegistry {
         self.version.load(Ordering::Acquire)
     }
 
+    fn invalidate_link_cache(&self, link: (PeerId, PeerId)) {
+        self.eval_cache_gen.fetch_add(1, Ordering::Release);
+        self.cached_link_evals.remove(&link);
+    }
+
+    fn invalidate_conn_cache(&self, conn_id: PeerConnId, link: Option<(PeerId, PeerId)>) {
+        self.eval_cache_gen.fetch_add(1, Ordering::Release);
+        self.cached_conn_evals.remove(&conn_id);
+        if let Some(link) = link {
+            self.cached_link_evals.remove(&link);
+        }
+    }
+
     /// Feeds the link's best evaluation to its advertisement damper; bumps the version
     /// only when the advertised cost changes. Must be called without holding a
     /// `by_conn`/`by_link` entry guard.
@@ -549,10 +573,15 @@ impl PathQualityRegistry {
     /// Registers or updates transport metadata for a connection ID.
     pub fn register_conn(&self, conn_id: PeerConnId, transport: TransportKind) {
         let now = Instant::now();
+        let mut link = None;
         self.by_conn
             .entry(conn_id)
-            .and_modify(|entry| entry.transport = transport)
+            .and_modify(|entry| {
+                entry.transport = transport;
+                link = entry.link;
+            })
             .or_insert_with(|| TrackedPath::new(now, transport, None));
+        self.invalidate_conn_cache(conn_id, link);
     }
 
     /// Registers or updates a connection ID associated with a directed `(my_peer_id, peer_id)` link.
@@ -568,9 +597,11 @@ impl PathQualityRegistry {
         let inherited = (transport == TransportKind::Udp)
             .then(|| self.udp_qos_cooldowns.get(&link).map(|v| *v))
             .flatten();
+        let mut prev_link = None;
         self.by_conn
             .entry(conn_id)
             .and_modify(|entry| {
+                prev_link = entry.link;
                 entry.transport = transport;
                 entry.link = Some(link);
                 if let Some(cd) = inherited {
@@ -585,6 +616,10 @@ impl PathQualityRegistry {
                 tracked
             });
         self.attach_conn_to_link(conn_id, link);
+        self.invalidate_conn_cache(conn_id, Some(link));
+        if let Some(prev) = prev_link.filter(|p| *p != link) {
+            self.invalidate_link_cache(prev);
+        }
     }
 
     /// Records an untrusted listener relay cost hint (`?cost=<ms>`) for a tracked connection.
@@ -602,6 +637,7 @@ impl PathQualityRegistry {
             entry.listener_cost_hint_ms = sanitized;
             entry.link
         };
+        self.invalidate_conn_cache(conn_id, link);
         self.readvertise(link, Instant::now());
     }
 
@@ -616,24 +652,32 @@ impl PathQualityRegistry {
     /// Associates a remote IP with a tracked connection; if the remote IP changed for
     /// a UDP link (e.g. mobile/PPPoE reconnect), invalidates any stale UDP QoS cooldown.
     pub fn record_conn_remote_ip(&self, conn_id: PeerConnId, ip: std::net::IpAddr) {
-        let Some(mut entry) = self.by_conn.get_mut(&conn_id) else {
-            return;
-        };
-        let prev_ip = entry.remote_ip.replace(ip);
-        let link = entry.link;
-        let is_udp = entry.transport == TransportKind::Udp;
-        if is_udp {
-            let link_ip_changed = link.is_some_and(|l| {
-                self.udp_qos_cooldowns
-                    .get(&l)
-                    .is_some_and(|cd| cd.remote_ip.is_some_and(|old| old != ip))
-            });
-            if prev_ip.is_some_and(|old| old != ip) || link_ip_changed {
-                entry.clear_udp_qos_cooldown();
-                if let Some(l) = link {
-                    self.udp_qos_cooldowns.remove(&l);
+        let invalidated_link = {
+            let Some(mut entry) = self.by_conn.get_mut(&conn_id) else {
+                return;
+            };
+            let prev_ip = entry.remote_ip.replace(ip);
+            let link = entry.link;
+            let is_udp = entry.transport == TransportKind::Udp;
+            let mut cleared = false;
+            if is_udp {
+                let link_ip_changed = link.is_some_and(|l| {
+                    self.udp_qos_cooldowns
+                        .get(&l)
+                        .is_some_and(|cd| cd.remote_ip.is_some_and(|old| old != ip))
+                });
+                if prev_ip.is_some_and(|old| old != ip) || link_ip_changed {
+                    entry.clear_udp_qos_cooldown();
+                    if let Some(l) = link {
+                        self.udp_qos_cooldowns.remove(&l);
+                    }
+                    cleared = true;
                 }
             }
+            cleared.then_some(link)
+        };
+        if let Some(link) = invalidated_link {
+            self.invalidate_conn_cache(conn_id, link);
         }
     }
 
@@ -655,6 +699,7 @@ impl PathQualityRegistry {
                     self.udp_qos_cooldowns.retain(|_, cd| now < cd.until);
                 }
             }
+            self.invalidate_conn_cache(*conn_id, removed.link);
             self.version.fetch_add(1, Ordering::Release);
         }
     }
@@ -726,6 +771,7 @@ impl PathQualityRegistry {
         let eval = entry.summary(now);
         let link = entry.link;
         drop(entry);
+        self.invalidate_conn_cache(conn_id, link);
         self.readvertise(link, now);
         eval
     }
@@ -762,6 +808,7 @@ impl PathQualityRegistry {
         let eval = entry.summary(now);
         let link = entry.link;
         drop(entry);
+        self.invalidate_conn_cache(conn_id, link);
         self.readvertise(link, now);
         eval
     }
@@ -788,6 +835,7 @@ impl PathQualityRegistry {
         let eval = entry.summary(now);
         let link = entry.link;
         drop(entry);
+        self.invalidate_conn_cache(conn_id, link);
         self.readvertise(link, now);
         eval
     }
@@ -810,6 +858,7 @@ impl PathQualityRegistry {
         let eval = entry.summary(now);
         let link = entry.link;
         drop(entry);
+        self.invalidate_conn_cache(conn_id, link);
         self.readvertise(link, now);
         eval
     }
@@ -821,14 +870,18 @@ impl PathQualityRegistry {
         now: Instant,
         sample: TransportSample,
     ) -> TransportReading {
-        let Some(mut entry) = self.by_conn.get_mut(&conn_id) else {
-            return TransportReading::default();
+        let (reading, link) = {
+            let Some(mut entry) = self.by_conn.get_mut(&conn_id) else {
+                return TransportReading::default();
+            };
+            let reading = entry.transport_delta.update(now, sample);
+            entry.transport_loss = reading.loss_rate;
+            if let Some(capacity) = reading.capacity {
+                entry.tracker.record_capacity(now, capacity);
+            }
+            (reading, entry.link)
         };
-        let reading = entry.transport_delta.update(now, sample);
-        entry.transport_loss = reading.loss_rate;
-        if let Some(capacity) = reading.capacity {
-            entry.tracker.record_capacity(now, capacity);
-        }
+        self.invalidate_conn_cache(conn_id, link);
         reading
     }
 
@@ -840,6 +893,7 @@ impl PathQualityRegistry {
         entry.tracker.record_capacity(now, sample);
         let link = entry.link;
         drop(entry);
+        self.invalidate_conn_cache(conn_id, link);
         self.readvertise(link, now);
     }
 
@@ -850,9 +904,14 @@ impl PathQualityRegistry {
     }
 
     pub(crate) fn record_outbound_data_rate(&self, conn_id: PeerConnId, now: Instant, bps: f64) {
-        if let Some(mut path) = self.by_conn.get_mut(&conn_id) {
+        let link = {
+            let Some(mut path) = self.by_conn.get_mut(&conn_id) else {
+                return;
+            };
             path.outbound_data_rate = Some((now, bps));
-        }
+            path.link
+        };
+        self.invalidate_conn_cache(conn_id, link);
     }
 
     /// A sibling connection carrying data makes this connection an alternative.
@@ -881,8 +940,24 @@ impl PathQualityRegistry {
 
     /// Returns the latest evaluation for a specific connection ID, if tracked.
     pub fn evaluate_conn(&self, conn_id: PeerConnId) -> Option<PathEvaluation> {
-        let now = Instant::now();
-        self.by_conn.get(&conn_id).map(|e| e.summary(now))
+        self.evaluate_conn_cached(conn_id, Instant::now())
+    }
+
+    fn evaluate_conn_cached(&self, conn_id: PeerConnId, now: Instant) -> Option<PathEvaluation> {
+        if let Some(cached) = self.cached_conn_evals.get(&conn_id) {
+            let (cached_at, eval) = *cached;
+            if now >= cached_at && now.saturating_duration_since(cached_at) < EVAL_CACHE_TTL {
+                return Some(eval);
+            }
+        }
+        let gen_before = self.eval_cache_gen.load(Ordering::Acquire);
+        let eval = self.by_conn.get(&conn_id).map(|e| e.summary(now));
+        if let Some(eval) = eval {
+            if self.eval_cache_gen.load(Ordering::Acquire) == gen_before {
+                self.cached_conn_evals.insert(conn_id, (now, eval));
+            }
+        }
+        eval
     }
 
     /// Records a `Pong` sample for a directed `(my_peer_id, peer_id)` link.
@@ -918,6 +993,9 @@ impl PathQualityRegistry {
         let eval = entry.summary(now);
         let link = entry.link;
         drop(entry);
+        if let Some(link) = link {
+            self.invalidate_link_cache(link);
+        }
         self.readvertise(link, now);
         eval
     }
@@ -941,6 +1019,9 @@ impl PathQualityRegistry {
         let eval = entry.summary(now);
         let link = entry.link;
         drop(entry);
+        if let Some(link) = link {
+            self.invalidate_link_cache(link);
+        }
         self.readvertise(link, now);
         eval
     }
@@ -966,6 +1047,9 @@ impl PathQualityRegistry {
         let eval = entry.summary(now);
         let link = entry.link;
         drop(entry);
+        if let Some(link) = link {
+            self.invalidate_link_cache(link);
+        }
         self.readvertise(link, now);
         eval
     }
@@ -974,8 +1058,30 @@ impl PathQualityRegistry {
     /// aggregating all per-`PeerConnId` entries registered for that link (falling back
     /// to `by_link` if no connection-scoped entries exist).
     pub fn evaluate_link(&self, src: PeerId, dst: PeerId) -> Option<PathEvaluation> {
-        self.evaluate_link_at(src, dst, Instant::now())
-            .map(|(eval, _)| eval)
+        self.evaluate_link_cached(src, dst, Instant::now())
+    }
+
+    fn evaluate_link_cached(
+        &self,
+        src: PeerId,
+        dst: PeerId,
+        now: Instant,
+    ) -> Option<PathEvaluation> {
+        let key = (src, dst);
+        if let Some(cached) = self.cached_link_evals.get(&key) {
+            let (cached_at, eval) = *cached;
+            if now >= cached_at && now.saturating_duration_since(cached_at) < EVAL_CACHE_TTL {
+                return Some(eval);
+            }
+        }
+        let gen_before = self.eval_cache_gen.load(Ordering::Acquire);
+        let eval = self.evaluate_link_at(src, dst, now).map(|(eval, _)| eval);
+        if let Some(eval) = eval {
+            if self.eval_cache_gen.load(Ordering::Acquire) == gen_before {
+                self.cached_link_evals.insert(key, (now, eval));
+            }
+        }
+        eval
     }
 
     fn evaluate_link_at(
@@ -987,6 +1093,7 @@ impl PathQualityRegistry {
         let conn_ids: Vec<PeerConnId> = self
             .link_conns
             .get(&(src, dst))
+            .filter(|set| !set.is_empty())
             .map(|set| set.iter().copied().collect())
             .unwrap_or_default();
 
@@ -1030,13 +1137,16 @@ impl PathQualityRegistry {
 
     /// Removes a directed link entry (primarily for tests / teardown).
     pub fn remove_link(&self, src: PeerId, dst: PeerId) {
+        self.eval_cache_gen.fetch_add(1, Ordering::Release);
         if let Some((_, conn_ids)) = self.link_conns.remove(&(src, dst)) {
             for cid in conn_ids {
                 self.by_conn.remove(&cid);
+                self.cached_conn_evals.remove(&cid);
             }
         }
         self.by_link.remove(&(src, dst));
         self.dampers.remove(&(src, dst));
+        self.cached_link_evals.remove(&(src, dst));
         self.version.fetch_add(1, Ordering::Release);
     }
 }
@@ -1664,5 +1774,121 @@ mod tests {
             adv_hinted >= adv_plain + 50,
             "expected ?cost=50 listener to increase advertised OSPF link cost by at least 50: plain={adv_plain}, hinted={adv_hinted}"
         );
+    }
+
+    #[test]
+    fn evaluate_link_and_conn_cache_hits_ttl_expiry_and_invalidates_on_mutations() {
+        let reg = PathQualityRegistry::default();
+        let src: PeerId = 7001;
+        let dst: PeerId = 7002;
+        let conn_fast = PeerConnId::new_v4();
+        let conn_slow = PeerConnId::new_v4();
+        let t0 = Instant::now();
+
+        // Unknown link returns None and does not populate the cache.
+        assert!(reg.evaluate_link_cached(src, dst, t0).is_none());
+        assert!(!reg.cached_link_evals.contains_key(&(src, dst)));
+
+        reg.record_conn_pong(
+            conn_fast,
+            src,
+            dst,
+            TransportKind::Udp,
+            t0,
+            10_000,
+            10,
+            1_000,
+            1_000,
+            None,
+        );
+        reg.record_conn_pong(
+            conn_slow,
+            src,
+            dst,
+            TransportKind::Tcp,
+            t0,
+            60_000,
+            10,
+            1_000,
+            1_000,
+            None,
+        );
+
+        // First evaluation populates both caches.
+        let link_eval_1 = reg.evaluate_link_cached(src, dst, t0).unwrap();
+        let conn_eval_1 = reg.evaluate_conn_cached(conn_fast, t0).unwrap();
+        assert_eq!(link_eval_1.transport, TransportKind::Udp);
+        assert_eq!(reg.cached_link_evals.get(&(src, dst)).unwrap().0, t0);
+        assert_eq!(reg.cached_conn_evals.get(&conn_fast).unwrap().0, t0);
+
+        // Within TTL (100ms < 250ms): cache hit keeps original cached_at timestamp and value.
+        let t_hit = t0 + Duration::from_millis(100);
+        let link_eval_hit = reg.evaluate_link_cached(src, dst, t_hit).unwrap();
+        let conn_eval_hit = reg.evaluate_conn_cached(conn_fast, t_hit).unwrap();
+        assert_eq!(reg.cached_link_evals.get(&(src, dst)).unwrap().0, t0);
+        assert_eq!(reg.cached_conn_evals.get(&conn_fast).unwrap().0, t0);
+        assert_eq!(
+            link_eval_hit.cost.as_selection_cost_us(),
+            link_eval_1.cost.as_selection_cost_us()
+        );
+        assert_eq!(
+            conn_eval_hit.cost.as_selection_cost_us(),
+            conn_eval_1.cost.as_selection_cost_us()
+        );
+
+        // At TTL expiry (250ms): recomputes and updates cached_at.
+        let t_expired = t0 + EVAL_CACHE_TTL;
+        let _ = reg.evaluate_link_cached(src, dst, t_expired).unwrap();
+        let _ = reg.evaluate_conn_cached(conn_fast, t_expired).unwrap();
+        assert_eq!(reg.cached_link_evals.get(&(src, dst)).unwrap().0, t_expired);
+        assert_eq!(reg.cached_conn_evals.get(&conn_fast).unwrap().0, t_expired);
+
+        // Listener cost hint invalidates immediately.
+        reg.record_conn_listener_cost_hint_ms(conn_fast, 200);
+        assert!(!reg.cached_link_evals.contains_key(&(src, dst)));
+        assert!(!reg.cached_conn_evals.contains_key(&conn_fast));
+        let link_after_hint = reg.evaluate_link_cached(src, dst, t_expired).unwrap();
+        // With +200ms penalty on conn_fast, conn_slow (60ms TCP) becomes the best link conn.
+        assert_eq!(link_after_hint.transport, TransportKind::Tcp);
+
+        // New ping sample invalidates immediately and reflects updated RTT.
+        reg.record_conn_pong(
+            conn_slow,
+            src,
+            dst,
+            TransportKind::Tcp,
+            t0 + Duration::from_secs(1),
+            120_000,
+            20,
+            2_000,
+            2_000,
+            None,
+        );
+        assert!(!reg.cached_link_evals.contains_key(&(src, dst)));
+        assert!(!reg.cached_conn_evals.contains_key(&conn_slow));
+        let link_after_pong = reg
+            .evaluate_link_cached(src, dst, t0 + Duration::from_secs(1))
+            .unwrap();
+        assert!(link_after_pong.cost.total > link_after_hint.cost.total);
+
+        // Removing conn_slow invalidates immediately and falls back to conn_fast.
+        reg.remove_conn(&conn_slow);
+        assert!(!reg.cached_link_evals.contains_key(&(src, dst)));
+        assert!(!reg.cached_conn_evals.contains_key(&conn_slow));
+        let link_after_remove_slow = reg
+            .evaluate_link_cached(src, dst, t0 + Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(link_after_remove_slow.transport, TransportKind::Udp);
+
+        // Removing the last conn invalidates immediately and returns None.
+        reg.remove_conn(&conn_fast);
+        assert!(!reg.cached_link_evals.contains_key(&(src, dst)));
+        assert!(!reg.cached_conn_evals.contains_key(&conn_fast));
+        assert!(reg
+            .evaluate_link_cached(src, dst, t0 + Duration::from_secs(1))
+            .is_none());
+        assert!(reg
+            .evaluate_conn_cached(conn_fast, t0 + Duration::from_secs(1))
+            .is_none());
     }
 }
