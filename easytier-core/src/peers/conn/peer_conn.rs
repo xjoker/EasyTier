@@ -444,10 +444,22 @@ impl PeerConnAbortHandle {
 }
 
 /// If ordinary (non-heartbeat) sends continuously hit `TunnelError::BufferFull`
-/// for longer than this duration with zero successful ordinary sends, treat the
-/// writer as wedged and close the connection so it recycles instead of silently
-/// blackholing traffic while heartbeats stay green.
-const BUFFER_FULL_WEDGE_TIMEOUT: Duration = Duration::from_secs(10);
+/// for longer than this per-connection jittered duration (`12..=20s`, derived
+/// from `conn_id`) with zero successful ordinary sends, treat the writer as
+/// wedged and close the connection so it recycles without thundering-herd
+/// synchronized reconnects across many peers.
+const BUFFER_FULL_WEDGE_TIMEOUT_MIN_SECS: u64 = 12;
+const BUFFER_FULL_WEDGE_TIMEOUT_MAX_SECS: u64 = 20;
+
+fn buffer_full_wedge_timeout_for_conn(conn_id: PeerConnId) -> Duration {
+    let bytes = conn_id.as_bytes();
+    let lo = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+    let hi = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+    let mix = lo ^ hi.rotate_left(17);
+    let span_ms = (BUFFER_FULL_WEDGE_TIMEOUT_MAX_SECS - BUFFER_FULL_WEDGE_TIMEOUT_MIN_SECS) * 1000;
+    let jitter_ms = mix % (span_ms + 1);
+    Duration::from_secs(BUFFER_FULL_WEDGE_TIMEOUT_MIN_SECS) + Duration::from_millis(jitter_ms)
+}
 
 pub struct PeerConn {
     conn_id: PeerConnId,
@@ -468,6 +480,7 @@ pub struct PeerConn {
     send_queue_full: Option<CounterHandle>,
     buffer_full_active: AtomicBool,
     buffer_full_since: parking_lot::Mutex<Option<crate::foundation::time::Instant>>,
+    buffer_full_wedge_timeout: Duration,
     recv: Mutex<Option<Pin<Box<dyn ZCPacketStream>>>>,
     tunnel_info: Option<TunnelInfo>,
 
@@ -594,6 +607,7 @@ impl PeerConn {
             send_queue_full: None,
             buffer_full_active: AtomicBool::new(false),
             buffer_full_since: parking_lot::Mutex::new(None),
+            buffer_full_wedge_timeout: buffer_full_wedge_timeout_for_conn(conn_id),
             recv: Mutex::new(Some(recv)),
             tunnel_info,
 
@@ -2230,10 +2244,16 @@ impl PeerConn {
                             throughput.rx_packets(),
                             throughput.rx_bytes(),
                         );
-                        if let Err(e) = sink.send(zc_packet).await {
-                            tracing::error!(?e, "peer conn send req error");
-                        } else {
-                            context.record_control_tx(&control_network_name, buf_len);
+                        match sink.try_send(zc_packet) {
+                            Ok(()) => {
+                                context.record_control_tx(&control_network_name, buf_len);
+                            }
+                            Err(TunnelError::BufferFull) => {
+                                tracing::debug!("peer conn pong dropped: send queue full");
+                            }
+                            Err(e) => {
+                                tracing::error!(?e, "peer conn send pong error");
+                            }
                         }
                     } else if peer_mgr_hdr.packet_type == PacketType::Pong as u8 {
                         context.record_control_rx(&control_network_name, buf_len);
@@ -2339,7 +2359,7 @@ impl PeerConn {
         let mut since = self.buffer_full_since.lock();
         let first = *since.get_or_insert(now);
         self.buffer_full_active.store(true, Ordering::Release);
-        now.saturating_duration_since(first) > BUFFER_FULL_WEDGE_TIMEOUT
+        now.saturating_duration_since(first) > self.buffer_full_wedge_timeout
     }
 
     fn clear_buffer_full_wedge(&self) {
@@ -2379,7 +2399,7 @@ impl PeerConn {
                         conn_id = ?self.conn_id,
                         my_peer_id = self.my_peer_id,
                         "peer_conn writer wedged with continuous BufferFull for > {:?}; closing connection",
-                        BUFFER_FULL_WEDGE_TIMEOUT
+                        self.buffer_full_wedge_timeout
                     );
                     self.close_event_notifier.notify_close();
                 }
@@ -3583,22 +3603,43 @@ require_pqc_over_proxy = false
             .unwrap();
         assert!(!conn.is_closed());
 
+        let wedge_timeout = conn.buffer_full_wedge_timeout;
+        assert!(
+            wedge_timeout >= Duration::from_secs(BUFFER_FULL_WEDGE_TIMEOUT_MIN_SECS)
+                && wedge_timeout <= Duration::from_secs(BUFFER_FULL_WEDGE_TIMEOUT_MAX_SECS),
+            "expected jittered wedge timeout in 12..=20s, got {:?}",
+            wedge_timeout
+        );
+
         // Drain 1 frame from the ring socket at t = 5s so MpscTunnel's 7s write
-        // timeout resets to t = 12s while the ordinary queue remains full (zero
-        // successful PeerConn::send_msg ordinary sends).
+        // timeout resets while the ordinary queue remains full (zero successful
+        // PeerConn::send_msg ordinary sends).
         assert!(remote_rx.next().await.is_some());
         tokio::time::sleep(Duration::from_millis(10)).await;
         while conn.sink.try_send(packet(PacketType::Data)).is_ok() {}
 
-        // t = 9s: still within the 10s grace window.
-        tokio::time::advance(Duration::from_secs(4)).await;
-        assert!(matches!(
-            conn.send_msg(packet(PacketType::Data)).now_or_never(),
-            Some(Err(Error::Tunnel(TunnelError::BufferFull)))
-        ));
-        assert!(!conn.is_closed());
+        // Advance to 1s before this connection's jittered wedge timeout: must remain open.
+        // Keep draining 1 frame every 5s so MpscTunnel's 7s write timeout does not fire first.
+        let mut elapsed = Duration::from_secs(5) + Duration::from_millis(10);
+        let pre_close_target = wedge_timeout - Duration::from_secs(1);
+        while elapsed < pre_close_target {
+            let step = (pre_close_target - elapsed).min(Duration::from_secs(5));
+            tokio::time::advance(step).await;
+            elapsed += step;
+            assert!(matches!(
+                conn.send_msg(packet(PacketType::Data)).now_or_never(),
+                Some(Err(Error::Tunnel(TunnelError::BufferFull)))
+            ));
+            assert!(!conn.is_closed());
+            if elapsed < pre_close_target {
+                assert!(remote_rx.next().await.is_some());
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                elapsed += Duration::from_millis(10);
+                while conn.sink.try_send(packet(PacketType::Data)).is_ok() {}
+            }
+        }
 
-        // t = 11s (> 10s continuous BufferFull with zero ordinary sends): must close!
+        // Advance past this connection's jittered wedge timeout: must close!
         tokio::time::advance(Duration::from_secs(2)).await;
         assert!(matches!(
             conn.send_msg(packet(PacketType::Data)).now_or_never(),
@@ -3606,7 +3647,8 @@ require_pqc_over_proxy = false
         ));
         assert!(
             conn.is_closed(),
-            "sustained >10s BufferFull wedge must trigger notify_close()"
+            "sustained >{:?} BufferFull wedge must trigger notify_close()",
+            wedge_timeout
         );
 
         // 2. A successful ordinary send resets the wedge timer so intermittent congestion
@@ -3671,6 +3713,29 @@ require_pqc_over_proxy = false
         assert!(
             !conn2.is_closed(),
             "successful ordinary send must have reset the BufferFull wedge timer"
+        );
+    }
+
+    #[test]
+    fn buffer_full_wedge_timeout_is_jittered_in_12_to_20s_range() {
+        let mut distinct = std::collections::HashSet::new();
+        for _ in 0..64 {
+            let id = PeerConnId::new_v4();
+            let t1 = buffer_full_wedge_timeout_for_conn(id);
+            let t2 = buffer_full_wedge_timeout_for_conn(id);
+            assert_eq!(t1, t2, "jitter must be deterministic per conn_id");
+            assert!(
+                t1 >= Duration::from_secs(BUFFER_FULL_WEDGE_TIMEOUT_MIN_SECS)
+                    && t1 <= Duration::from_secs(BUFFER_FULL_WEDGE_TIMEOUT_MAX_SECS),
+                "jittered timeout out of 12..=20s range: {:?}",
+                t1
+            );
+            distinct.insert(t1);
+        }
+        assert!(
+            distinct.len() > 16,
+            "expected diverse jitter spread across 64 conn_ids, got only {} distinct values",
+            distinct.len()
         );
     }
 }

@@ -20,7 +20,7 @@ use petgraph::{
     Directed,
     algo::dijkstra,
     graph::{Graph, NodeIndex},
-    visit::{EdgeRef, IntoNodeReferences, NodeFiltered},
+    visit::{EdgeRef, IntoNodeReferences},
 };
 use prefix_trie::PrefixMap;
 use prost::Message;
@@ -416,13 +416,26 @@ impl OspfRouteTable {
     ) {
         let mut new_map: HashMap<PeerId, Vec<(PeerId, u32)>> = HashMap::new();
         if graph.node_weight(start_node).is_some() {
-            let filtered = NodeFiltered::from_fn(graph, |n| n != start_node);
+            let self_avoid_relay = lookup.get_avoid_relay_data(my_peer_id);
+            let dist_from_self = dijkstra(graph, start_node, None, |e| {
+                let w = *e.weight();
+                if e.source() == start_node && self_avoid_relay {
+                    w.saturating_sub(AVOID_RELAY_COST)
+                } else {
+                    w
+                }
+            });
+
             for edge in graph.edges(start_node) {
                 let neighbor_idx = edge.target();
-                let direct_cost = *edge.weight();
+                let raw_direct_cost = if self_avoid_relay {
+                    (*edge.weight()).saturating_sub(AVOID_RELAY_COST)
+                } else {
+                    *edge.weight()
+                };
                 let neighbor_peer_id = *graph.node_weight(neighbor_idx).unwrap();
                 if neighbor_peer_id == my_peer_id
-                    || direct_cost >= AVOID_RELAY_COST
+                    || raw_direct_cost >= AVOID_RELAY_COST
                     || lookup.get_avoid_relay_data(neighbor_peer_id)
                 {
                     continue;
@@ -434,16 +447,28 @@ impl OspfRouteTable {
                     continue;
                 }
 
-                let dist_map = dijkstra(&filtered, neighbor_idx, None, |e| *e.weight());
-                for (dst_idx, neighbor_to_dst_cost) in dist_map {
+                // RFC 5286 Downstream LFA on the full graph: only admit `(neighbor, dst)`
+                // when `dist_from_neighbor[dst] < dist_from_self[dst]`. This guarantees
+                // strict metric decrease at every hop and eliminates `R1 -> R2 -> R1`
+                // hairpins/loops.
+                let dist_from_neighbor = dijkstra(graph, neighbor_idx, None, |e| *e.weight());
+                for (dst_idx, neighbor_to_dst_cost) in dist_from_neighbor {
                     if dst_idx == neighbor_idx
                         || dst_idx == start_node
                         || neighbor_to_dst_cost >= AVOID_RELAY_COST
                     {
                         continue;
                     }
+                    let Some(&self_to_dst_cost) = dist_from_self.get(&dst_idx) else {
+                        continue;
+                    };
+                    if self_to_dst_cost >= AVOID_RELAY_COST
+                        || neighbor_to_dst_cost >= self_to_dst_cost
+                    {
+                        continue;
+                    }
                     let dst_peer_id = *graph.node_weight(dst_idx).unwrap();
-                    let total_cost_ms = direct_cost
+                    let total_cost_ms = raw_direct_cost
                         .saturating_add(neighbor_to_dst_cost)
                         .min(u32::MAX as u64) as u32;
                     new_map
@@ -647,29 +672,37 @@ impl OspfRouteTable {
         let mut new_cidr_prefix_trie = PrefixMap::new();
         let mut new_cidr_v6_prefix_trie = PrefixMap::new();
 
+        // Snapshot reachable next-hops into a local map before iterating so no
+        // `next_hop_map` shard read-guard is ever held across lookups or writes
+        // to other maps (prevents same-shard recursive read-lock deadlock under
+        // writer-preferring `parking_lot::RwLock`, especially with 2-shard DashMap).
+        let min_version = version.max(self.next_hop_map_version.get());
+        let reachable_next_hops: HashMap<PeerId, OspfNextHopInfo> = self
+            .next_hop_map
+            .iter()
+            .filter_map(|item| {
+                let peer_id = *item.key();
+                let next_hop = *item.value();
+                if next_hop.version >= min_version
+                    && !self.suppressed_peer_ids.contains_key(&peer_id)
+                {
+                    Some((peer_id, next_hop))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
         // build peer_infos, ipv4_peer_id_map, cidr_peer_id_map
         // only set map for peers we can reach.
-        for item in self.next_hop_map.iter() {
-            if item.version < version {
-                // skip if the next hop entry is outdated. (peer is unreachable)
-                continue;
-            }
-
-            let peer_id = item.key();
-            if !self.peer_reachable(*peer_id) {
-                continue;
-            }
-
-            let Some(info) = lookup.peer_info(*peer_id).cloned() else {
+        for (&peer_id, new_next_hop) in &reachable_next_hops {
+            let Some(info) = lookup.peer_info(peer_id).cloned() else {
                 continue;
             };
 
-            self.peer_infos.insert(*peer_id, info.clone());
+            self.peer_infos.insert(peer_id, info.clone());
 
-            let peer_id_and_version = PeerIdVersion {
-                peer_id: *peer_id,
-                version,
-            };
+            let peer_id_and_version = PeerIdVersion { peer_id, version };
 
             let is_new_peer_better = |old_peer: &PeerIdVersion| -> bool {
                 if peer_id_and_version.version > old_peer.version {
@@ -678,13 +711,12 @@ impl OspfRouteTable {
                 if peer_id_and_version.peer_id == old_peer.peer_id {
                     return false;
                 }
-                let old_next_hop = self.get_next_hop(old_peer.peer_id);
-                let new_next_hop = item.value();
+                let old_next_hop = reachable_next_hops.get(&old_peer.peer_id);
                 Self::is_new_peer_better_for_policy(
                     &policy,
                     old_peer.peer_id,
-                    old_next_hop.as_ref(),
-                    *peer_id,
+                    old_next_hop,
+                    peer_id,
                     new_next_hop,
                 )
             };
@@ -732,7 +764,7 @@ impl OspfRouteTable {
                     continue;
                 };
 
-                if *peer_id != my_peer_id
+                if peer_id != my_peer_id
                     && local_proxy_cidrs
                         .iter()
                         .any(|local_cidr| cidr_is_subset(&cidr, local_cidr))
@@ -752,7 +784,7 @@ impl OspfRouteTable {
                             .entry(cidr)
                             .and_modify(|e| {
                                 // if ourself has same cidr, ensure here put my peer id, so we can know deadloop may happen.
-                                if *peer_id == my_peer_id || is_new_peer_better(e) {
+                                if peer_id == my_peer_id || is_new_peer_better(e) {
                                     *e = peer_id_and_version;
                                 }
                             })
@@ -764,7 +796,7 @@ impl OspfRouteTable {
                             .entry(cidr)
                             .and_modify(|e| {
                                 // if ourself has same cidr, ensure here put my peer id, so we can know deadloop may happen.
-                                if *peer_id == my_peer_id || is_new_peer_better(e) {
+                                if peer_id == my_peer_id || is_new_peer_better(e) {
                                     *e = peer_id_and_version;
                                 }
                             })
@@ -3861,10 +3893,10 @@ impl PeerRouteServiceImpl {
         dst_peer_id: PeerId,
         peer_rpc: Arc<PeerRpcManager>,
         sync_as_initiator: bool,
-    ) -> bool {
+    ) -> SyncOutcome {
         let Some(session) = self.get_session(dst_peer_id) else {
             // if session not exist, exit the sync loop.
-            return true;
+            return SyncOutcome::Idle;
         };
 
         let _session_lock = session.lock.lock();
@@ -3883,7 +3915,7 @@ impl PeerRouteServiceImpl {
             && !session.need_sync_initiator_info.load(Ordering::Relaxed)
             && !(sync_as_initiator && session.we_are_initiator.load(Ordering::Relaxed))
         {
-            return true;
+            return SyncOutcome::Idle;
         }
 
         tracing::debug!(
@@ -3927,7 +3959,7 @@ impl PeerRouteServiceImpl {
             Ok(raw_request) => raw_request,
             Err(error) => {
                 tracing::error!(?error, "failed to encode raw OSPF route request");
-                return false;
+                return SyncOutcome::Failed;
             }
         };
         ctrl.set_raw_input(raw_request.into());
@@ -3954,7 +3986,7 @@ impl PeerRouteServiceImpl {
                 ?request_snapshot,
                 "discard stale route sync response"
             );
-            return false;
+            return SyncOutcome::Failed;
         }
 
         match ret.as_ref() {
@@ -3969,6 +4001,7 @@ impl PeerRouteServiceImpl {
                 session
                     .need_sync_initiator_info
                     .store(true, Ordering::Relaxed);
+                SyncOutcome::Failed
             }
             Ok(resp) => {
                 if let Some(err) = resp.error {
@@ -3992,6 +4025,7 @@ impl PeerRouteServiceImpl {
                             .need_sync_initiator_info
                             .store(true, Ordering::Relaxed);
                     }
+                    SyncOutcome::Failed
                 } else {
                     session.rpc_tx_count.fetch_add(1, Ordering::Relaxed);
                     session.last_contact_instant.store(Instant::now());
@@ -4012,10 +4046,10 @@ impl PeerRouteServiceImpl {
                     }
                     session.update_last_sync_succ_timestamp(next_last_sync_succ_timestamp);
                     self.request_missing_peer_infos(&session, resp);
+                    SyncOutcome::ProgressMade
                 }
             }
         }
-        false
     }
 
     fn update_peer_info_last_update(&self) {
@@ -4053,6 +4087,13 @@ impl Drop for PeerRouteServiceImpl {
     fn drop(&mut self) {
         tracing::debug!(?self, "drop PeerRouteServiceImpl");
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncOutcome {
+    Idle,
+    ProgressMade,
+    Failed,
 }
 
 #[derive(Clone)]
@@ -4168,6 +4209,7 @@ impl RouteSessionManager {
     ) {
         const RETRY_BASE_MS: u64 = 50;
         const RETRY_MAX_MS: u64 = 5000;
+        const PROGRESS_YIELD_MS: u64 = 15;
 
         let mut last_sync = Instant::now();
         let mut last_clean_dst_saved_map = Instant::now();
@@ -4197,26 +4239,38 @@ impl RouteSessionManager {
                     false
                 };
 
-                if service_impl
+                match service_impl
                     .sync_route_with_peer(dst_peer_id, peer_rpc.clone(), sync_as_initiator)
                     .await
                 {
-                    if last_clean_dst_saved_map.elapsed().as_secs() > 60 {
-                        last_clean_dst_saved_map = Instant::now();
-                        service_impl.clean_dst_saved_map(dst_peer_id);
+                    SyncOutcome::Idle => {
+                        if last_clean_dst_saved_map.elapsed().as_secs() > 60 {
+                            last_clean_dst_saved_map = Instant::now();
+                            service_impl.clean_dst_saved_map(dst_peer_id);
+                        }
+                        // Successful sync: decay backoff towards base so the next
+                        // real failure still starts at a reasonable level, but
+                        // don't fully reset to avoid 50ms bursts during flapping.
+                        retry_delay_ms = (retry_delay_ms / 2).max(RETRY_BASE_MS);
+                        break;
                     }
-                    // Successful sync: decay backoff towards base so the next
-                    // real failure still starts at a reasonable level, but
-                    // don't fully reset to avoid 50ms bursts during flapping.
-                    retry_delay_ms = (retry_delay_ms / 2).max(RETRY_BASE_MS);
-                    break;
+                    SyncOutcome::ProgressMade => {
+                        // RPC succeeded and advanced sync state; decay backoff and continue
+                        // after a short yield so multi-round sync finishes quickly without
+                        // spinning a 1-vCPU core on version races.
+                        retry_delay_ms = (retry_delay_ms / 2).max(RETRY_BASE_MS);
+                        drop(service_impl);
+                        drop(peer_rpc);
+                        crate::foundation::time::sleep(Duration::from_millis(PROGRESS_YIELD_MS))
+                            .await;
+                    }
+                    SyncOutcome::Failed => {
+                        drop(service_impl);
+                        drop(peer_rpc);
+                        crate::foundation::time::sleep(Duration::from_millis(retry_delay_ms)).await;
+                        retry_delay_ms = (retry_delay_ms * 2).min(RETRY_MAX_MS);
+                    }
                 }
-
-                drop(service_impl);
-                drop(peer_rpc);
-
-                crate::foundation::time::sleep(Duration::from_millis(retry_delay_ms)).await;
-                retry_delay_ms = (retry_delay_ms * 2).min(RETRY_MAX_MS);
             }
 
             select! {
@@ -7049,7 +7103,7 @@ mod tests {
 
         for policy in [NextHopPolicy::LeastCost, NextHopPolicy::LeastHop] {
             let table = OspfRouteTable::new();
-            table.build_from_snapshot(1, &snapshot, policy, &calc);
+            table.build_from_snapshot(1, &snapshot, policy.clone(), &calc);
             assert_eq!(
                 table.get_peer_id_for_proxy(&"10.20.5.5".parse::<IpAddr>().unwrap()),
                 Some(3),
@@ -7237,5 +7291,147 @@ mod tests {
         assert!(groups.iter().any(|g| g == "cert-ops"));
 
         SecurityRegistry::global().unregister(net_name);
+    }
+
+    #[test]
+    fn relay_ecmp_normalizes_self_avoid_relay_and_rejects_avoid_relay_neighbors() {
+        struct MapCostCalculator(std::collections::HashMap<(PeerId, PeerId), i32>);
+        impl RouteCostCalculatorInterface for MapCostCalculator {
+            fn calculate_cost(&self, src: PeerId, dst: PeerId) -> i32 {
+                self.0.get(&(src, dst)).copied().unwrap_or(100)
+            }
+        }
+
+        // Edge client (1) has avoid_relay_data = true.
+        // Neighbors: relay 2 (allow_relay), relay 3 (allow_relay), non-relay 4 (avoid_relay_data = true).
+        // Destination: peer 5 reachable via 2 (20+50=70), 3 (22+55=77), and 4 (10+10=20, must be rejected).
+        let mut client = peer(1);
+        client
+            .info
+            .feature_flag
+            .get_or_insert_default()
+            .avoid_relay_data = true;
+        let mut non_relay_neighbor = peer(4);
+        non_relay_neighbor
+            .info
+            .feature_flag
+            .get_or_insert_default()
+            .avoid_relay_data = true;
+
+        let snapshot = OspfRouteSnapshot {
+            peer_infos: vec![client, peer(2), peer(3), non_relay_neighbor, peer(5)],
+            conn_map: vec![
+                connected(1, [2, 3, 4]),
+                connected(2, [1, 5]),
+                connected(3, [1, 5]),
+                connected(4, [1, 5]),
+                connected(5, [2, 3, 4]),
+            ],
+            suppressed_peer_ids: BTreeSet::new(),
+            version: 1,
+        };
+
+        let mut costs = std::collections::HashMap::new();
+        for (a, b, c) in [
+            (1, 2, 20),
+            (1, 3, 22),
+            (1, 4, 10),
+            (2, 5, 50),
+            (3, 5, 55),
+            (4, 5, 10),
+        ] {
+            costs.insert((a, b), c);
+            costs.insert((b, a), c);
+        }
+        let calc = MapCostCalculator(costs);
+
+        for policy in [NextHopPolicy::LeastCost, NextHopPolicy::LeastHop] {
+            let table = OspfRouteTable::new();
+            table.build_from_snapshot(1, &snapshot, policy.clone(), &calc);
+
+            let candidates = table.list_relay_ecmp_candidates(1, 5);
+            let ids: Vec<PeerId> = candidates.iter().map(|c| c.peer_id).collect();
+            assert_eq!(
+                ids,
+                vec![2, 3],
+                "avoid_relay_data=true edge client must still get valid relay ECMP candidates (and reject avoid_relay neighbors) under {:?}",
+                policy
+            );
+            assert_eq!(candidates[0].effective_cost_ms, 70);
+            assert_eq!(candidates[1].effective_cost_ms, 77);
+        }
+    }
+
+    #[test]
+    fn relay_ecmp_enforces_downstream_lfa_no_dual_ix_bounce() {
+        struct MapCostCalculator(std::collections::HashMap<(PeerId, PeerId), i32>);
+        impl RouteCostCalculatorInterface for MapCostCalculator {
+            fn calculate_cost(&self, src: PeerId, dst: PeerId) -> i32 {
+                self.0.get(&(src, dst)).copied().unwrap_or(100)
+            }
+        }
+
+        // Dual-IX topology:
+        // R1 (1) <-> R2 (2) = 2ms
+        // R1 (1) -> T1 (3) = 20ms, T1 (3) -> D (5) = 30ms (R1 -> T1 -> D = 50ms)
+        // R2 (2) -> T2 (4) = 25ms, T2 (4) -> D (5) = 30ms (R2 -> T2 -> D = 55ms)
+        // On full graph:
+        //   dist(R1, D) = 50ms
+        //   dist(R2, D) = min(R2->R1->T1->D = 52ms, R2->T2->D = 55ms) = 52ms
+        // Because dist(R2, D) = 52ms >= dist(R1, D) = 50ms, R2 would bounce traffic
+        // right back to R1! Downstream LFA MUST reject R2 as an ECMP candidate on R1.
+        let snapshot = OspfRouteSnapshot {
+            peer_infos: vec![peer(1), peer(2), peer(3), peer(4), peer(5)],
+            conn_map: vec![
+                connected(1, [2, 3]),
+                connected(2, [1, 4]),
+                connected(3, [1, 5]),
+                connected(4, [2, 5]),
+                connected(5, [3, 4]),
+            ],
+            suppressed_peer_ids: BTreeSet::new(),
+            version: 1,
+        };
+
+        let mut costs = std::collections::HashMap::new();
+        for (a, b, c) in [
+            (1, 2, 2),
+            (1, 3, 20),
+            (3, 5, 30),
+            (2, 4, 25),
+            (4, 5, 30),
+        ] {
+            costs.insert((a, b), c);
+            costs.insert((b, a), c);
+        }
+        let calc = MapCostCalculator(costs);
+
+        let r1_table = OspfRouteTable::new();
+        r1_table.build_from_snapshot(1, &snapshot, NextHopPolicy::LeastCost, &calc);
+        let r1_candidates: Vec<PeerId> = r1_table
+            .list_relay_ecmp_candidates(1, 5)
+            .into_iter()
+            .map(|c| c.peer_id)
+            .collect();
+        assert_eq!(
+            r1_candidates,
+            vec![3],
+            "R1 must NOT admit R2 (dist 52 >= 50) as ECMP candidate, preventing R1->R2->R1 bounce"
+        );
+
+        // On R2: dist(R2, D) = 52ms via R1 (dist(R1, D) = 50 < 52) and T2 (dist(T2, D) = 30 < 52).
+        // Both R1 and T2 strictly decrease distance to D, so both are valid loop-free candidates.
+        let r2_table = OspfRouteTable::new();
+        r2_table.build_from_snapshot(2, &snapshot, NextHopPolicy::LeastCost, &calc);
+        let r2_candidates: Vec<PeerId> = r2_table
+            .list_relay_ecmp_candidates(2, 5)
+            .into_iter()
+            .map(|c| c.peer_id)
+            .collect();
+        assert_eq!(
+            r2_candidates,
+            vec![1, 4],
+            "R2 should admit both R1 (dist 50 < 52) and T2 (dist 30 < 52) as loop-free LFA candidates"
+        );
     }
 }

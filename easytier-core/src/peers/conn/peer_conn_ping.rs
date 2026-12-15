@@ -66,6 +66,9 @@ const MAX_PING_TIMEOUT: Duration = Duration::from_secs(2);
 /// Interval for checking one-way TX-without-RX stalls (purely local atomic reads;
 /// sends zero packets on idle or healthy bidirectional links).
 const TX_STALL_CHECK_INTERVAL: Duration = Duration::from_millis(300);
+/// Ring size for tracking recent Ping send timestamps so pipeline-delayed Pongs
+/// from earlier probes can still be matched and measure true loaded RTT.
+const SENT_PING_RING_SIZE: usize = 8;
 
 const QUEUE_RTT_WINDOW: Duration = Duration::from_secs(5 * 60);
 const QUEUE_RTT_MULTIPLIER: u32 = 2;
@@ -232,6 +235,7 @@ pub struct PeerConnPinger {
     network_name: String,
     liveness: PeerConnLiveness,
     max_interval: Duration,
+    sent_at: [Option<(u32, Instant)>; SENT_PING_RING_SIZE],
 }
 
 impl std::fmt::Debug for PeerConnPinger {
@@ -279,6 +283,7 @@ impl PeerConnPinger {
             network_name,
             liveness,
             max_interval,
+            sent_at: [None; SENT_PING_RING_SIZE],
         }
     }
 
@@ -369,13 +374,35 @@ impl PeerConnPinger {
         }
     }
 
+    fn stall_check_interval(&self) -> Duration {
+        let rtt_us: u64 = self.latency_stats.get_latency_us();
+        Duration::from_micros(rtt_us.saturating_mul(2)).max(TX_STALL_CHECK_INTERVAL)
+    }
+
+    fn record_sent_ping(&mut self, seq: u32, sent_at: Instant) {
+        self.sent_at[(seq as usize) % SENT_PING_RING_SIZE] = Some((seq, sent_at));
+    }
+
+    fn lookup_sent_ping(&self, resp_seq: u32) -> Option<Instant> {
+        self.sent_at[(resp_seq as usize) % SENT_PING_RING_SIZE]
+            .and_then(|(s, ts)| (s == resp_seq).then_some(ts))
+    }
+
+    fn clear_sent_ping(&mut self, resp_seq: u32) {
+        let slot = &mut self.sent_at[(resp_seq as usize) % SENT_PING_RING_SIZE];
+        if slot.is_some_and(|(s, _)| s == resp_seq) {
+            *slot = None;
+        }
+    }
+
     async fn do_pingpong_once(
-        &self,
+        &mut self,
         receiver: &mut broadcast::Receiver<ZCPacket>,
         seq: u32,
         liveness_token: Option<u8>,
     ) -> Result<PingResponse, Error> {
         let now = Instant::now();
+        self.record_sent_ping(seq, now);
         // Upstream reads payload[0..4] (seq) and echoes the full payload; fork nodes
         // can additionally inspect/populate the trailing PingTelemetryTail.
         let req = Self::new_ping_packet(
@@ -400,8 +427,14 @@ impl PeerConnPinger {
                             continue;
                         };
                         let resp_seq = u32::from_le_bytes(seq_buf);
-                        if resp_seq == seq {
-                            return Ok(PingTelemetryTail::decode_from_ping_payload(payload));
+                        if seq.wrapping_sub(resp_seq) <= CONSECUTIVE_LOSS_CLOSE_THRESHOLD
+                            && let Some(sent_instant) = self.lookup_sent_ping(resp_seq)
+                        {
+                            return Ok((
+                                resp_seq,
+                                sent_instant.elapsed().as_micros(),
+                                PingTelemetryTail::decode_from_ping_payload(payload),
+                            ));
                         }
                     }
                     Err(e) => {
@@ -417,20 +450,28 @@ impl PeerConnPinger {
         let resp = timeout(ping_timeout, async {
             if let Some(token) = liveness_token {
                 tokio::select! {
-                    ret = wait_for_pong => ret.map(|remote_tail| PingResponse::Pong {
-                        rtt_us: now.elapsed().as_micros(),
-                        remote_tail,
-                        sent_tx_pkts,
-                        sent_tx_bytes,
-                    }),
-                    () = self.liveness.wait_for_echo(token) => Ok(PingResponse::LivenessEcho),
+                    ret = wait_for_pong => ret.map(|(resp_seq, rtt_us, remote_tail)| (
+                        Some(resp_seq),
+                        PingResponse::Pong {
+                            rtt_us,
+                            remote_tail,
+                            sent_tx_pkts,
+                            sent_tx_bytes,
+                        },
+                    )),
+                    () = self.liveness.wait_for_echo(token) => Ok((None, PingResponse::LivenessEcho)),
                 }
             } else {
-                wait_for_pong.await.map(|remote_tail| PingResponse::Pong {
-                    rtt_us: now.elapsed().as_micros(),
-                    remote_tail,
-                    sent_tx_pkts,
-                    sent_tx_bytes,
+                wait_for_pong.await.map(|(resp_seq, rtt_us, remote_tail)| {
+                    (
+                        Some(resp_seq),
+                        PingResponse::Pong {
+                            rtt_us,
+                            remote_tail,
+                            sent_tx_pkts,
+                            sent_tx_bytes,
+                        },
+                    )
                 })
             }
         })
@@ -438,13 +479,17 @@ impl PeerConnPinger {
 
         tracing::trace!(?resp, "wait ping response done");
 
-        if resp.is_err() {
+        let Ok(inner) = resp else {
             return Err(Error::WaitRespError(
                 "wait ping response timeout".to_owned(),
             ));
-        }
+        };
 
-        resp.unwrap()
+        let (matched_seq, ping_resp) = inner?;
+        if let Some(resp_seq) = matched_seq {
+            self.clear_sent_ping(resp_seq);
+        }
+        Ok(ping_resp)
     }
 
     pub async fn pingpong(&mut self) {
@@ -486,12 +531,19 @@ impl PeerConnPinger {
         let mut queue_delay_estimate = QueueDelayEstimate::default();
         let mut rate_at = std::time::Instant::now();
         let mut tx_data_bytes = self.throughput_stats.tx_data_bytes();
-        let mut stall_check = interval(TX_STALL_CHECK_INTERVAL);
+        let mut stall_period = self.stall_check_interval();
+        let mut stall_check = interval(stall_period);
         stall_check.tick().await;
         let mut last_stall_tx_pkts = self.throughput_stats.tx_packets();
         let mut last_stall_rx_pkts = self.throughput_stats.rx_packets();
         loop {
             if loss_counter.load(Ordering::Relaxed) == 0 {
+                let desired_stall_period = self.stall_check_interval();
+                if desired_stall_period != stall_period {
+                    stall_period = desired_stall_period;
+                    stall_check = interval(stall_period);
+                    stall_check.tick().await;
+                }
                 let mut channel_closed = false;
                 loop {
                     tokio::select! {
@@ -704,7 +756,7 @@ mod tests {
         );
 
         let (ctrl_sender, mut receiver) = broadcast::channel(16);
-        let pinger = PeerConnPinger::new(
+        let mut pinger = PeerConnPinger::new(
             PeerConnId::new_v4(),
             10_001,
             10_002,
@@ -1097,5 +1149,70 @@ mod tests {
             Duration::from_secs(32),
         );
         assert_eq!(pinger_sat.ping_timeout(), Duration::from_secs(2));
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[tokio::test(start_paused = true)]
+    async fn late_pong_under_bufferbloat_measures_true_rtt_and_adapts_timeout() {
+        let (local_tunnel, remote_tunnel) = create_ring_tunnel_pair();
+        let tunnel = MpscTunnel::new(local_tunnel, None);
+        let (mut remote_stream, _remote_sink) = remote_tunnel.split();
+        let (ctrl_sender, _) = broadcast::channel(16);
+        let ctrl_reply = ctrl_sender.clone();
+
+        // Simulate 650ms loaded TCP bufferbloat: every Ping is echoed as Pong 650ms later
+        // (exceeding the initial 500ms ping_timeout floor, so seq=0 arrives during seq=1).
+        let remote = tokio::spawn(async move {
+            while let Some(Ok(packet)) = remote_stream.next().await {
+                if packet.peer_manager_header().unwrap().packet_type == PacketType::Ping as u8 {
+                    let reply = ctrl_reply.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(650)).await;
+                        let _ = reply.send(packet);
+                    });
+                }
+            }
+        });
+
+        let latency = Arc::new(WindowLatency::new(15));
+        let mut pinger = PeerConnPinger::new(
+            PeerConnId::new_v4(),
+            10_401,
+            10_402,
+            TransportKind::Tcp,
+            tunnel.get_sink(),
+            ctrl_sender,
+            latency.clone(),
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(Throughput::new()),
+            Arc::new(NoopPeerContext::default()),
+            "test".to_owned(),
+            PeerConnLiveness::new(),
+            Duration::from_secs(1),
+        );
+
+        let result = tokio::time::timeout(Duration::from_secs(6), pinger.pingpong()).await;
+        remote.abort();
+
+        assert!(
+            result.is_err(),
+            "healthy 650ms bufferbloated link must NOT be falsely closed"
+        );
+        let measured_rtt_us: u64 = latency.get_latency_us();
+        assert!(
+            measured_rtt_us >= 600_000,
+            "expected true loaded RTT >= 600ms, got {} us",
+            measured_rtt_us
+        );
+        assert!(
+            pinger.ping_timeout() >= Duration::from_millis(1800),
+            "expected ping_timeout to adapt upward from loaded RTT, got {:?}",
+            pinger.ping_timeout()
+        );
+        assert!(
+            pinger.stall_check_interval() >= Duration::from_millis(1200),
+            "expected stall_check_interval >= 2 * rtt, got {:?}",
+            pinger.stall_check_interval()
+        );
     }
 }

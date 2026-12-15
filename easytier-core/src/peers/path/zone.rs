@@ -248,18 +248,24 @@ pub fn normalize_zone(raw: &str) -> Option<String> {
     }
 }
 
+/// Maximum number of P2P affinity groups retained per peer.
+pub const MAX_P2P_GROUPS: usize = 16;
+/// Maximum length (in ASCII chars) of a single P2P affinity group label.
+pub const MAX_P2P_GROUP_LEN: usize = 64;
+
 /// Normalizes a single P2P affinity group label by trimming whitespace and lowercasing.
+/// Rejects empty, non-ASCII, or labels exceeding `MAX_P2P_GROUP_LEN` ASCII chars.
 pub fn normalize_p2p_group(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().to_ascii_lowercase();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed)
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_P2P_GROUP_LEN || !trimmed.is_ascii() {
+        return None;
     }
+    Some(trimmed.to_ascii_lowercase())
 }
 
 /// Normalizes a list of P2P affinity group labels: trims whitespace, lowercases,
-/// ignores empty entries, and deduplicates while preserving first-seen order.
+/// ignores empty/invalid entries, deduplicates while preserving first-seen order,
+/// and caps the result at `MAX_P2P_GROUPS`.
 pub fn normalize_p2p_groups<I, S>(groups: I) -> Vec<String>
 where
     I: IntoIterator<Item = S>,
@@ -268,6 +274,9 @@ where
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for raw in groups {
+        if out.len() >= MAX_P2P_GROUPS {
+            break;
+        }
         if let Some(norm) = normalize_p2p_group(raw.as_ref())
             && seen.insert(norm.clone())
         {
@@ -583,6 +592,23 @@ mod tests {
 
             std::env::remove_var(ENV_P2P_GROUPS);
         }
+    }
+
+    #[test]
+    fn p2p_groups_enforces_max_count_and_ascii_len_cap() {
+        let too_long = "a".repeat(MAX_P2P_GROUP_LEN + 1);
+        let exact_max = "b".repeat(MAX_P2P_GROUP_LEN);
+        assert_eq!(normalize_p2p_group(&too_long), None);
+        assert_eq!(normalize_p2p_group("非ascii-group"), None);
+        assert_eq!(normalize_p2p_group(&exact_max), Some(exact_max.clone()));
+
+        let mut many: Vec<String> = (0..32).map(|i| format!("grp-{i}")).collect();
+        many.insert(0, too_long);
+        many.insert(1, "中文组".to_owned());
+        let normalized = normalize_p2p_groups(&many);
+        assert_eq!(normalized.len(), MAX_P2P_GROUPS);
+        assert_eq!(normalized[0], "grp-0");
+        assert_eq!(normalized[MAX_P2P_GROUPS - 1], "grp-15");
     }
 }
 
