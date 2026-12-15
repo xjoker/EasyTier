@@ -23,7 +23,9 @@ use crate::{
 use super::{
     MAX_UDP_SESSION_DATAGRAM_SIZE, UDP_SESSION_QUEUE_CAPACITY,
     packet::{new_data_packet, udp_session_payload_len},
-    virtual_socket::{PreferredIpv6Source, UdpBindOptions, UdpSocketRecvMeta, VirtualUdpSocket},
+    virtual_socket::{
+        PreferredIpv6Source, UdpBindOptions, UdpSocketRecvMeta, UdpSocketSendMeta, VirtualUdpSocket,
+    },
 };
 
 #[derive(Debug)]
@@ -354,9 +356,15 @@ pub(super) struct ClassifiedUdpSessionAccept {
     pub(super) accept_enabled: std::sync::atomic::AtomicBool,
 }
 
+#[derive(Debug)]
+pub(super) struct UdpSessionIncomingSender {
+    sender: StdMutex<RingSocketSender<UdpSessionDatagram>>,
+    pinned_src_ip: Arc<StdMutex<Option<IpAddr>>>,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct UdpSessionRegistryEntry {
-    pub(super) incoming: Arc<StdMutex<RingSocketSender<UdpSessionDatagram>>>,
+    pub(super) incoming: Arc<UdpSessionIncomingSender>,
     pub(super) close: watch::Sender<bool>,
 }
 
@@ -595,6 +603,7 @@ impl UdpSession {
             peer_addr,
             codec,
             rings.session_send_rx,
+            rings.pinned_src_ip,
             close.clone(),
         ));
         let layer_guard = Arc::new(StdMutex::new(None));
@@ -740,9 +749,10 @@ impl UdpSessionSocket for UdpSession {
 
 pub(super) struct UdpSessionRingParts {
     pub(super) session_recv_rx: RingSocketReceiver<UdpSessionDatagram>,
-    pub(super) session_recv_tx: Arc<StdMutex<RingSocketSender<UdpSessionDatagram>>>,
+    pub(super) session_recv_tx: Arc<UdpSessionIncomingSender>,
     pub(super) session_send_tx: RingSocketSender<UdpSessionOutbound>,
     pub(super) session_send_rx: RingSocketReceiver<UdpSessionOutbound>,
+    pub(super) pinned_src_ip: Arc<StdMutex<Option<IpAddr>>>,
     pub(super) close_tx: watch::Sender<bool>,
     pub(super) close_rx: watch::Receiver<bool>,
 }
@@ -756,12 +766,17 @@ pub(super) fn create_udp_session_rings() -> UdpSessionRingParts {
     let (_unused_session_recv_peer_rx, session_recv_tx) = session_recv_tx_socket.split();
     let (session_send_rx, _unused_session_send_peer_tx) = session_send_rx_socket.split();
     let (_unused_session_send_rx, session_send_tx) = session_send_tx_socket.split();
+    let pinned_src_ip = Arc::new(StdMutex::new(None));
     let (close_tx, close_rx) = watch::channel(false);
     UdpSessionRingParts {
         session_recv_rx,
-        session_recv_tx: Arc::new(StdMutex::new(session_recv_tx)),
+        session_recv_tx: Arc::new(UdpSessionIncomingSender {
+            sender: StdMutex::new(session_recv_tx),
+            pinned_src_ip: pinned_src_ip.clone(),
+        }),
         session_send_tx,
         session_send_rx,
+        pinned_src_ip,
         close_tx,
         close_rx,
     }
@@ -832,11 +847,82 @@ pub(super) enum UdpSessionEnqueuePolicy {
     Reliable,
 }
 
+// ENODEV is 19 across Linux (x86_64/aarch64/armv7/mipsel), Android, macOS, iOS, and BSDs.
+const OS_ENODEV: i32 = 19;
+
+fn is_pinnable_src_ip(ip: IpAddr) -> bool {
+    if ip.is_unspecified() || ip.is_multicast() {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(v4) => !v4.is_broadcast(),
+        IpAddr::V6(_) => true,
+    }
+}
+
+fn src_ip_matches_peer_addr(src_ip: IpAddr, peer_addr: SocketAddr) -> bool {
+    match (src_ip, peer_addr) {
+        (IpAddr::V4(_), SocketAddr::V4(_)) => true,
+        (IpAddr::V4(_), SocketAddr::V6(dst)) => dst.ip().to_ipv4_mapped().is_some(),
+        (IpAddr::V6(_), SocketAddr::V6(_)) => true,
+        (IpAddr::V6(_), SocketAddr::V4(_)) => false,
+    }
+}
+
+fn is_stale_pinned_src_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::AddrNotAvailable | io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+    ) || matches!(err.raw_os_error(), Some(OS_ENODEV))
+}
+
+async fn send_session_datagram<S>(
+    socket: &Arc<S>,
+    datagram: &[u8],
+    peer_addr: SocketAddr,
+    pinned_src_ip: &Arc<StdMutex<Option<IpAddr>>>,
+) -> io::Result<usize>
+where
+    S: VirtualUdpSocket,
+{
+    let pinned = *pinned_src_ip.lock().unwrap();
+    if let Some(src_ip) = pinned.filter(|ip| src_ip_matches_peer_addr(*ip, peer_addr)) {
+        // Pin only the local source IP (`src_ifindex: None` -> `ifindex = 0`) so
+        // asymmetric multi-WAN routing continues to work unless the socket itself
+        // is bound to a specific device.
+        let meta = UdpSocketSendMeta {
+            src_ip: Some(src_ip),
+            src_ifindex: None,
+        };
+        match socket.send_to_with_meta(datagram, peer_addr, meta).await {
+            Ok(sent) => return Ok(sent),
+            Err(err) if is_stale_pinned_src_error(&err) => {
+                {
+                    let mut guard = pinned_src_ip.lock().unwrap();
+                    if *guard == Some(src_ip) {
+                        *guard = None;
+                    }
+                }
+                tracing::debug!(
+                    ?err,
+                    ?src_ip,
+                    ?peer_addr,
+                    "pinned udp src_ip rejected; clearing stale src_ip and retrying unpinned"
+                );
+                return socket.send_to(datagram, peer_addr).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    socket.send_to(datagram, peer_addr).await
+}
+
 async fn forward_udp_session_to_socket<S>(
     socket: Arc<S>,
     peer_addr: SocketAddr,
     codec: UdpSessionCodec,
     mut outgoing: RingSocketReceiver<UdpSessionOutbound>,
+    pinned_src_ip: Arc<StdMutex<Option<IpAddr>>>,
     close: UdpSessionClose,
 ) where
     S: VirtualUdpSocket,
@@ -887,7 +973,7 @@ async fn forward_udp_session_to_socket<S>(
                 (datagram, None)
             }
         };
-        match socket.send_to(&datagram, peer_addr).await {
+        match send_session_datagram(&socket, &datagram, peer_addr, &pinned_src_ip).await {
             Ok(_) => {
                 if let Some((completion, payload_len)) = completion {
                     let _ = completion.send(Ok(payload_len));
@@ -932,13 +1018,16 @@ async fn close_udp_session_on_shutdown(
 }
 
 pub(super) fn dispatch_payload_to_session(
-    incoming: &Arc<StdMutex<RingSocketSender<UdpSessionDatagram>>>,
+    incoming: &Arc<UdpSessionIncomingSender>,
     payload: impl Into<UdpSessionDatagram>,
     policy: UdpSessionEnqueuePolicy,
 ) -> bool {
     let payload = payload.into();
+    if let Some(dst_ip) = payload.dst_ip.filter(|ip| is_pinnable_src_ip(*ip)) {
+        *incoming.pinned_src_ip.lock().unwrap() = Some(dst_ip);
+    }
     let result = {
-        let mut incoming = incoming.lock().unwrap();
+        let mut incoming = incoming.sender.lock().unwrap();
         match policy {
             UdpSessionEnqueuePolicy::Lossy => incoming.try_send(payload),
             UdpSessionEnqueuePolicy::Reliable => incoming.force_send(payload),
@@ -1032,7 +1121,7 @@ mod tests {
     async fn forward_identity_socket_to_udp_session<S>(
         socket: Arc<S>,
         peer_addr: SocketAddr,
-        incoming: Arc<StdMutex<RingSocketSender<UdpSessionDatagram>>>,
+        incoming: Arc<UdpSessionIncomingSender>,
         mut shutdown: watch::Receiver<bool>,
         close: UdpSessionClose,
     ) where
@@ -1046,8 +1135,8 @@ mod tests {
                     close.close();
                     break;
                 }
-                ret = socket.recv_from(&mut buf) => {
-                    let (len, remote_addr) = match ret {
+                ret = socket.recv_from_with_meta(&mut buf) => {
+                    let (len, remote_addr, meta) = match ret {
                         Ok(ret) => ret,
                         Err(err) => {
                             tracing::debug!(?err, ?peer_addr, "identity udp session recv error");
@@ -1060,7 +1149,7 @@ mod tests {
                     }
                     if !dispatch_payload_to_session(
                         &incoming,
-                        BytesMut::from(&buf[..len]),
+                        UdpSessionDatagram::new(BytesMut::from(&buf[..len]), meta),
                         UdpSessionEnqueuePolicy::Reliable,
                     ) {
                         close.close();
@@ -1068,6 +1157,172 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum RecordedUdpSend {
+        Unpinned(Vec<u8>),
+        Pinned {
+            data: Vec<u8>,
+            meta: UdpSocketSendMeta,
+        },
+    }
+
+    struct PinningTestUdpSocket {
+        local_addr: SocketAddr,
+        sends: StdMutex<Vec<RecordedUdpSend>>,
+        next_pinned_error: StdMutex<Option<io::Error>>,
+    }
+
+    impl PinningTestUdpSocket {
+        fn new(local_addr: SocketAddr) -> Self {
+            Self {
+                local_addr,
+                sends: StdMutex::new(Vec::new()),
+                next_pinned_error: StdMutex::new(None),
+            }
+        }
+
+        fn fail_next_pinned_with(&self, err: io::Error) {
+            *self.next_pinned_error.lock().unwrap() = Some(err);
+        }
+
+        fn take_sends(&self) -> Vec<RecordedUdpSend> {
+            std::mem::take(&mut *self.sends.lock().unwrap())
+        }
+    }
+
+    #[async_trait]
+    impl VirtualUdpSocket for PinningTestUdpSocket {
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok(self.local_addr)
+        }
+
+        async fn send_to(&self, data: &[u8], _addr: SocketAddr) -> io::Result<usize> {
+            self.sends
+                .lock()
+                .unwrap()
+                .push(RecordedUdpSend::Unpinned(data.to_vec()));
+            Ok(data.len())
+        }
+
+        async fn recv_from(&self, _buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+            std::future::pending().await
+        }
+
+        async fn send_to_with_meta(
+            &self,
+            data: &[u8],
+            addr: SocketAddr,
+            meta: UdpSocketSendMeta,
+        ) -> io::Result<usize> {
+            if let Some(err) = self.next_pinned_error.lock().unwrap().take() {
+                return Err(err);
+            }
+            if meta.src_ip.is_some() {
+                self.sends.lock().unwrap().push(RecordedUdpSend::Pinned {
+                    data: data.to_vec(),
+                    meta,
+                });
+                return Ok(data.len());
+            }
+            self.send_to(data, addr).await
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_pinned_src_ip_clears_and_retries_unpinned_without_closing_session() {
+        let local_addr: SocketAddr = "[::]:11010".parse().unwrap();
+        let peer_addr: SocketAddr = "[2001:db8::2]:40000".parse().unwrap();
+        let stale_ip: IpAddr = "2001:db8::10".parse().unwrap();
+        let rotated_ip: IpAddr = "2001:db8::20".parse().unwrap();
+
+        let socket = Arc::new(PinningTestUdpSocket::new(local_addr));
+        let rings = create_udp_session_rings();
+        let incoming = rings.session_recv_tx.clone();
+        let pinned_ref = rings.pinned_src_ip.clone();
+        let close = UdpSessionClose::signal_only(rings.close_tx.clone());
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let session = UdpSession::new(
+            socket.clone(),
+            local_addr,
+            peer_addr,
+            UdpSessionKind::WireGuard,
+            UdpSessionCodec::Identity,
+            rings,
+            close,
+            shutdown_rx,
+        );
+
+        // 1. Inbound datagram pins local dst_ip as reply src_ip (with src_ifindex = None -> 0).
+        assert!(dispatch_payload_to_session(
+            &incoming,
+            UdpSessionDatagram::new(
+                BytesMut::from(&b"hello"[..]),
+                UdpSocketRecvMeta {
+                    dst_ip: Some(stale_ip),
+                },
+            ),
+            UdpSessionEnqueuePolicy::Reliable,
+        ));
+        assert_eq!(*pinned_ref.lock().unwrap(), Some(stale_ip));
+
+        assert_eq!(session.send(b"reply-1").await.unwrap(), 7);
+        assert_eq!(
+            socket.take_sends(),
+            vec![RecordedUdpSend::Pinned {
+                data: b"reply-1".to_vec(),
+                meta: UdpSocketSendMeta {
+                    src_ip: Some(stale_ip),
+                    src_ifindex: None,
+                },
+            }]
+        );
+
+        // 2. Prefix rotation invalidates stale_ip -> EADDRNOTAVAIL clears pinned src_ip
+        // and retries unpinned without closing the UdpSession.
+        socket.fail_next_pinned_with(io::Error::from(io::ErrorKind::AddrNotAvailable));
+        assert_eq!(session.send(b"reply-2").await.unwrap(), 7);
+        assert_eq!(*pinned_ref.lock().unwrap(), None);
+        assert!(!*session.closed.borrow(), "session must remain open");
+        assert_eq!(
+            socket.take_sends(),
+            vec![RecordedUdpSend::Unpinned(b"reply-2".to_vec())]
+        );
+
+        // 3. Subsequent send stays unpinned until a fresh inbound datagram arrives.
+        assert_eq!(session.send(b"reply-3").await.unwrap(), 7);
+        assert_eq!(
+            socket.take_sends(),
+            vec![RecordedUdpSend::Unpinned(b"reply-3".to_vec())]
+        );
+
+        // 4. Fresh inbound datagram re-pins to rotated_ip; EINVAL and ENODEV also degrade safely.
+        for err in [
+            io::Error::from(io::ErrorKind::InvalidInput),
+            io::Error::from_raw_os_error(OS_ENODEV),
+        ] {
+            assert!(dispatch_payload_to_session(
+                &incoming,
+                UdpSessionDatagram::new(
+                    BytesMut::from(&b"probe"[..]),
+                    UdpSocketRecvMeta {
+                        dst_ip: Some(rotated_ip),
+                    },
+                ),
+                UdpSessionEnqueuePolicy::Reliable,
+            ));
+            assert_eq!(*pinned_ref.lock().unwrap(), Some(rotated_ip));
+            socket.fail_next_pinned_with(err);
+            assert_eq!(session.send(b"reply-4").await.unwrap(), 7);
+            assert_eq!(*pinned_ref.lock().unwrap(), None);
+            assert!(!*session.closed.borrow(), "session must remain open");
+            assert_eq!(
+                socket.take_sends(),
+                vec![RecordedUdpSend::Unpinned(b"reply-4".to_vec())]
+            );
         }
     }
 }

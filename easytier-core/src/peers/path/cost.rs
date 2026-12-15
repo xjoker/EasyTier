@@ -24,6 +24,8 @@ use super::{fsm::PathState, quality::PathQualitySnapshot};
 /// Additional penalty applied when a path is in `Failed` or `Locked` state so healthy
 /// alternatives always outrank it in OSPF / exit / connection selection.
 pub const LOCKED_PATH_COST_PENALTY: f64 = 100_000.0;
+/// Maximum untrusted listener relay cost hint penalty (`0..=10_000 ms`, additive only).
+pub const MAX_LISTENER_RELAY_COST_HINT_MS: u32 = 10_000;
 /// Penalty applied when a 1,280B UDP QoS micro-train flags ISP shaping.
 pub const QOS_THROTTLE_CONGESTION_PENALTY: f64 = 200.0;
 /// Active-load goodput below which a lossy UDP link is suspected of CAR policing.
@@ -175,6 +177,25 @@ pub struct EffectiveCost {
     pub total: f64,
 }
 
+/// Sanitizes an untrusted listener relay cost hint into a non-negative additive penalty
+/// in `0..=MAX_LISTENER_RELAY_COST_HINT_MS` (`0..=10_000 ms`).
+///
+/// Negative values are clamped to `0` so untrusted wire hints can never act as a
+/// route-hijack discount or override `node_zone`, `p2p_groups`, or `avoid_relay_data`.
+pub fn sanitize_listener_relay_cost_hint_ms(raw_hint_ms: i64) -> u32 {
+    raw_hint_ms.clamp(0, i64::from(MAX_LISTENER_RELAY_COST_HINT_MS)) as u32
+}
+
+/// Parses an optional non-negative additive relay cost hint (`relay_cost` or `cost`, in ms)
+/// from a listener URL query string, clamped to `0..=MAX_LISTENER_RELAY_COST_HINT_MS`.
+pub fn parse_listener_relay_cost_hint_ms(url: &url::Url) -> u32 {
+    url.query_pairs()
+        .find(|(k, _)| k == "relay_cost" || k == "cost")
+        .and_then(|(_, v)| v.trim().parse::<i64>().ok())
+        .map(sanitize_listener_relay_cost_hint_ms)
+        .unwrap_or(0)
+}
+
 /// Piecewise-linear nonlinear loss penalty:
 /// - `p <= 0.3%`        => `0`
 /// - `0.3% < p <= 2.0%` => `4000 * (p - 0.003)`
@@ -313,6 +334,14 @@ impl EffectiveCost {
             transport_bias_override: None,
             state: Some(state),
         })
+    }
+
+    /// Applies an untrusted listener relay cost hint as a strictly non-negative additive
+    /// penalty (`0..=10_000 ms`). Never reduces cost and never overrides locked/failed state.
+    pub fn with_listener_cost_hint(mut self, raw_hint_ms: i64) -> Self {
+        let penalty = f64::from(sanitize_listener_relay_cost_hint_ms(raw_hint_ms));
+        self.total += penalty;
+        self
     }
 
     /// Converts the effective cost to integer millisecond-equivalent units (`>= 1`) for OSPF.
@@ -571,6 +600,55 @@ mod tests {
             "15ms CAR link dropping 2/4 burst probes ({:.1}) must be decisively worse than 30ms relay ({:.1})",
             cost_burst.total,
             clean_relay.total
+        );
+    }
+
+    #[test]
+    fn listener_relay_cost_hint_is_non_negative_additive_and_clamped() {
+        assert_eq!(sanitize_listener_relay_cost_hint_ms(-500), 0);
+        assert_eq!(sanitize_listener_relay_cost_hint_ms(i64::MIN), 0);
+        assert_eq!(sanitize_listener_relay_cost_hint_ms(0), 0);
+        assert_eq!(sanitize_listener_relay_cost_hint_ms(250), 250);
+        assert_eq!(
+            sanitize_listener_relay_cost_hint_ms(50_000),
+            MAX_LISTENER_RELAY_COST_HINT_MS
+        );
+
+        let neg_url: url::Url = "tcp://1.2.3.4:11010?relay_cost=-999".parse().unwrap();
+        let high_url: url::Url = "tcp://1.2.3.4:11010?cost=999999".parse().unwrap();
+        let ok_url: url::Url = "udp://1.2.3.4:11010?relay_cost=350".parse().unwrap();
+        let bad_url: url::Url = "tcp://1.2.3.4:11010?cost=nan".parse().unwrap();
+        let plain_url: url::Url = "tcp://1.2.3.4:11010".parse().unwrap();
+
+        assert_eq!(parse_listener_relay_cost_hint_ms(&neg_url), 0);
+        assert_eq!(
+            parse_listener_relay_cost_hint_ms(&high_url),
+            MAX_LISTENER_RELAY_COST_HINT_MS
+        );
+        assert_eq!(parse_listener_relay_cost_hint_ms(&ok_url), 350);
+        assert_eq!(parse_listener_relay_cost_hint_ms(&bad_url), 0);
+        assert_eq!(parse_listener_relay_cost_hint_ms(&plain_url), 0);
+
+        let base = EffectiveCost::compute(EffectiveCostInput {
+            rtt_p50_ms: 20.0,
+            rtt_p95_ms: 20.0,
+            baseline_rtt_ms: 20.0,
+            loss_rate: 0.0,
+            qos_throttled: false,
+            capacity_bps: None,
+            reference_bytes: 0,
+            assumed_capacity_bps: 0.0,
+            transport: TransportKind::Tcp,
+            transport_bias_override: None,
+            state: Some(PathState::Healthy),
+        });
+        assert!((base.with_listener_cost_hint(-500).total - base.total).abs() < 1e-6);
+        assert!((base.with_listener_cost_hint(350).total - (base.total + 350.0)).abs() < 1e-6);
+        assert!(
+            (base.with_listener_cost_hint(99_999).total
+                - (base.total + f64::from(MAX_LISTENER_RELAY_COST_HINT_MS)))
+            .abs()
+                < 1e-6
         );
     }
 }

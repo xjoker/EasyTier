@@ -79,6 +79,42 @@ pub fn configured_tcp_conns() -> usize {
     *CACHED.get_or_init(|| parse_tcp_conns_value(std::env::var("ET_TCP_CONNS").ok().as_deref()))
 }
 
+async fn race_direct_connect_tasks<F>(
+    tasks: &mut JoinSet<anyhow::Result<()>>,
+    mut target_reached: F,
+) -> (bool, Option<anyhow::Error>)
+where
+    F: FnMut() -> bool,
+{
+    let mut last_error: Option<anyhow::Error> = None;
+    if target_reached() {
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+        return (true, last_error);
+    }
+    while let Some(join_result) = tasks.join_next().await {
+        match join_result {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                last_error = Some(err);
+            }
+            Err(err) if err.is_cancelled() => {}
+            Err(err) => {
+                last_error = Some(err.into());
+            }
+        }
+        if target_reached() {
+            // Cancel remaining competing dials ONLY after post-Noise/PQC admission
+            // has satisfied the peer's direct connection target. Draining ensures
+            // aborted futures drop their RAII SlotReservationGuard / PeerConnSlotGuard.
+            tasks.abort_all();
+            while tasks.join_next().await.is_some() {}
+            return (true, last_error);
+        }
+    }
+    (target_reached(), last_error)
+}
+
 fn peer_needs_direct_conns(
     peer_manager: &PeerManagerCore,
     peer_id: PeerId,
@@ -636,13 +672,16 @@ where
         }
 
         available_listeners.sort_by_key(|listener| {
-            if listener.scheme() == self.options.default_protocol {
+            let scheme_priority = if listener.scheme() == self.options.default_protocol {
                 3
             } else if listener.scheme() == "udp" {
                 2
             } else {
                 1
-            }
+            };
+            let cost_hint_ms =
+                crate::peers::path::cost::parse_listener_relay_cost_hint_ms(listener);
+            (scheme_priority, std::cmp::Reverse(cost_hint_ms))
         });
 
         let interface_ipv4s: HashSet<Ipv4Addr> = ip_list
@@ -771,18 +810,20 @@ where
                     &mut tasks,
                 );
             }
-            for result in tasks.join_all().await {
-                if let Err(err) = result {
-                    last_error = Some(err);
-                }
+            let (reached, batch_error) = race_direct_connect_tasks(&mut tasks, || {
+                !peer_needs_direct_conns(
+                    &self.peer_manager,
+                    dst_peer_id,
+                    target_conns,
+                    tcp_target,
+                    is_zone_proxied,
+                )
+            })
+            .await;
+            if let Some(err) = batch_error {
+                last_error = Some(err);
             }
-            if !peer_needs_direct_conns(
-                &self.peer_manager,
-                dst_peer_id,
-                target_conns,
-                tcp_target,
-                is_zone_proxied,
-            ) {
+            if reached {
                 return Ok(());
             }
         }
@@ -2445,5 +2486,104 @@ mod tests {
             );
             assert_eq!(peer_map.inflight_conn_reservations(server_peer_id), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn competing_dial_cancellation_after_target_reached_refunds_unadmitted_slots() {
+        let initial_slots = 2;
+        let remaining_slots = SlotBudget::new(initial_slots);
+        let target_reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let slow_claimed = Arc::new(tokio::sync::Notify::new());
+        let allow_winner = Arc::new(tokio::sync::Notify::new());
+
+        let mut tasks: JoinSet<anyhow::Result<()>> = JoinSet::new();
+
+        // Task 1: slow competing dial that has claimed an uncommitted RAII slot guard
+        // and is stuck waiting on a slow/unresponsive handshake.
+        {
+            let slots = remaining_slots.clone();
+            let claimed = slow_claimed.clone();
+            tasks.spawn(async move {
+                let _uncommitted_guard =
+                    SlotReservationGuard::try_claim(slots).expect("slow dial claims slot");
+                claimed.notify_one();
+                std::future::pending::<()>().await;
+                Ok(())
+            });
+        }
+
+        // Task 2: another stalled competing dial (e.g. unreachable candidate).
+        tasks.spawn(async move {
+            std::future::pending::<()>().await;
+            Ok(())
+        });
+
+        // Task 3: winning dial that completes post-auth admission and commits 1 slot.
+        {
+            let slots = remaining_slots.clone();
+            let reached = target_reached.clone();
+            let go = allow_winner.clone();
+            tasks.spawn(async move {
+                go.notified().await;
+                let mut guard =
+                    SlotReservationGuard::try_claim(slots).expect("winner claims slot");
+                guard.commit();
+                reached.store(true, Ordering::SeqCst);
+                Ok(())
+            });
+        }
+
+        // Wait until the slow dial definitely holds its uncommitted RAII guard.
+        slow_claimed.notified().await;
+        assert_eq!(remaining_slots.remaining(), 1);
+        allow_winner.notify_one();
+
+        let (reached, err) = tokio::time::timeout(
+            Duration::from_secs(1),
+            race_direct_connect_tasks(&mut tasks, || target_reached.load(Ordering::SeqCst)),
+        )
+        .await
+        .expect("race must cancel competing slow dials promptly once target is reached");
+
+        assert!(reached);
+        assert!(err.is_none());
+        assert!(tasks.is_empty());
+        // SlotsHead conservation: initial(2) - committed(1) == 1 (slow dial's guard refunded).
+        assert_eq!(remaining_slots.remaining(), 1);
+    }
+
+    #[tokio::test]
+    async fn competing_dial_race_does_not_cancel_before_target_reached() {
+        let admitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut tasks: JoinSet<anyhow::Result<()>> = JoinSet::new();
+
+        // First task fails immediately; must NOT cancel the second task.
+        tasks.spawn(async move { anyhow::bail!("first candidate failed") });
+
+        // Second task admits after a brief yield, satisfying target=1.
+        let admitted_clone = admitted.clone();
+        tasks.spawn(async move {
+            tokio::task::yield_now().await;
+            admitted_clone.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+
+        // Third task stalls forever; must be cancelled once target=1 is reached.
+        tasks.spawn(async move {
+            std::future::pending::<()>().await;
+            Ok(())
+        });
+
+        let (reached, err) = tokio::time::timeout(
+            Duration::from_secs(1),
+            race_direct_connect_tasks(&mut tasks, || admitted.load(Ordering::SeqCst) >= 1),
+        )
+        .await
+        .expect("race should finish after second task admits and cancel third task");
+
+        assert!(reached);
+        assert!(err.is_some());
+        assert!(tasks.is_empty());
+        assert_eq!(admitted.load(Ordering::SeqCst), 1);
     }
 }
