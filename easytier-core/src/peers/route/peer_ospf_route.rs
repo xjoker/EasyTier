@@ -4068,6 +4068,11 @@ impl RouteSessionManager {
         // connect/disconnect flaps don't fully reset the backoff.
         let mut retry_delay_ms = RETRY_BASE_MS;
         loop {
+            // Resubscribe before syncing so any `sync_now` broadcast emitted while
+            // `sync_route_with_peer` is in flight is retained and triggers an
+            // immediate follow-up sync instead of sleeping for 1s.
+            sync_now = sync_now.resubscribe();
+
             loop {
                 let Some(service_impl) = service_impl.clone().upgrade() else {
                     return;
@@ -4107,13 +4112,14 @@ impl RouteSessionManager {
                 retry_delay_ms = (retry_delay_ms * 2).min(RETRY_MAX_MS);
             }
 
-            sync_now = sync_now.resubscribe();
-
             select! {
                 _ = crate::foundation::time::sleep(Duration::from_secs(1)) => {}
-                ret = sync_now.recv() => if let Err(e) = ret {
-                    tracing::debug!(?e, "session_task sync_now recv failed, ospf route may exit");
-                    break;
+                ret = sync_now.recv() => match ret {
+                    Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(e) => {
+                        tracing::debug!(?e, "session_task sync_now recv failed, ospf route may exit");
+                        break;
+                    }
                 }
             }
         }
@@ -4157,12 +4163,16 @@ impl RouteSessionManager {
     async fn maintain_sessions(&self, service_impl: Arc<PeerRouteServiceImpl>) -> bool {
         let mut cur_dst_peer_id_to_initiate = None;
         let mut next_sleep_ms = 0;
+        let mut recv = self.sync_now_broadcast.subscribe();
         loop {
-            let mut recv = self.sync_now_broadcast.subscribe();
             select! {
                 _ = crate::foundation::time::sleep(Duration::from_millis(next_sleep_ms)) => {}
-                _ = recv.recv() => {}
+                ret = recv.recv() => match ret {
+                    Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break false,
+                }
             }
+            recv = recv.resubscribe();
 
             let interface_snapshot = service_impl.interface_peer_snapshot().await;
             let peers = &interface_snapshot.peers;
@@ -4804,7 +4814,7 @@ impl PeerRoute {
                             service_impl.context.subscribe_runtime_changes();
                     }
                 }
-                _ = crate::foundation::time::sleep(Duration::from_secs(1)) => {}
+                _ = crate::foundation::time::sleep(Duration::from_millis(250)) => {}
             }
         }
     }

@@ -54,6 +54,19 @@ enum PingResponse {
 const ACTIVE_TRAFFIC_PING_BYTES_THRESHOLD: u64 = 16 * 1024;
 const ACTIVE_TRAFFIC_MAX_BACKOFF_IDX: i32 = 0;
 
+/// Consecutive ping/pong misses required before declaring a peer connection dead.
+/// 1–2 transient losses are tolerated (anti-flap hysteresis); 3 consecutive misses
+/// close the connection within <= 2.0s on normal RTT links.
+const CONSECUTIVE_LOSS_CLOSE_THRESHOLD: u32 = 3;
+/// Default and minimum per-probe pong timeout (500ms => 3 consecutive misses = 1.5s).
+const DEFAULT_PING_TIMEOUT: Duration = Duration::from_millis(500);
+const MIN_PING_TIMEOUT: Duration = Duration::from_millis(500);
+/// Upper bound on adaptive per-probe timeout for high-RTT intercontinental links.
+const MAX_PING_TIMEOUT: Duration = Duration::from_secs(2);
+/// Interval for checking one-way TX-without-RX stalls (purely local atomic reads;
+/// sends zero packets on idle or healthy bidirectional links).
+const TX_STALL_CHECK_INTERVAL: Duration = Duration::from_millis(300);
+
 const QUEUE_RTT_WINDOW: Duration = Duration::from_secs(5 * 60);
 const QUEUE_RTT_MULTIPLIER: u32 = 2;
 const MIN_QUEUE_DELAY_US: u32 = 50_000;
@@ -346,6 +359,16 @@ impl PeerConnPinger {
         build_telemetry_ping_packet(my_node_id, peer_id, seq, tail)
     }
 
+    fn ping_timeout(&self) -> Duration {
+        let rtt_us: u64 = self.latency_stats.get_latency_us();
+        if rtt_us == 0 {
+            DEFAULT_PING_TIMEOUT
+        } else {
+            Duration::from_micros(rtt_us.saturating_mul(3))
+                .clamp(MIN_PING_TIMEOUT, MAX_PING_TIMEOUT)
+        }
+    }
+
     async fn do_pingpong_once(
         &self,
         receiver: &mut broadcast::Receiver<ZCPacket>,
@@ -390,7 +413,8 @@ impl PeerConnPinger {
                 }
             }
         };
-        let resp = timeout(Duration::from_secs(2), async {
+        let ping_timeout = self.ping_timeout();
+        let resp = timeout(ping_timeout, async {
             if let Some(token) = liveness_token {
                 tokio::select! {
                     ret = wait_for_pong => ret.map(|remote_tail| PingResponse::Pong {
@@ -428,7 +452,7 @@ impl PeerConnPinger {
 
         // one with 1% precision
         let loss_rate_stats_1 = WindowLatency::new(100);
-        // disconnect the connection if lost 5 pingpong consecutively
+        // disconnect the connection if lost CONSECUTIVE_LOSS_CLOSE_THRESHOLD pingpong consecutively
         let loss_counter = Arc::new(AtomicU32::new(0));
 
         let (trigger_sender, mut trigger_receiver) = tokio::sync::mpsc::channel(1);
@@ -462,7 +486,43 @@ impl PeerConnPinger {
         let mut queue_delay_estimate = QueueDelayEstimate::default();
         let mut rate_at = std::time::Instant::now();
         let mut tx_data_bytes = self.throughput_stats.tx_data_bytes();
-        while trigger_receiver.recv().await.is_some() {
+        let mut stall_check = interval(TX_STALL_CHECK_INTERVAL);
+        stall_check.tick().await;
+        let mut last_stall_tx_pkts = self.throughput_stats.tx_packets();
+        let mut last_stall_rx_pkts = self.throughput_stats.rx_packets();
+        loop {
+            if loss_counter.load(Ordering::Relaxed) == 0 {
+                let mut channel_closed = false;
+                loop {
+                    tokio::select! {
+                        trigger = trigger_receiver.recv() => {
+                            if trigger.is_none() {
+                                channel_closed = true;
+                            }
+                            break;
+                        }
+                        _ = stall_check.tick() => {
+                            let tx_pkts = self.throughput_stats.tx_packets();
+                            let rx_pkts = self.throughput_stats.rx_packets();
+                            let stalled =
+                                tx_pkts > last_stall_tx_pkts && rx_pkts == last_stall_rx_pkts;
+                            last_stall_tx_pkts = tx_pkts;
+                            last_stall_rx_pkts = rx_pkts;
+                            if stalled {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if channel_closed {
+                    break;
+                }
+            } else {
+                // Already in consecutive loss recovery: drain any buffered controller
+                // triggers and probe immediately (the previous probe already waited
+                // `ping_timeout()`), keeping dead-peer detection within <= 2.0s.
+                while trigger_receiver.try_recv().is_ok() {}
+            }
             let liveness_token = (loss_counter.load(Ordering::Relaxed) > 0)
                 .then(|| self.liveness.start_probe())
                 .flatten();
@@ -571,7 +631,7 @@ impl PeerConnPinger {
                 my_node_id
             );
 
-            if loss_counter.load(Ordering::Relaxed) >= 5 {
+            if loss_counter.load(Ordering::Relaxed) >= CONSECUTIVE_LOSS_CLOSE_THRESHOLD {
                 tracing::warn!(
                     ?ret,
                     ?self,
@@ -581,6 +641,9 @@ impl PeerConnPinger {
                 );
                 break;
             }
+
+            last_stall_tx_pkts = self.throughput_stats.tx_packets();
+            last_stall_rx_pkts = self.throughput_stats.rx_packets();
 
             self.loss_rate_stats
                 .store((effective_loss * 100.0).round() as u32, Ordering::Relaxed);
@@ -643,8 +706,8 @@ mod tests {
         let (ctrl_sender, mut receiver) = broadcast::channel(16);
         let pinger = PeerConnPinger::new(
             PeerConnId::new_v4(),
-            1,
-            2,
+            10_001,
+            10_002,
             TransportKind::Tcp,
             sender,
             ctrl_sender.clone(),
@@ -746,8 +809,8 @@ mod tests {
         let throughput = Arc::new(Throughput::new());
         let mut pinger = PeerConnPinger::new(
             PeerConnId::new_v4(),
-            1,
-            2,
+            10_003,
+            10_004,
             TransportKind::Tcp,
             tunnel.get_sink(),
             ctrl_sender,
@@ -808,8 +871,8 @@ mod tests {
         let (ctrl_sender, _) = broadcast::channel(16);
         let mut pinger = PeerConnPinger::new(
             PeerConnId::new_v4(),
-            1,
-            2,
+            10_005,
+            10_006,
             TransportKind::Tcp,
             local_tunnel.get_sink(),
             ctrl_sender,
@@ -870,5 +933,169 @@ mod tests {
             active_pings >= 3,
             "expected at least 3 pings in 6s of active traffic, got {active_pings}"
         );
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[tokio::test(start_paused = true)]
+    async fn dead_peer_detection_triggers_within_two_seconds_on_tx_stall() {
+        let (local_tunnel, _remote_tunnel) = create_ring_tunnel_pair();
+        let tunnel = MpscTunnel::new(local_tunnel, None);
+        let (ctrl_sender, _) = broadcast::channel(16);
+        let throughput = Arc::new(Throughput::new());
+        let mut pinger = PeerConnPinger::new(
+            PeerConnId::new_v4(),
+            10_101,
+            10_102,
+            TransportKind::Udp,
+            tunnel.get_sink(),
+            ctrl_sender,
+            Arc::new(WindowLatency::new(15)),
+            Arc::new(AtomicU32::new(0)),
+            throughput.clone(),
+            Arc::new(NoopPeerContext::default()),
+            "test".to_owned(),
+            PeerConnLiveness::new(),
+            Duration::from_secs(32),
+        );
+
+        // Simulate outbound traffic hitting a dead peer (TX advances, RX stays 0).
+        let tx_driver = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                throughput.record_tx_bytes(64);
+            }
+        });
+
+        let started_at = tokio::time::Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(2), pinger.pingpong()).await;
+        tx_driver.abort();
+
+        assert!(
+            result.is_ok(),
+            "dead-peer detection exceeded 2.0s budget (elapsed: {:?})",
+            started_at.elapsed()
+        );
+        assert!(
+            started_at.elapsed() <= Duration::from_secs(2),
+            "expected dead-peer detection <= 2.0s, got {:?}",
+            started_at.elapsed()
+        );
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[tokio::test(start_paused = true)]
+    async fn transient_one_or_two_ping_losses_do_not_trigger_false_failover() {
+        let (local_tunnel, remote_tunnel) = create_ring_tunnel_pair();
+        let tunnel = MpscTunnel::new(local_tunnel, None);
+        let (mut remote_stream, _remote_sink) = remote_tunnel.split();
+        let (ctrl_sender, _) = broadcast::channel(16);
+        let ctrl_reply = ctrl_sender.clone();
+
+        // Drop the first 2 consecutive pings (seq 0 and seq 1), then echo all subsequent pings.
+        let remote = tokio::spawn(async move {
+            while let Some(Ok(packet)) = remote_stream.next().await {
+                if packet.peer_manager_header().unwrap().packet_type == PacketType::Ping as u8 {
+                    let payload = packet.payload();
+                    let seq = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+                    if seq >= 2 {
+                        let _ = ctrl_reply.send(packet);
+                    }
+                }
+            }
+        });
+
+        let latency = Arc::new(WindowLatency::new(15));
+        let mut pinger = PeerConnPinger::new(
+            PeerConnId::new_v4(),
+            10_201,
+            10_202,
+            TransportKind::Udp,
+            tunnel.get_sink(),
+            ctrl_sender,
+            latency.clone(),
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(Throughput::new()),
+            Arc::new(NoopPeerContext::default()),
+            "test".to_owned(),
+            PeerConnLiveness::new(),
+            Duration::from_secs(1),
+        );
+
+        let result = tokio::time::timeout(Duration::from_secs(5), pinger.pingpong()).await;
+        remote.abort();
+
+        assert!(
+            result.is_err(),
+            "2 transient ping losses must NOT trigger false failover"
+        );
+    }
+
+    #[tokio::test]
+    async fn adaptive_ping_timeout_scales_for_high_rtt_links() {
+        let (local_tunnel, _remote_tunnel) = create_ring_tunnel_pair();
+        let tunnel = MpscTunnel::new(local_tunnel, None);
+        let (ctrl_sender, _) = broadcast::channel(16);
+        let latency = Arc::new(WindowLatency::new(15));
+        let pinger = PeerConnPinger::new(
+            PeerConnId::new_v4(),
+            10_301,
+            10_302,
+            TransportKind::Udp,
+            tunnel.get_sink(),
+            ctrl_sender,
+            latency.clone(),
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(Throughput::new()),
+            Arc::new(NoopPeerContext::default()),
+            "test".to_owned(),
+            PeerConnLiveness::new(),
+            Duration::from_secs(32),
+        );
+
+        assert_eq!(pinger.ping_timeout(), Duration::from_millis(500));
+
+        // 20ms RTT -> 3 * 20ms = 60ms, clamped to 500ms floor.
+        latency.record_latency(20_000);
+        assert_eq!(pinger.ping_timeout(), Duration::from_millis(500));
+
+        // 300ms intercontinental RTT -> 3 * 300ms = 900ms.
+        let high_rtt = Arc::new(WindowLatency::new(1));
+        high_rtt.record_latency(300_000);
+        let pinger_high = PeerConnPinger::new(
+            PeerConnId::new_v4(),
+            10_303,
+            10_304,
+            TransportKind::Udp,
+            tunnel.get_sink(),
+            broadcast::channel(16).0,
+            high_rtt,
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(Throughput::new()),
+            Arc::new(NoopPeerContext::default()),
+            "test".to_owned(),
+            PeerConnLiveness::new(),
+            Duration::from_secs(32),
+        );
+        assert_eq!(pinger_high.ping_timeout(), Duration::from_millis(900));
+
+        // 1000ms satellite RTT -> clamped to 2000ms cap.
+        let sat_rtt = Arc::new(WindowLatency::new(1));
+        sat_rtt.record_latency(1_000_000);
+        let pinger_sat = PeerConnPinger::new(
+            PeerConnId::new_v4(),
+            10_305,
+            10_306,
+            TransportKind::Udp,
+            tunnel.get_sink(),
+            broadcast::channel(16).0,
+            sat_rtt,
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(Throughput::new()),
+            Arc::new(NoopPeerContext::default()),
+            "test".to_owned(),
+            PeerConnLiveness::new(),
+            Duration::from_secs(32),
+        );
+        assert_eq!(pinger_sat.ping_timeout(), Duration::from_secs(2));
     }
 }

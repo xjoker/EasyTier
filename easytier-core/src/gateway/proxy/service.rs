@@ -57,6 +57,25 @@ fn smoltcp_proxy_inet() -> Ipv4Inet {
         .expect("smoltcp proxy address must be a valid IPv4 interface")
 }
 
+/// Resolves whether user-space smoltcp should be used for proxy TCP termination.
+///
+/// Automatically enables smoltcp when KCP or QUIC proxy is active (and the
+/// `proxy-smoltcp-stack` feature is compiled in) so Linux hosts with strict
+/// `nftables`/1Panel input rules never drop the `.0` kernel loopback SYN.
+pub(crate) fn effective_smoltcp_enabled(config: &CoreInstanceRuntimeConfig) -> bool {
+    if config.services.proxy.force_smoltcp {
+        return true;
+    }
+    #[cfg(feature = "proxy-smoltcp-stack")]
+    {
+        let flags = &config.peer.flags;
+        if flags.enable_kcp_proxy || flags.enable_quic_proxy {
+            return true;
+        }
+    }
+    false
+}
+
 fn runtime_snapshot(
     config: &CoreInstanceRuntimeConfig,
     smoltcp_enabled: bool,
@@ -119,8 +138,9 @@ where
     }
 
     pub(crate) fn latch_smoltcp(&self) {
+        let snapshot = self.config.snapshot();
         self.smoltcp_enabled.store(
-            self.config.snapshot().services.proxy.force_smoltcp,
+            effective_smoltcp_enabled(snapshot.as_ref()),
             Ordering::Release,
         );
     }
@@ -525,5 +545,29 @@ mod tests {
             options.purpose,
             crate::socket::udp::UdpSocketPurpose::ProxyNat
         );
+    }
+
+    #[test]
+    fn effective_smoltcp_auto_enables_for_kcp_and_quic_proxy() {
+        let base = test_config();
+        assert!(!effective_smoltcp_enabled(&base));
+
+        let mut kcp = test_config();
+        Arc::make_mut(&mut kcp.peer).flags.enable_kcp_proxy = true;
+        assert_eq!(
+            effective_smoltcp_enabled(&kcp),
+            cfg!(feature = "proxy-smoltcp-stack")
+        );
+
+        let mut quic = test_config();
+        Arc::make_mut(&mut quic.peer).flags.enable_quic_proxy = true;
+        assert_eq!(
+            effective_smoltcp_enabled(&quic),
+            cfg!(feature = "proxy-smoltcp-stack")
+        );
+
+        let mut forced = test_config();
+        forced.services.proxy.force_smoltcp = true;
+        assert!(effective_smoltcp_enabled(&forced));
     }
 }

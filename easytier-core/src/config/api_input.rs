@@ -58,6 +58,18 @@ pub fn add_proxy_network_to_config(
 pub type NetworkingMethod = easytier_proto::api::manage::NetworkingMethod;
 pub type NetworkConfig = easytier_proto::api::manage::NetworkConfig;
 
+fn effective_api_use_smoltcp(
+    use_smoltcp: Option<bool>,
+    enable_kcp_proxy: Option<bool>,
+    enable_quic_proxy: Option<bool>,
+) -> Option<bool> {
+    use_smoltcp.or_else(|| {
+        (cfg!(feature = "proxy-smoltcp-stack")
+            && (enable_kcp_proxy == Some(true) || enable_quic_proxy == Some(true)))
+        .then_some(true)
+    })
+}
+
 pub(crate) fn set_network_flags(result: &mut NetworkConfig, flags: FlagsPatch) {
     result.latency_first = flags.latency_first;
     result.dev_name = flags.dev_name;
@@ -558,7 +570,11 @@ impl NetworkConfigExt for NetworkConfig {
             encryption_algorithm: self.encryption_algorithm.clone(),
             data_compress_algo: self.data_compress_algo.map(|algorithm| algorithm.max(1)),
             latency_first: self.latency_first,
-            use_smoltcp: self.use_smoltcp,
+            use_smoltcp: effective_api_use_smoltcp(
+                self.use_smoltcp,
+                self.enable_kcp_proxy,
+                self.enable_quic_proxy,
+            ),
             enable_kcp_proxy: self.enable_kcp_proxy,
             disable_kcp_input: self.disable_kcp_input,
             enable_quic_proxy: self.enable_quic_proxy,
@@ -1493,5 +1509,39 @@ disableP2p = false
             Some(false)
         );
         assert!(flags.get("disableP2p").is_none());
+    }
+
+    #[test]
+    fn api_input_auto_enables_use_smoltcp_for_kcp_and_quic_unless_explicitly_disabled() {
+        let mut kcp_default = standalone_config();
+        kcp_default.enable_kcp_proxy = Some(true);
+        kcp_default.use_smoltcp = None;
+        let kcp_cfg = kcp_default.gen_config().unwrap();
+        assert_eq!(
+            kcp_cfg.get_flags().use_smoltcp,
+            cfg!(feature = "proxy-smoltcp-stack")
+        );
+
+        let mut quic_default = standalone_config();
+        quic_default.enable_quic_proxy = Some(true);
+        quic_default.use_smoltcp = None;
+        let quic_cfg = quic_default.gen_config().unwrap();
+        assert_eq!(
+            quic_cfg.get_flags().use_smoltcp,
+            cfg!(feature = "proxy-smoltcp-stack")
+        );
+
+        let mut kcp_explicit_off = standalone_config();
+        kcp_explicit_off.enable_kcp_proxy = Some(true);
+        kcp_explicit_off.use_smoltcp = Some(false);
+        let off_cfg = kcp_explicit_off.gen_config().unwrap();
+        assert!(!off_cfg.get_flags().use_smoltcp);
+
+        let mut plain = standalone_config();
+        plain.enable_kcp_proxy = Some(false);
+        plain.enable_quic_proxy = Some(false);
+        plain.use_smoltcp = None;
+        let plain_cfg = plain.gen_config().unwrap();
+        assert!(!plain_cfg.get_flags().use_smoltcp);
     }
 }
