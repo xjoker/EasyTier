@@ -189,11 +189,13 @@ pub(crate) fn get_next_hop_policy(is_latency_first: bool) -> NextHopPolicy {
     }
 }
 
+pub(crate) const MAX_FORWARD_COUNTER: u8 = 11;
+
 #[inline]
 pub(crate) fn should_clear_latency_first_on_forward(forward_counter: u8) -> bool {
-    // Origin starts at forward_counter = 1 and hard TTL drops at > 7.
+    // Origin starts at forward_counter = 1 and hard TTL drops at > MAX_FORWARD_COUNTER (11).
     // Preserve latency_first through 6-hop paths (forward_counter <= 5),
-    // leaving 2 hops of LeastHop fallback (6, 7) to break transient loops.
+    // leaving 6 hops of LeastHop fallback (6..=11) to break transient loops or long detours.
     forward_counter > 5
 }
 
@@ -3615,7 +3617,7 @@ impl PeerPacketRouter {
                 return;
             }
 
-            if hdr.forward_counter > 7 {
+            if hdr.forward_counter > MAX_FORWARD_COUNTER {
                 tracing::warn!(?hdr, "forward counter exceed, drop packet");
                 return;
             }

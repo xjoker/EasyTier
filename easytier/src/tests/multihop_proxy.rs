@@ -247,21 +247,25 @@ async fn run_chain_tcp_echo(hops: usize, mode: ProxyMode, latency_first: bool) {
     }
 }
 
+#[cfg(feature = "kcp")]
 #[tokio::test]
 async fn multihop_3hop_kcp_proxy_tcp_echo() {
     run_chain_tcp_echo(3, ProxyMode::Kcp, true).await;
 }
 
+#[cfg(feature = "kcp")]
 #[tokio::test]
 async fn multihop_4hop_kcp_proxy_tcp_echo() {
     run_chain_tcp_echo(4, ProxyMode::Kcp, true).await;
 }
 
+#[cfg(feature = "quic")]
 #[tokio::test]
 async fn multihop_3hop_quic_proxy_tcp_echo() {
     run_chain_tcp_echo(3, ProxyMode::Quic, true).await;
 }
 
+#[cfg(feature = "quic")]
 #[tokio::test]
 async fn multihop_4hop_quic_proxy_tcp_echo() {
     run_chain_tcp_echo(4, ProxyMode::Quic, true).await;
