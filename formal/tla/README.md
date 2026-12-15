@@ -19,7 +19,7 @@ The runner executes every positive (`*_pass.cfg`) and negative-control (`*_neg_*
 - **Negative-control configs** (`fail:<ExactInvariantName>`) must exit non-zero **and** report the **exact** expected invariant violation (syntax/config errors, unexpected passes, or violations of a different invariant are rejected as test failures).
 - The script exits `0` only when 100% of positive configs pass and 100% of negative controls fail on their exact expected invariant.
 
-## Models & Controls (9 Models, 27 Configs, pinned to `89c7da54`)
+## Models & Controls (11 Models, 33 Configs, pinned to `029bfc0e`)
 
 | Model | Modeled Rust Sources | Positive Config | Negative Control(s) (Exact Expected Violation) |
 |---|---|---|---|
@@ -32,6 +32,8 @@ The runner executes every positive (`*_pass.cfg`) and negative-control (`*_neg_*
 | `Ss2022Replay.tla` | `easytier-proxy/src/protocol/ss2022.rs:42,128-200,231-315` | `Ss2022Replay_pass.cfg` (SIP022 EIH salt replay admission filter + monotonic AEAD nonce counter + chunk cap + half-close/EOF) | `Ss2022Replay_neg_replay.cfg` (`fail:NoReplayAccepted` — replay filter disabled); `Ss2022Replay_neg_nonce_reuse.cfg` (`fail:NoNonceReuse` — nonce wraparound) |
 | `ObfsFraming.tla` | `easytier-proxy/src/transport/obfs.rs:21-24,194-356,474-640,850-895` | `ObfsFraming_pass.cfg` (`obfs-http` split `\r\n\r\n` + trailing byte preservation + 16 KiB header cap; `obfs-tls` <= 16,384 B record split + ordered flush) | `ObfsFraming_neg_http_cap.cfg` (`fail:HttpHeaderCap` — HTTP header cap disabled); `ObfsFraming_neg_tls_oversize.cfg` (`fail:TlsRecordCap` — TLS record splitting disabled) |
 | `ListenerPlan.tla` | `easytier-core/src/listener/plan.rs:44-86,154-297,359-375`, `mod.rs:131-167,250-280` | `ListenerPlan_pass.cfg` (IPv4/IPv6 shadow deduplication + explicit `must_succeed` preservation + saturating exponential retry backoff with reset on `Ok(())`) | `ListenerPlan_neg_dup_shadow.cfg` (`fail:NoDuplicateListeners` — shadow dedup disabled); `ListenerPlan_neg_no_backoff.cfg` (`fail:BackoffBounded` — backoff cap disabled) |
+| `InProcessBridge.tla` | Route 1 in-process L3 bridge (`cn` <-> `overseas`) spec (`029bfc0e`) | `InProcessBridge_pass.cfg` (IPv4 TTL decrement + drop at `ttl <= 1`, directional stateful Bridge ACL allowing `cn -> overseas` & stateful return `ack`, bounded flow table `<= MaxFlows`) | `InProcessBridge_neg_no_ttl.cfg` (`fail:TtlBoundedNoLoop` — TTL decrement omitted); `InProcessBridge_neg_reverse_acl.cfg` (`fail:NoUnsolicitedReverseFlow` — directional reverse ACL bypassed) |
+| `FastFailover.tla` | Route 1 Dual-IX (`ix_hk`, `ix_jp`) fast dead-peer detection spec (`029bfc0e`) | `FastFailover_pass.cfg` (consecutive missed keepalives >= `MissThreshold` marks primary unusable & switches to healthy backup IX, anti-flap hysteresis on single transient miss, `WF` liveness `EventualFailoverWhenPrimaryDead`) | `FastFailover_neg_spurious_flap.cfg` (`fail:NoSpuriousFlapOnSingleMiss` — `MissThreshold = 1` flaps on single transient drop); `FastFailover_neg_no_switch.cfg` (`fail:ActiveRouteValid` — dead primary never evicted from active route) |
 
 ## Maintenance Rules
 

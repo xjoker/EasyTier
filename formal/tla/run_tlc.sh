@@ -48,6 +48,12 @@ CASES=(
     "ListenerPlan:ListenerPlan_pass.cfg:pass"
     "ListenerPlan:ListenerPlan_neg_dup_shadow.cfg:fail:NoDuplicateListeners"
     "ListenerPlan:ListenerPlan_neg_no_backoff.cfg:fail:BackoffBounded"
+    "InProcessBridge:InProcessBridge_pass.cfg:pass"
+    "InProcessBridge:InProcessBridge_neg_no_ttl.cfg:fail:TtlBoundedNoLoop"
+    "InProcessBridge:InProcessBridge_neg_reverse_acl.cfg:fail:NoUnsolicitedReverseFlow"
+    "FastFailover:FastFailover_pass.cfg:pass"
+    "FastFailover:FastFailover_neg_spurious_flap.cfg:fail:NoSpuriousFlapOnSingleMiss"
+    "FastFailover:FastFailover_neg_no_switch.cfg:fail:ActiveRouteValid"
 )
 
 PASS_COUNT=0
