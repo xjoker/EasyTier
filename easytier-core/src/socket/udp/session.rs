@@ -1,13 +1,18 @@
 use std::{
     io,
     net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6},
-    sync::{Arc, Mutex as StdMutex, Weak},
+    sync::{
+        Arc, Mutex as StdMutex, Weak,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
+use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use bytes::BytesMut;
 use dashmap::DashMap;
 use futures::{SinkExt, StreamExt};
+use parking_lot::Mutex as ParkingMutex;
 use serde::{Deserialize, Serialize};
 use tokio::{
     sync::{Mutex as TokioMutex, mpsc, oneshot, watch},
@@ -356,10 +361,35 @@ pub(super) struct ClassifiedUdpSessionAccept {
     pub(super) accept_enabled: std::sync::atomic::AtomicBool,
 }
 
+#[derive(Debug, Default)]
+pub(super) struct PinnedSrcIp {
+    ip: ArcSwapOption<IpAddr>,
+}
+
+impl PinnedSrcIp {
+    pub(super) fn get(&self) -> Option<IpAddr> {
+        self.ip.load().as_deref().copied()
+    }
+
+    pub(super) fn set(&self, ip: IpAddr) {
+        if self.get() == Some(ip) {
+            return;
+        }
+        self.ip.store(Some(Arc::new(ip)));
+    }
+
+    pub(super) fn clear_if_eq(&self, expected: IpAddr) {
+        let current = self.ip.load();
+        if current.as_deref().copied() == Some(expected) {
+            let _ = self.ip.compare_and_swap(&*current, None);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct UdpSessionIncomingSender {
-    sender: StdMutex<RingSocketSender<UdpSessionDatagram>>,
-    pinned_src_ip: Arc<StdMutex<Option<IpAddr>>>,
+    sender: ParkingMutex<RingSocketSender<UdpSessionDatagram>>,
+    pinned_src_ip: Arc<PinnedSrcIp>,
 }
 
 #[derive(Debug, Clone)]
@@ -498,6 +528,7 @@ enum UdpSessionCloseTarget {
     Classified {
         key: ClassifiedUdpSessionKey,
         sessions: Arc<ClassifiedUdpSessionRegistry>,
+        quic_session_count: Arc<AtomicUsize>,
     },
 }
 
@@ -523,10 +554,15 @@ impl UdpSessionClose {
         key: ClassifiedUdpSessionKey,
         close: watch::Sender<bool>,
         sessions: Arc<ClassifiedUdpSessionRegistry>,
+        quic_session_count: Arc<AtomicUsize>,
     ) -> Self {
         Self {
             close,
-            target: UdpSessionCloseTarget::Classified { key, sessions },
+            target: UdpSessionCloseTarget::Classified {
+                key,
+                sessions,
+                quic_session_count,
+            },
         }
     }
 
@@ -537,8 +573,12 @@ impl UdpSessionClose {
             UdpSessionCloseTarget::EasyTier { key, sessions } => {
                 close_udp_session(sessions, *key);
             }
-            UdpSessionCloseTarget::Classified { key, sessions } => {
-                close_classified_udp_session(sessions, *key);
+            UdpSessionCloseTarget::Classified {
+                key,
+                sessions,
+                quic_session_count,
+            } => {
+                close_classified_udp_session(sessions, quic_session_count, *key);
             }
         }
         let _ = self.close.send(true);
@@ -598,8 +638,10 @@ impl UdpSession {
         if *shutdown.borrow() {
             let _ = rings.close_tx.send(true);
         }
+        let bound_ip = (!local_addr.ip().is_unspecified()).then_some(local_addr.ip());
         let send_task = tokio::spawn(forward_udp_session_to_socket(
             socket,
+            bound_ip,
             peer_addr,
             codec,
             rings.session_send_rx,
@@ -752,7 +794,7 @@ pub(super) struct UdpSessionRingParts {
     pub(super) session_recv_tx: Arc<UdpSessionIncomingSender>,
     pub(super) session_send_tx: RingSocketSender<UdpSessionOutbound>,
     pub(super) session_send_rx: RingSocketReceiver<UdpSessionOutbound>,
-    pub(super) pinned_src_ip: Arc<StdMutex<Option<IpAddr>>>,
+    pub(super) pinned_src_ip: Arc<PinnedSrcIp>,
     pub(super) close_tx: watch::Sender<bool>,
     pub(super) close_rx: watch::Receiver<bool>,
 }
@@ -766,12 +808,12 @@ pub(super) fn create_udp_session_rings() -> UdpSessionRingParts {
     let (_unused_session_recv_peer_rx, session_recv_tx) = session_recv_tx_socket.split();
     let (session_send_rx, _unused_session_send_peer_tx) = session_send_rx_socket.split();
     let (_unused_session_send_rx, session_send_tx) = session_send_tx_socket.split();
-    let pinned_src_ip = Arc::new(StdMutex::new(None));
+    let pinned_src_ip = Arc::new(PinnedSrcIp::default());
     let (close_tx, close_rx) = watch::channel(false);
     UdpSessionRingParts {
         session_recv_rx,
         session_recv_tx: Arc::new(UdpSessionIncomingSender {
-            sender: StdMutex::new(session_recv_tx),
+            sender: ParkingMutex::new(session_recv_tx),
             pinned_src_ip: pinned_src_ip.clone(),
         }),
         session_send_tx,
@@ -797,9 +839,13 @@ pub(super) fn close_udp_session(sessions: &UdpSessionRegistry, key: UdpSessionKe
 
 pub(super) fn close_classified_udp_session(
     classified_sessions: &ClassifiedUdpSessionRegistry,
+    quic_session_count: &AtomicUsize,
     key: ClassifiedUdpSessionKey,
 ) {
     if let Some((_, entry)) = classified_sessions.remove(&key) {
+        if key.protocol == UdpSessionProtocol::Quic {
+            quic_session_count.fetch_sub(1, Ordering::Relaxed);
+        }
         let _ = entry.close.send(true);
     }
 }
@@ -817,6 +863,7 @@ pub(super) fn close_all_udp_sessions(sessions: &UdpSessionRegistry) {
 
 pub(super) fn close_all_classified_udp_sessions(
     classified_sessions: &ClassifiedUdpSessionRegistry,
+    quic_session_count: &AtomicUsize,
 ) {
     let close_senders = classified_sessions
         .iter()
@@ -826,6 +873,7 @@ pub(super) fn close_all_classified_udp_sessions(
         let _ = close.send(true);
     }
     classified_sessions.clear();
+    quic_session_count.store(0, Ordering::Relaxed);
 }
 
 fn ring_socket_error_to_io(error: crate::socket::ring::RingSocketError) -> io::Error {
@@ -878,15 +926,19 @@ fn is_stale_pinned_src_error(err: &io::Error) -> bool {
 
 async fn send_session_datagram<S>(
     socket: &Arc<S>,
+    bound_ip: Option<IpAddr>,
     datagram: &[u8],
     peer_addr: SocketAddr,
-    pinned_src_ip: &Arc<StdMutex<Option<IpAddr>>>,
+    pinned_src_ip: &PinnedSrcIp,
 ) -> io::Result<usize>
 where
     S: VirtualUdpSocket,
 {
-    let pinned = *pinned_src_ip.lock().unwrap();
+    let pinned = pinned_src_ip.get();
     if let Some(src_ip) = pinned.filter(|ip| src_ip_matches_peer_addr(*ip, peer_addr)) {
+        if bound_ip == Some(src_ip) {
+            return socket.send_to(datagram, peer_addr).await;
+        }
         // Pin only the local source IP (`src_ifindex: None` -> `ifindex = 0`) so
         // asymmetric multi-WAN routing continues to work unless the socket itself
         // is bound to a specific device.
@@ -897,12 +949,7 @@ where
         match socket.send_to_with_meta(datagram, peer_addr, meta).await {
             Ok(sent) => return Ok(sent),
             Err(err) if is_stale_pinned_src_error(&err) => {
-                {
-                    let mut guard = pinned_src_ip.lock().unwrap();
-                    if *guard == Some(src_ip) {
-                        *guard = None;
-                    }
-                }
+                pinned_src_ip.clear_if_eq(src_ip);
                 tracing::debug!(
                     ?err,
                     ?src_ip,
@@ -919,10 +966,11 @@ where
 
 async fn forward_udp_session_to_socket<S>(
     socket: Arc<S>,
+    bound_ip: Option<IpAddr>,
     peer_addr: SocketAddr,
     codec: UdpSessionCodec,
     mut outgoing: RingSocketReceiver<UdpSessionOutbound>,
-    pinned_src_ip: Arc<StdMutex<Option<IpAddr>>>,
+    pinned_src_ip: Arc<PinnedSrcIp>,
     close: UdpSessionClose,
 ) where
     S: VirtualUdpSocket,
@@ -973,7 +1021,7 @@ async fn forward_udp_session_to_socket<S>(
                 (datagram, None)
             }
         };
-        match send_session_datagram(&socket, &datagram, peer_addr, &pinned_src_ip).await {
+        match send_session_datagram(&socket, bound_ip, &datagram, peer_addr, &pinned_src_ip).await {
             Ok(_) => {
                 if let Some((completion, payload_len)) = completion {
                     let _ = completion.send(Ok(payload_len));
@@ -1024,10 +1072,10 @@ pub(super) fn dispatch_payload_to_session(
 ) -> bool {
     let payload = payload.into();
     if let Some(dst_ip) = payload.dst_ip.filter(|ip| is_pinnable_src_ip(*ip)) {
-        *incoming.pinned_src_ip.lock().unwrap() = Some(dst_ip);
+        incoming.pinned_src_ip.set(dst_ip);
     }
     let result = {
-        let mut incoming = incoming.sender.lock().unwrap();
+        let mut incoming = incoming.sender.lock();
         match policy {
             UdpSessionEnqueuePolicy::Lossy => incoming.try_send(payload),
             UdpSessionEnqueuePolicy::Reliable => incoming.force_send(payload),
@@ -1267,7 +1315,7 @@ mod tests {
             ),
             UdpSessionEnqueuePolicy::Reliable,
         ));
-        assert_eq!(*pinned_ref.lock().unwrap(), Some(stale_ip));
+        assert_eq!(pinned_ref.get(), Some(stale_ip));
 
         assert_eq!(session.send(b"reply-1").await.unwrap(), 7);
         assert_eq!(
@@ -1285,7 +1333,7 @@ mod tests {
         // and retries unpinned without closing the UdpSession.
         socket.fail_next_pinned_with(io::Error::from(io::ErrorKind::AddrNotAvailable));
         assert_eq!(session.send(b"reply-2").await.unwrap(), 7);
-        assert_eq!(*pinned_ref.lock().unwrap(), None);
+        assert_eq!(pinned_ref.get(), None);
         assert!(!*session.closed.borrow(), "session must remain open");
         assert_eq!(
             socket.take_sends(),
@@ -1314,15 +1362,56 @@ mod tests {
                 ),
                 UdpSessionEnqueuePolicy::Reliable,
             ));
-            assert_eq!(*pinned_ref.lock().unwrap(), Some(rotated_ip));
+            assert_eq!(pinned_ref.get(), Some(rotated_ip));
             socket.fail_next_pinned_with(err);
             assert_eq!(session.send(b"reply-4").await.unwrap(), 7);
-            assert_eq!(*pinned_ref.lock().unwrap(), None);
+            assert_eq!(pinned_ref.get(), None);
             assert!(!*session.closed.borrow(), "session must remain open");
             assert_eq!(
                 socket.take_sends(),
                 vec![RecordedUdpSend::Unpinned(b"reply-4".to_vec())]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn specific_bound_local_ip_uses_unpinned_fast_path() {
+        let bound_ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let local_addr = SocketAddr::new(bound_ip, 11010);
+        let peer_addr: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+
+        let socket = Arc::new(PinningTestUdpSocket::new(local_addr));
+        let rings = create_udp_session_rings();
+        let incoming = rings.session_recv_tx.clone();
+        let close = UdpSessionClose::signal_only(rings.close_tx.clone());
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let session = UdpSession::new(
+            socket.clone(),
+            local_addr,
+            peer_addr,
+            UdpSessionKind::WireGuard,
+            UdpSessionCodec::Identity,
+            rings,
+            close,
+            shutdown_rx,
+        );
+
+        assert!(dispatch_payload_to_session(
+            &incoming,
+            UdpSessionDatagram::new(
+                BytesMut::from(&b"hello"[..]),
+                UdpSocketRecvMeta {
+                    dst_ip: Some(bound_ip),
+                },
+            ),
+            UdpSessionEnqueuePolicy::Reliable,
+        ));
+
+        assert_eq!(session.send(b"fast-reply").await.unwrap(), 10);
+        assert_eq!(
+            socket.take_sends(),
+            vec![RecordedUdpSend::Unpinned(b"fast-reply".to_vec())]
+        );
     }
 }

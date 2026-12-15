@@ -4,6 +4,8 @@ use std::{
 };
 
 use async_trait::async_trait;
+#[cfg(unix)]
+use bytes::BytesMut;
 #[cfg(any(feature = "wireguard", test))]
 use easytier_core::socket::{
     NetNamespace,
@@ -43,9 +45,48 @@ pub(crate) fn new_runtime_udp_session_listener(
     UdpSessionSocketListener::new_with_request(url, request, accept_kind, runtime)
 }
 
+#[cfg(unix)]
+const UDP_RECV_SLAB_CAPACITY: usize = 128 * 1024;
+
+#[cfg(unix)]
+struct RecvSlabGuard<'a> {
+    slot: &'a std::sync::Mutex<BytesMut>,
+    buf: BytesMut,
+}
+
+#[cfg(unix)]
+impl<'a> RecvSlabGuard<'a> {
+    fn take(slot: &'a std::sync::Mutex<BytesMut>, min_cap: usize) -> Self {
+        let mut buf = {
+            let mut guard = slot.lock().unwrap();
+            std::mem::take(&mut *guard)
+        };
+        if buf.capacity() < min_cap {
+            buf.reserve(UDP_RECV_SLAB_CAPACITY.max(min_cap));
+        }
+        Self { slot, buf }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for RecvSlabGuard<'_> {
+    fn drop(&mut self) {
+        self.buf.clear();
+        if self.buf.capacity() > 0 {
+            let mut guard = self.slot.lock().unwrap();
+            if self.buf.capacity() > guard.capacity() {
+                *guard = std::mem::take(&mut self.buf);
+            }
+        }
+    }
+}
+
 pub struct RuntimeUdpSocket {
     socket: Arc<UdpSocket>,
     context: SocketContext,
+    bound_ip: Option<IpAddr>,
+    #[cfg(unix)]
+    recv_slab: std::sync::Mutex<BytesMut>,
 }
 
 impl RuntimeUdpSocket {
@@ -55,10 +96,23 @@ impl RuntimeUdpSocket {
     }
 
     pub(crate) fn new_with_context(socket: Arc<UdpSocket>, context: SocketContext) -> Self {
-        if let Err(err) = udp_src::enable_recv_pktinfo(&socket) {
+        let bound_ip = socket
+            .local_addr()
+            .ok()
+            .map(|addr| addr.ip())
+            .filter(|ip| !ip.is_unspecified());
+        if bound_ip.is_none()
+            && let Err(err) = udp_src::enable_recv_pktinfo(&socket)
+        {
             tracing::debug!(?err, "enable udp pktinfo failed");
         }
-        Self { socket, context }
+        Self {
+            socket,
+            context,
+            bound_ip,
+            #[cfg(unix)]
+            recv_slab: std::sync::Mutex::new(BytesMut::new()),
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -105,24 +159,49 @@ impl VirtualUdpSocket for RuntimeUdpSocket {
         {
             return udp_src::send_to_with_src_ipv6(&self.socket, src, ifindex, dst, data);
         }
-        if let Some(src_ip) = meta.src_ip {
+        if let Some(src_ip) = meta.src_ip
+            && self.bound_ip != Some(src_ip)
+        {
             return udp_src::send_to_with_src_ip(&self.socket, src_ip, addr, data).await;
         }
-        self.socket.try_send_to(data, addr)
+        self.socket.send_to(data, addr).await
     }
 
     async fn recv_from_with_meta(
         &self,
         buf: &mut [u8],
     ) -> std::io::Result<(usize, SocketAddr, UdpSocketRecvMeta)> {
+        if let Some(bound_ip) = self.bound_ip {
+            let (len, addr) = self.socket.recv_from(buf).await?;
+            return Ok((
+                len,
+                addr,
+                UdpSocketRecvMeta {
+                    dst_ip: Some(bound_ip),
+                },
+            ));
+        }
         let (len, addr, dst_ip) = udp_src::recv_from_with_dst_ip(&self.socket, buf).await?;
         Ok((len, addr, UdpSocketRecvMeta { dst_ip }))
     }
 
     #[cfg(unix)]
     async fn recv_datagram(&self) -> std::io::Result<UdpSocketDatagram> {
+        let mut slab = RecvSlabGuard::take(&self.recv_slab, MAX_UDP_DATAGRAM_SIZE);
+        if let Some(bound_ip) = self.bound_ip {
+            let (len, remote_addr) = self.socket.recv_buf_from(&mut slab.buf).await?;
+            let payload = slab.buf.split_to(len);
+            return Ok(UdpSocketDatagram {
+                payload,
+                remote_addr,
+                meta: UdpSocketRecvMeta {
+                    dst_ip: Some(bound_ip),
+                },
+            });
+        }
         let (payload, remote_addr, dst_ip) =
-            udp_src::recv_datagram_with_dst_ip(&self.socket, MAX_UDP_DATAGRAM_SIZE).await?;
+            udp_src::recv_datagram_with_dst_ip(&self.socket, &mut slab.buf, MAX_UDP_DATAGRAM_SIZE)
+                .await?;
         Ok(UdpSocketDatagram {
             payload,
             remote_addr,
@@ -132,8 +211,35 @@ impl VirtualUdpSocket for RuntimeUdpSocket {
 
     #[cfg(unix)]
     async fn recv_session_datagram(&self) -> std::io::Result<UdpSocketDatagram> {
-        let (payload, remote_addr, dst_ip) =
-            udp_src::recv_datagram_with_dst_ip(&self.socket, MAX_UDP_SESSION_DATAGRAM_SIZE).await?;
+        let mut slab = RecvSlabGuard::take(&self.recv_slab, MAX_UDP_SESSION_DATAGRAM_SIZE + 1);
+        if let Some(bound_ip) = self.bound_ip {
+            loop {
+                let (len, remote_addr) = self.socket.recv_buf_from(&mut slab.buf).await?;
+                if len > MAX_UDP_SESSION_DATAGRAM_SIZE {
+                    slab.buf.clear();
+                    tracing::debug!(
+                        len,
+                        max = MAX_UDP_SESSION_DATAGRAM_SIZE,
+                        "dropping oversized udp session datagram"
+                    );
+                    continue;
+                }
+                let payload = slab.buf.split_to(len);
+                return Ok(UdpSocketDatagram {
+                    payload,
+                    remote_addr,
+                    meta: UdpSocketRecvMeta {
+                        dst_ip: Some(bound_ip),
+                    },
+                });
+            }
+        }
+        let (payload, remote_addr, dst_ip) = udp_src::recv_datagram_with_dst_ip(
+            &self.socket,
+            &mut slab.buf,
+            MAX_UDP_SESSION_DATAGRAM_SIZE,
+        )
+        .await?;
         Ok(UdpSocketDatagram {
             payload,
             remote_addr,
@@ -362,6 +468,37 @@ mod tests {
         .unwrap();
 
         assert_eq!(datagram.payload, b"after-oversized".as_slice());
+        assert_eq!(
+            datagram.meta.dst_ip,
+            Some(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn runtime_udp_socket_reuses_slab_across_session_datagrams() {
+        for bind_addr in ["127.0.0.1:0", "0.0.0.0:0"] {
+            let socket = Arc::new(UdpSocket::bind(bind_addr).await.unwrap());
+            let runtime_socket = RuntimeUdpSocket::new(socket.clone());
+            let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let dst = SocketAddr::from(([127, 0, 0, 1], socket.local_addr().unwrap().port()));
+
+            client.send_to(b"first-pkt", dst).await.unwrap();
+            client.send_to(b"second-pkt", dst).await.unwrap();
+
+            let first = runtime_socket.recv_session_datagram().await.unwrap();
+            let second = runtime_socket.recv_session_datagram().await.unwrap();
+
+            assert_eq!(first.payload, b"first-pkt".as_slice());
+            assert_eq!(second.payload, b"second-pkt".as_slice());
+            assert_eq!(first.meta.dst_ip, Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+            assert_eq!(second.meta.dst_ip, Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+            // Both slices come contiguously from the same reusable slab buffer.
+            assert_eq!(
+                unsafe { first.payload.as_ptr().add(first.payload.len()) },
+                second.payload.as_ptr()
+            );
+        }
     }
 
     #[tokio::test]

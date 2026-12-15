@@ -1,7 +1,10 @@
 use std::{
     io,
     net::{SocketAddr, SocketAddrV4, SocketAddrV6},
-    sync::{Arc, Mutex as StdMutex, atomic::Ordering},
+    sync::{
+        Arc, Mutex as StdMutex, Weak,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use async_trait::async_trait;
@@ -27,11 +30,11 @@ use super::{
         ClassifiedUdpSessionRegistry, PendingUdpSessionConnect, PendingUdpSessionConnects,
         UdpConnectControl, UdpHolePunchObserverMap, UdpHolePunchObserverRegistry, UdpSession,
         UdpSessionClose, UdpSessionCodec, UdpSessionConnectError, UdpSessionConnectRequest,
-        UdpSessionConnector, UdpSessionDatagram, UdpSessionEnqueuePolicy, UdpSessionKey,
-        UdpSessionKind, UdpSessionLayerControl, UdpSessionProtocol, UdpSessionRegistry,
-        close_all_classified_udp_sessions, close_all_udp_sessions, close_classified_udp_session,
-        close_udp_session, create_udp_session_rings, dispatch_payload_to_session,
-        udp_session_registry_entry,
+        UdpSessionConnector, UdpSessionDatagram, UdpSessionEnqueuePolicy, UdpSessionIncomingSender,
+        UdpSessionKey, UdpSessionKind, UdpSessionLayerControl, UdpSessionProtocol,
+        UdpSessionRegistry, close_all_classified_udp_sessions, close_all_udp_sessions,
+        close_classified_udp_session, close_udp_session, create_udp_session_rings,
+        dispatch_payload_to_session, udp_session_registry_entry,
     },
     virtual_socket::{
         MAX_UDP_SESSION_DATAGRAM_SIZE, NoopUdpSessionStunResponder, PreferredIpv6Source,
@@ -48,6 +51,7 @@ pub struct UdpSessionLayer<S, R = NoopUdpSessionStunResponder> {
     _stun_responder: Arc<R>,
     pub(super) sessions: Arc<UdpSessionRegistry>,
     classified_sessions: Arc<ClassifiedUdpSessionRegistry>,
+    quic_session_count: Arc<AtomicUsize>,
     pub(super) classified_accepts: Arc<ClassifiedUdpSessionAccepts>,
     pub(super) pending_connects: Arc<PendingUdpSessionConnects>,
     hole_punch_observers: UdpHolePunchObserverRegistry,
@@ -90,16 +94,18 @@ where
     pub fn new_with_stun_responder(socket: Arc<S>, stun_responder: Arc<R>) -> Self {
         let sessions = Arc::new(DashMap::new());
         let classified_sessions = Arc::new(DashMap::new());
+        let quic_session_count = Arc::new(AtomicUsize::new(0));
         let classified_accepts = create_classified_udp_session_accepts();
         let pending_connects = Arc::new(DashMap::new());
         let hole_punch_observers = Arc::new(DashMap::new());
         let (mux_accepted_tx, mux_accepted_rx) = mpsc::channel(UDP_SESSION_QUEUE_CAPACITY);
         let (control_tx, control_rx) = mpsc::channel(UDP_SESSION_QUEUE_CAPACITY);
         let (session_shutdown_tx, session_shutdown_rx) = watch::channel(false);
-        let recv_task = tokio::spawn(udp_session_layer_recv_task(
+        let recv_task = tokio::spawn(udp_session_layer_recv_task_with_quic_count(
             socket.clone(),
             sessions.clone(),
             classified_sessions.clone(),
+            quic_session_count.clone(),
             classified_accepts.clone(),
             pending_connects.clone(),
             hole_punch_observers.clone(),
@@ -114,6 +120,7 @@ where
             _stun_responder: stun_responder,
             sessions,
             classified_sessions,
+            quic_session_count,
             classified_accepts,
             pending_connects,
             hole_punch_observers: UdpHolePunchObserverRegistry {
@@ -154,6 +161,9 @@ where
         match self.classified_sessions.entry(key) {
             dashmap::mapref::entry::Entry::Vacant(entry) => {
                 entry.insert(udp_session_registry_entry(&rings));
+                if protocol == UdpSessionProtocol::Quic {
+                    self.quic_session_count.fetch_add(1, Ordering::Relaxed);
+                }
             }
             dashmap::mapref::entry::Entry::Occupied(_) => {
                 return Err(io::Error::new(
@@ -167,6 +177,7 @@ where
             key,
             rings.close_tx.clone(),
             self.classified_sessions.clone(),
+            self.quic_session_count.clone(),
         );
         Ok(UdpSession::new(
             self.socket.clone(),
@@ -377,7 +388,7 @@ impl<S, R> Drop for UdpSessionLayer<S, R> {
         self.pending_connects.clear();
         self.hole_punch_observers.observers.clear();
         close_all_udp_sessions(&self.sessions);
-        close_all_classified_udp_sessions(&self.classified_sessions);
+        close_all_classified_udp_sessions(&self.classified_sessions, &self.quic_session_count);
         self.recv_task.abort();
     }
 }
@@ -452,6 +463,7 @@ fn move_pending_udp_session_sender(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) async fn udp_session_layer_recv_task<S, R>(
     socket: Arc<S>,
     sessions: Arc<UdpSessionRegistry>,
@@ -467,7 +479,45 @@ pub(super) async fn udp_session_layer_recv_task<S, R>(
     S: VirtualUdpSocket,
     R: UdpSessionStunResponder<S>,
 {
+    let initial_quic = classified_sessions
+        .iter()
+        .filter(|entry| entry.key().protocol == UdpSessionProtocol::Quic)
+        .count();
+    udp_session_layer_recv_task_with_quic_count(
+        socket,
+        sessions,
+        classified_sessions,
+        Arc::new(AtomicUsize::new(initial_quic)),
+        classified_accepts,
+        pending_connects,
+        hole_punch_observers,
+        mux_accepted,
+        control,
+        stun_responder,
+        session_shutdown_tx,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn udp_session_layer_recv_task_with_quic_count<S, R>(
+    socket: Arc<S>,
+    sessions: Arc<UdpSessionRegistry>,
+    classified_sessions: Arc<ClassifiedUdpSessionRegistry>,
+    quic_session_count: Arc<AtomicUsize>,
+    classified_accepts: Arc<ClassifiedUdpSessionAccepts>,
+    pending_connects: Arc<PendingUdpSessionConnects>,
+    hole_punch_observers: Arc<UdpHolePunchObserverMap>,
+    mux_accepted: mpsc::Sender<UdpSession>,
+    control: mpsc::Sender<UdpSessionLayerControl>,
+    stun_responder: Arc<R>,
+    session_shutdown_tx: watch::Sender<bool>,
+) where
+    S: VirtualUdpSocket,
+    R: UdpSessionStunResponder<S>,
+{
     let control_permits = Arc::new(Semaphore::new(UDP_SESSION_QUEUE_CAPACITY));
+    let mut last_data_session: Option<(UdpSessionKey, Weak<UdpSessionIncomingSender>)> = None;
     loop {
         let datagram = match socket.recv_session_datagram().await {
             Ok(datagram) => datagram,
@@ -477,7 +527,7 @@ pub(super) async fn udp_session_layer_recv_task<S, R>(
                 pending_connects.clear();
                 hole_punch_observers.clear();
                 close_all_udp_sessions(&sessions);
-                close_all_classified_udp_sessions(&classified_sessions);
+                close_all_classified_udp_sessions(&classified_sessions, &quic_session_count);
                 break;
             }
         };
@@ -493,14 +543,25 @@ pub(super) async fn udp_session_layer_recv_task<S, R>(
             );
             continue;
         }
-        let quic_key = ClassifiedUdpSessionKey::new(UdpSessionProtocol::Quic, remote_addr);
-        if classified_sessions.contains_key(&quic_key) {
-            dispatch_existing_classified_udp_datagram(
-                &classified_sessions,
-                quic_key,
-                UdpSessionDatagram::new(payload, recv_meta),
-            );
-            continue;
+        if quic_session_count.load(Ordering::Relaxed) > 0 {
+            let quic_key = ClassifiedUdpSessionKey::new(UdpSessionProtocol::Quic, remote_addr);
+            if let Some(entry) = classified_sessions.get(&quic_key) {
+                let dispatched = dispatch_payload_to_session(
+                    &entry.incoming,
+                    UdpSessionDatagram::new(payload, recv_meta),
+                    UdpSessionEnqueuePolicy::Reliable,
+                );
+                drop(entry);
+                if !dispatched {
+                    close_classified_udp_session(
+                        &classified_sessions,
+                        &quic_session_count,
+                        quic_key,
+                    );
+                    tracing::debug!(?quic_key, "classified udp session data queue closed");
+                }
+                continue;
+            }
         }
         match classify_udp_datagram(payload) {
             UdpDatagramClassification::Stun(datagram_payload) => {
@@ -526,6 +587,7 @@ pub(super) async fn udp_session_layer_recv_task<S, R>(
                 dispatch_session_udp_datagram(
                     socket.clone(),
                     &classified_sessions,
+                    &quic_session_count,
                     &classified_accepts,
                     session_shutdown_tx.subscribe(),
                     remote_addr,
@@ -541,6 +603,7 @@ pub(super) async fn udp_session_layer_recv_task<S, R>(
                 let unconsumed = dispatch_easy_tier_udp_datagram(
                     &socket,
                     &sessions,
+                    &mut last_data_session,
                     &pending_connects,
                     &hole_punch_observers,
                     &mux_accepted,
@@ -559,6 +622,7 @@ pub(super) async fn udp_session_layer_recv_task<S, R>(
                     dispatch_session_udp_datagram(
                         socket.clone(),
                         &classified_sessions,
+                        &quic_session_count,
                         &classified_accepts,
                         session_shutdown_tx.subscribe(),
                         remote_addr,
@@ -571,28 +635,11 @@ pub(super) async fn udp_session_layer_recv_task<S, R>(
     }
 }
 
-fn dispatch_existing_classified_udp_datagram(
-    classified_sessions: &Arc<ClassifiedUdpSessionRegistry>,
-    key: ClassifiedUdpSessionKey,
-    datagram: UdpSessionDatagram,
-) {
-    let Some(entry) = classified_sessions.get(&key) else {
-        return;
-    };
-
-    let dispatched =
-        dispatch_payload_to_session(&entry.incoming, datagram, UdpSessionEnqueuePolicy::Reliable);
-    drop(entry);
-    if !dispatched {
-        close_classified_udp_session(classified_sessions, key);
-        tracing::debug!(?key, "classified udp session data queue closed");
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn dispatch_easy_tier_udp_datagram<S>(
     socket: &Arc<S>,
     sessions: &Arc<UdpSessionRegistry>,
+    last_data_session: &mut Option<(UdpSessionKey, Weak<UdpSessionIncomingSender>)>,
     pending_connects: &Arc<PendingUdpSessionConnects>,
     hole_punch_observers: &Arc<UdpHolePunchObserverMap>,
     mux_accepted: &mpsc::Sender<UdpSession>,
@@ -610,7 +657,15 @@ where
 {
     let consumed = match kind {
         EasyTierUdpPacketKind::Data => {
-            return dispatch_data_packet(sessions, remote_addr, conn_id, packet, recv_meta).err();
+            return dispatch_data_packet_cached(
+                sessions,
+                last_data_session,
+                remote_addr,
+                conn_id,
+                packet,
+                recv_meta,
+            )
+            .err();
         }
         EasyTierUdpPacketKind::Syn => handle_new_easy_tier_mux_connect(
             socket.clone(),
@@ -658,6 +713,58 @@ where
     if consumed { None } else { Some(packet) }
 }
 
+fn dispatch_data_packet_cached(
+    sessions: &UdpSessionRegistry,
+    last_data_session: &mut Option<(UdpSessionKey, Weak<UdpSessionIncomingSender>)>,
+    peer_addr: SocketAddr,
+    conn_id: u32,
+    packet: ZCPacket,
+    recv_meta: UdpSocketRecvMeta,
+) -> Result<(), ZCPacket> {
+    let key = UdpSessionKey::new(peer_addr, conn_id);
+    if let Some((cached_key, cached_weak)) = last_data_session
+        && *cached_key == key
+    {
+        if let Some(incoming) = cached_weak.upgrade() {
+            let policy = if packet.is_lossy() {
+                UdpSessionEnqueuePolicy::Lossy
+            } else {
+                UdpSessionEnqueuePolicy::Reliable
+            };
+            let payload = UdpSessionDatagram::from_easytier_packet(packet, recv_meta);
+            if !dispatch_payload_to_session(&incoming, payload, policy) {
+                *last_data_session = None;
+                close_udp_session(sessions, key);
+                tracing::debug!(?key, "udp session data queue closed");
+            }
+            return Ok(());
+        }
+        *last_data_session = None;
+    }
+
+    let Some(entry) = sessions.get(&key) else {
+        return Err(packet);
+    };
+
+    let policy = if packet.is_lossy() {
+        UdpSessionEnqueuePolicy::Lossy
+    } else {
+        UdpSessionEnqueuePolicy::Reliable
+    };
+    let payload = UdpSessionDatagram::from_easytier_packet(packet, recv_meta);
+    let dispatched = dispatch_payload_to_session(&entry.incoming, payload, policy);
+    if dispatched {
+        *last_data_session = Some((key, Arc::downgrade(&entry.incoming)));
+        drop(entry);
+    } else {
+        drop(entry);
+        close_udp_session(sessions, key);
+        tracing::debug!(?key, "udp session data queue closed");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub(super) fn dispatch_data_packet(
     sessions: &UdpSessionRegistry,
     peer_addr: SocketAddr,
@@ -685,9 +792,11 @@ pub(super) fn dispatch_data_packet(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_session_udp_datagram<S>(
     socket: Arc<S>,
     classified_sessions: &Arc<ClassifiedUdpSessionRegistry>,
+    quic_session_count: &Arc<AtomicUsize>,
     classified_accepts: &Arc<ClassifiedUdpSessionAccepts>,
     session_shutdown: watch::Receiver<bool>,
     remote_addr: SocketAddr,
@@ -700,6 +809,7 @@ fn dispatch_session_udp_datagram<S>(
         UdpSessionPacketKind::Classified(protocol) => dispatch_classified_udp_datagram(
             socket,
             classified_sessions,
+            quic_session_count,
             classified_accepts,
             protocol,
             session_shutdown,
@@ -712,9 +822,11 @@ fn dispatch_session_udp_datagram<S>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_classified_udp_datagram<S>(
     socket: Arc<S>,
     classified_sessions: &Arc<ClassifiedUdpSessionRegistry>,
+    quic_session_count: &Arc<AtomicUsize>,
     classified_accepts: &Arc<ClassifiedUdpSessionAccepts>,
     protocol: UdpSessionProtocol,
     session_shutdown: watch::Receiver<bool>,
@@ -732,7 +844,7 @@ fn dispatch_classified_udp_datagram<S>(
         );
         drop(entry);
         if !dispatched {
-            close_classified_udp_session(classified_sessions, key);
+            close_classified_udp_session(classified_sessions, quic_session_count, key);
             tracing::debug!(?key, "classified udp session data queue closed");
         }
         return;
@@ -772,6 +884,9 @@ fn dispatch_classified_udp_datagram<S>(
     match classified_sessions.entry(key) {
         dashmap::mapref::entry::Entry::Vacant(entry) => {
             entry.insert(udp_session_registry_entry(&rings));
+            if protocol == UdpSessionProtocol::Quic {
+                quic_session_count.fetch_add(1, Ordering::Relaxed);
+            }
         }
         dashmap::mapref::entry::Entry::Occupied(entry) => {
             let entry = entry.get().clone();
@@ -781,7 +896,7 @@ fn dispatch_classified_udp_datagram<S>(
                 UdpSessionEnqueuePolicy::Reliable,
             );
             if !dispatched {
-                close_classified_udp_session(classified_sessions, key);
+                close_classified_udp_session(classified_sessions, quic_session_count, key);
                 tracing::debug!(?key, "classified udp session data queue closed");
             }
             return;
@@ -792,12 +907,16 @@ fn dispatch_classified_udp_datagram<S>(
         datagram,
         UdpSessionEnqueuePolicy::Reliable,
     ) {
-        close_classified_udp_session(classified_sessions, key);
+        close_classified_udp_session(classified_sessions, quic_session_count, key);
         tracing::debug!(?key, "classified udp session data queue closed");
         return;
     }
-    let close =
-        UdpSessionClose::classified(key, rings.close_tx.clone(), classified_sessions.clone());
+    let close = UdpSessionClose::classified(
+        key,
+        rings.close_tx.clone(),
+        classified_sessions.clone(),
+        quic_session_count.clone(),
+    );
     let session = UdpSession::new(
         socket,
         local_addr,

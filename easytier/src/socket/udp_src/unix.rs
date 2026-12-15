@@ -70,19 +70,19 @@ pub(crate) async fn recv_from_with_dst_ip(
 
 pub(crate) async fn recv_datagram_with_dst_ip(
     socket: &UdpSocket,
-    capacity: usize,
+    buf: &mut BytesMut,
+    max_len: usize,
 ) -> io::Result<(BytesMut, SocketAddr, Option<IpAddr>)> {
-    let mut payload = BytesMut::with_capacity(capacity);
+    debug_assert!(buf.is_empty());
+    debug_assert!(buf.capacity() >= max_len);
     let (len, remote_addr, dst_ip) = socket
         .async_io(tokio::io::Interest::READABLE, || {
             loop {
-                let ret = unsafe {
-                    recv_from_with_dst_ip_raw(socket, payload.as_mut_ptr(), payload.capacity())
-                };
+                let ret = unsafe { recv_from_with_dst_ip_raw(socket, buf.as_mut_ptr(), max_len) };
                 match ret {
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                     Ok((_len, _remote_addr, _dst_ip, true)) => {
-                        tracing::debug!(capacity, "dropping oversized udp session datagram");
+                        tracing::debug!(max_len, "dropping oversized udp session datagram");
                     }
                     Ok((len, remote_addr, dst_ip, false)) => {
                         break Ok((len, remote_addr, dst_ip));
@@ -93,8 +93,9 @@ pub(crate) async fn recv_datagram_with_dst_ip(
         })
         .await?;
     unsafe {
-        payload.set_len(len);
+        buf.set_len(len);
     }
+    let payload = buf.split_to(len);
     Ok((payload, remote_addr, dst_ip))
 }
 
@@ -359,7 +360,7 @@ fn send_to_with_src_ipv4(
     use nix::libc;
 
     #[repr(align(8))]
-    struct ControlBuffer([u8; 128]);
+    struct ControlBuffer([u8; 64]);
 
     let pktinfo = libc::in_pktinfo {
         ipi_ifindex: 0,
@@ -372,10 +373,15 @@ fn send_to_with_src_ipv4(
         iov_base: buf.as_ptr() as *mut libc::c_void,
         iov_len: buf.len(),
     };
-    let dst_addr = socket2::SockAddr::from(std::net::SocketAddr::V4(dst_addr));
+    let mut raw_dst = unsafe { mem::zeroed::<libc::sockaddr_in>() };
+    raw_dst.sin_family = libc::AF_INET as libc::sa_family_t;
+    raw_dst.sin_port = dst_addr.port().to_be();
+    raw_dst.sin_addr = libc::in_addr {
+        s_addr: u32::from(*dst_addr.ip()).to_be(),
+    };
     let control_len =
         unsafe { libc::CMSG_SPACE(mem::size_of::<libc::in_pktinfo>() as libc::c_uint) as usize };
-    let mut control = ControlBuffer([0u8; 128]);
+    let mut control = ControlBuffer([0u8; 64]);
     if control_len > control.0.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -384,8 +390,8 @@ fn send_to_with_src_ipv4(
     }
 
     let mut msg = unsafe { mem::zeroed::<libc::msghdr>() };
-    msg.msg_name = dst_addr.as_ptr() as *mut libc::c_void;
-    msg.msg_namelen = dst_addr.len() as _;
+    msg.msg_name = &mut raw_dst as *mut _ as *mut libc::c_void;
+    msg.msg_namelen = mem::size_of::<libc::sockaddr_in>() as _;
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = control.0.as_mut_ptr() as *mut libc::c_void;
